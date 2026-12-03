@@ -159,4 +159,13 @@ func TestAuthKafka(t *testing.T) {
 			refused(t, tc.addr, tc.pass, tc.want, tc.args...)
 		})
 	}
+
+	t.Run("broker error text is omitted", func(t *testing.T) {
+		t.Setenv(passwordEnv, "not-the-password")
+		_, _, stderr := runCLI(t, append([]string{"dlq", "list", "-brokers", scramAddr, "-topic", "dlq"}, scramArgs...)...)
+		// Kafka 4.4 appends "Authentication failed during authentication due to invalid credentials ...".
+		if !strings.Contains(stderr, "SASL_AUTHENTICATION_FAILED") || strings.Contains(stderr, "invalid credentials") {
+			t.Errorf("stderr = %q, want the error code without the broker's message", stderr)
+		}
+	})
 }

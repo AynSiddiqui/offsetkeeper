@@ -30,6 +30,9 @@ func main() {
 // run parses CLI args and executes the requested subcommand.
 // Returns 0 on success, 1 on runtime error, 2 on usage/flag error.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	// Before anything can be echoed. A password file's content is redacted
+	// from where it is read.
+	stderr = redact(stderr, os.Getenv(passwordEnv))
 	if len(args) == 0 {
 		printUsage(stderr)
 		return 2
@@ -94,7 +97,8 @@ func newClient(ctx context.Context, brokers []string, connOpts []kgo.Opt) (*kgo.
 	defer cancel()
 	if err := cl.Ping(pctx); err != nil {
 		cl.Close()
-		return nil, fmt.Errorf("connect to brokers %s: %w (%s)", strings.Join(brokers, ","), err, connectHint(err))
+		// Not wrapped: ownText must cut the broker's words before the hint.
+		return nil, fmt.Errorf("connect to brokers %s: %s (%s)", strings.Join(brokers, ","), ownText(err), connectHint(err))
 	}
 	return cl, nil
 }
@@ -154,25 +158,25 @@ func runDLQList(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	brokers := fs.String("brokers", "", "comma-separated Kafka broker addresses (required)")
 	topic := fs.String("topic", "", "DLQ topic name (required)")
 	conn := addConnFlags(fs)
-	if err := fs.Parse(args); err != nil {
+	if !parseFlags(fs, args) {
 		return 2
 	}
 	brokerList, ok := validateCommon(fs, *brokers, *topic, stderr)
 	if !ok {
 		return 2
 	}
-	connOpts, secret, err := conn.options(fs)
+	connOpts, secret, err := conn.options(fs, stderr)
+	stderr = redact(stderr, secret)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		fs.Usage()
 		return 2
 	}
-	stderr = redact(stderr, secret)
+	withSASL := secret != ""
 
 	cl, err := newClient(ctx, brokerList, connOpts)
 	if err != nil {
-		fmt.Fprintf(stderr, "offsetkeeper: %v\n", err)
-		return 1
+		return fail(stderr, err, withSASL)
 	}
 	defer cl.Close()
 
@@ -198,8 +202,7 @@ func runDLQList(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		err = header()
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "offsetkeeper: %v\n", err)
-		return 1
+		return fail(stderr, err, withSASL)
 	}
 	return 0
 }
@@ -211,7 +214,7 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	conn := addConnFlags(fs)
 	partition := fs.Int("partition", -1, "partition of the DLQ record to replay (must be given with -offset)")
 	offset := fs.Int64("offset", -1, "offset of the DLQ record to replay (must be given with -partition)")
-	if err := fs.Parse(args); err != nil {
+	if !parseFlags(fs, args) {
 		return 2
 	}
 	brokerList, ok := validateCommon(fs, *brokers, *topic, stderr)
@@ -245,35 +248,44 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return 2
 	}
 
-	connOpts, secret, err := conn.options(fs)
+	connOpts, secret, err := conn.options(fs, stderr)
+	stderr = redact(stderr, secret)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		fs.Usage()
 		return 2
 	}
-	stderr = redact(stderr, secret)
+	withSASL := secret != ""
 
 	cl, err := newClient(ctx, brokerList, connOpts)
 	if err != nil {
-		fmt.Fprintf(stderr, "offsetkeeper: %v\n", err)
-		return 1
+		return fail(stderr, err, withSASL)
 	}
 	defer cl.Close()
 
 	if partitionSet {
 		if err := dlq.ReplayOne(ctx, cl, *topic, int32(*partition), *offset); err != nil {
-			fmt.Fprintf(stderr, "offsetkeeper: %v\n", err)
-			return 1
+			return fail(stderr, err, withSASL)
 		}
 		return printReplayed(stdout, stderr, 1)
 	}
 
 	n, err := dlq.ReplayAll(ctx, cl, *topic)
 	if err != nil {
-		fmt.Fprintf(stderr, "offsetkeeper: %v\n", err)
-		return 1
+		return fail(stderr, err, withSASL)
 	}
 	return printReplayed(stdout, stderr, n)
+}
+
+// fail prints a runtime error and returns its exit code. With SASL, text the
+// broker wrote is dropped.
+func fail(stderr io.Writer, err error, withSASL bool) int {
+	msg := err.Error()
+	if withSASL {
+		msg = ownText(err)
+	}
+	fmt.Fprintf(stderr, "offsetkeeper: %s\n", msg)
+	return 1
 }
 
 func printReplayed(stdout, stderr io.Writer, n int) int {

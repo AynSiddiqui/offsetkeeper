@@ -287,6 +287,7 @@ func selfSignedCA(t *testing.T) (*tls.Config, string) {
 // process with it set before start; a repeat run (-count=2) then still works.
 func TestTLSFlag(t *testing.T) {
 	serverCfg, caFile := selfSignedCA(t)
+	_, otherCA := selfSignedCA(t)
 	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.TLS(serverCfg), kfake.SeedTopics(1, "dlq"))
 	if err != nil {
 		t.Fatalf("kfake: %v", err)
@@ -294,13 +295,16 @@ func TestTLSFlag(t *testing.T) {
 	t.Cleanup(cluster.Close)
 
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperTLSChild$", "-test.timeout=60s")
-	cmd.Env = append(os.Environ(), "SSL_CERT_FILE="+caFile, tlsChildEnv+"="+strings.Join(cluster.ListenAddrs(), ","))
+	cmd.Env = append(os.Environ(), "SSL_CERT_FILE="+caFile, tlsChildEnv+"="+strings.Join(cluster.ListenAddrs(), ","), tlsChildCAEnv+"="+otherCA)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("child: %v\n%s", err, out)
 	}
 }
 
-const tlsChildEnv = "OFFSETKEEPER_TLS_CHILD_BROKERS"
+const (
+	tlsChildEnv   = "OFFSETKEEPER_TLS_CHILD_BROKERS"
+	tlsChildCAEnv = "OFFSETKEEPER_TLS_CHILD_OTHER_CA"
+)
 
 // TestHelperTLSChild is TestTLSFlag's child process, not a test of its own.
 func TestHelperTLSChild(t *testing.T) {
@@ -318,6 +322,15 @@ func TestHelperTLSChild(t *testing.T) {
 			t.Errorf("run %v = %d, want 0; stderr: %s", args, code, stderr.String())
 		}
 		cancel()
+	}
+	// The broker's CA is a system root in this process. -tls-ca replaces the
+	// system roots, so an unrelated CA there must not accept the broker.
+	args := []string{"dlq", "list", "-brokers", brokers, "-topic", "dlq", "-tls-ca", os.Getenv(tlsChildCAEnv)}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	if code := run(ctx, args, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "certificate signed by unknown authority") {
+		t.Errorf("run %v = %d, stderr %q; want 1 and an unknown authority", args, code, stderr.String())
 	}
 }
 

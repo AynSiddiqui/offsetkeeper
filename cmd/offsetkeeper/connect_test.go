@@ -23,7 +23,6 @@ import (
 	"github.com/AynSiddiqui/offsetkeeper/internal/dlq"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
-	"github.com/twmb/franz-go/pkg/kmsg"
 	"github.com/twmb/franz-go/pkg/sasl/plain"
 )
 
@@ -158,8 +157,8 @@ func TestConnFlagValidation(t *testing.T) {
 		{"two password sources", secret, with(scramArgs, "-sasl-password-file", pwFile), "use one"},
 		{"empty password file", "", with(scramArgs, "-sasl-password-file", empty), "is empty"},
 		{"password given as file path", "", with(scramArgs, "-sasl-password-file", secret), "read -sasl-password-file"},
-		{"password flag does not exist", "", with(scramArgs, "-sasl-password", secret), "not defined"},
-		{"password flag with equals", "", with(scramArgs, "-sasl-password="+secret), "not defined"},
+		{"password flag does not exist", "", with(scramArgs, "-sasl-password", secret), "unknown flag"},
+		{"password flag with equals", "", with(scramArgs, "-sasl-password="+secret), "unknown flag"},
 		{"stray password argument", "", with(scramArgs, secret), "unexpected positional arguments (1)"},
 		{"plain without tls", secret, []string{"-sasl-mechanism", "plain", "-sasl-user", "a"}, "-sasl-allow-plaintext"},
 		{"cert without key", "", []string{"-tls-cert", p.clientCrt}, "given together"},
@@ -330,25 +329,6 @@ func TestPlainWithoutTLSNeedsOptIn(t *testing.T) {
 	listAndReplay(t, brokers, "-sasl-mechanism", "plain", "-sasl-user", "alice", "-sasl-allow-plaintext")
 	// The broker has no SCRAM user, so it rejects the login.
 	refused(t, brokers, "pw-123456", "SASL", "-sasl-mechanism", "scram-sha-512", "-sasl-user", "alice")
-}
-
-// A broker writes the text of its own authentication error; if it echoes the
-// password back, the CLI must still not print it.
-func TestBrokerEchoedPasswordIsRedacted(t *testing.T) {
-	const pass = "echo-me-123"
-	c, brokers := kfakeCluster(t, kfake.EnableSASL(), kfake.Superuser("PLAIN", "alice", pass))
-	c.ControlKey(int16(kmsg.SASLAuthenticate), func(req kmsg.Request) (kmsg.Response, error, bool) {
-		c.KeepControl()
-		resp := req.ResponseKind().(*kmsg.SASLAuthenticateResponse)
-		resp.ErrorCode = 58 // SASL_AUTHENTICATION_FAILED
-		msg := "bad login: " + string(req.(*kmsg.SASLAuthenticateRequest).SASLAuthBytes)
-		resp.ErrorMessage = &msg
-		return resp, nil, true
-	})
-	t.Setenv(passwordEnv, pass)
-	args := []string{"-sasl-mechanism", "plain", "-sasl-user", "alice", "-sasl-allow-plaintext"}
-	refused(t, brokers, pass, "[redacted]", args...)
-	refused(t, brokers, pass, "bad login", args...)
 }
 
 func TestMutualTLS(t *testing.T) {

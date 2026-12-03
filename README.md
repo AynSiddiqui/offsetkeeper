@@ -191,16 +191,26 @@ Both subcommands take the same connection flags. These, except `-tls` with the s
 | `-tls-server-name <name>` | Verify this name in every broker certificate instead of the broker's host |
 | `-sasl-mechanism <m>` | `plain`, `scram-sha-256` or `scram-sha-512` |
 | `-sasl-user <user>` | SASL username |
-| `-sasl-password-file <file>` | Read the password from a file; one trailing newline is ignored |
+| `-sasl-password-file <file>` | Read the password from a file; one trailing LF or CRLF is ignored |
 | `-sasl-allow-plaintext` | Allow `plain` without TLS, which sends the password unencrypted |
 
-Any `-tls-*` flag turns TLS on. The password comes from `OFFSETKEEPER_SASL_PASSWORD` or `-sasl-password-file` (set only one); no flag takes it as a value, so it stays out of `ps` and shell history. The CLI replaces the password with `[redacted]` in its error messages. `plain` without TLS is refused unless you pass `-sasl-allow-plaintext`; SCRAM is allowed without TLS, but the records then travel unencrypted. There is no option to skip certificate verification.
+Any `-tls-*` flag turns TLS on, with TLS 1.2 or newer. `plain` without TLS is refused unless you pass `-sasl-allow-plaintext`; SCRAM is allowed without TLS, but the records then travel unencrypted. There is no option to skip certificate verification.
+
+**Handling secrets.** The password comes from `OFFSETKEEPER_SASL_PASSWORD` or `-sasl-password-file` (set only one). No flag takes it as a value, so it is not in the process arguments (what `ps` shows by default) unless you put it there. An environment variable is still readable by your own user and by root. Keep the password file and the client key readable by their owner only (`chmod 600`), or mount them from a secret store that restricts access; the CLI warns, but goes on, when others can read them.
+
+What the CLI does to keep a secret out of its messages:
+
+- In everything it writes to stderr, it replaces the password, as is or Go-quoted, with `[redacted]`. A password from a file is replaced once the file has been read. Other encodings are not recognised, and stdout (the dead letters themselves) is not filtered.
+- Errors about flags and about reading files do not repeat flag values, unknown flag names or file paths.
+- With SASL, the text a broker adds to a Kafka error is dropped; you see the error code and its standard description.
 
 ```bash
-# SASL_SSL with SCRAM-SHA-512 and a private CA
-read -rs OFFSETKEEPER_SASL_PASSWORD && export OFFSETKEEPER_SASL_PASSWORD
-offsetkeeper dlq list -brokers broker:9093 -topic my-topic.dlq \
+# SASL_SSL with SCRAM-SHA-512 and a private CA. The password is set for this
+# one command, not exported into the shell.
+read -rs pw
+OFFSETKEEPER_SASL_PASSWORD="$pw" offsetkeeper dlq list -brokers broker:9093 -topic my-topic.dlq \
   -tls-ca ca.pem -sasl-mechanism scram-sha-512 -sasl-user ops
+unset pw
 
 # Mutual TLS
 offsetkeeper dlq replay -brokers broker:9094 -topic my-topic.dlq \
