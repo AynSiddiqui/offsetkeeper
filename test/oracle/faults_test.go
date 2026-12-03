@@ -422,6 +422,7 @@ type childCfg struct {
 }
 
 // crashOpts keep the dead child's session short, so the restart is not slow.
+// Classic protocol only: under KIP-848 the broker sets the session timeout.
 var crashOpts = []kgo.Opt{
 	kgo.SessionTimeout(6 * time.Second), kgo.HeartbeatInterval(500 * time.Millisecond), kgo.RebalanceTimeout(6 * time.Second),
 }
@@ -503,7 +504,19 @@ func TestCrashAfterDLQAck(t *testing.T) {
 		if from > 1 {
 			t.Fatalf("committed %d, want at most 1: the child died before that commit left", from)
 		}
-		h.drain(harness.Start(t, ctx, h.cfg("B", failOne, nil, crashOpts...)))
+		if testenv.ConsumerProtocol() {
+			// The dead child keeps the partition for the broker's session
+			// timeout: 45s by default, 60s at most unless the broker raises it.
+			// h.adm, not harness.GroupState: a new client per poll for this long
+			// runs the host out of ports.
+			testenv.Eventually(t, 75*time.Second, func() bool {
+				gs, err := h.adm.DescribeConsumerGroups(t.Context(), e.Group)
+				g := gs[e.Group]
+				return err == nil && g.Err == nil && len(g.Members) == 0
+			}, "the broker to drop the killed child")
+		}
+		// A fresh context: that wait can outlast ctx.
+		h.drain(harness.Start(t, harness.Ctx(t), h.cfg("B", failOne, nil, crashOpts...)))
 		settledOnce(t, h, "B", 0, from, 4)
 		// The documented cost of at-least-once: the dead letter is written twice.
 		if n := len(testenv.Records(t, e.Brokers, h.dlq)); n != 2 {
