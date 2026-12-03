@@ -89,6 +89,7 @@ Full rules and sources: [STYLE.md](STYLE.md). The short list:
 
 - `offsetkeeper/`: the library package (import path `github.com/AynSiddiqui/offsetkeeper/offsetkeeper`) and its tests. In-package tests sit beside the code to reach unexported symbols and the `export_test.go` hooks; `contract_test.go` and `example_test.go` are black-box (`offsetkeeper_test`). The root holds no Go files.
 - `test/edge/`: black-box edge suites (config, lifecycle, records) that need no hooks.
+- `test/oracle/`: the settlement oracle and fault histories (tests only). A sequential model judges what `Config.Hooks`, the broker, the test's handler and the consumer's wire show. `testdata/*.json` replay offline with `go test -run Fixtures ./test/oracle/`, which checks the model's rules only. A failing scenario writes `testdata/failed/<test>.json`, whose `note` says whether the model rejected it; copy it into `testdata/` to replay a rejection. When the model accepts it, a live-only assertion failed and a replay passes: use the test log, or rerun the scenario. `go test ./test/oracle/ -oracle.record` re-records the good histories.
 - `internal/harness/`: helpers shared by `offsetkeeper/contract_test.go` and `test/edge/` (`NewEnv`, `Start`, `Calls`, ...). Import it only from external test packages: it imports `offsetkeeper`, so an in-package test would create a cycle.
 - `internal/testenv/`: broker, topic and produce helpers; safe for in-package tests.
 - `internal/dlq/`: the dead-letter record format and replay.

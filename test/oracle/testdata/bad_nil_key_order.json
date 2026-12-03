@@ -1,0 +1,4 @@
+{"name":"bad_nil_key_order","ordering":"ByKey","want":"offset 1 handled before offset 0","events":[
+  {"op":"log","p":0,"o":0,"offsets":[0,1],"keys":[null,null]},
+  {"op":"start","m":"A","p":0,"o":1}
+]}

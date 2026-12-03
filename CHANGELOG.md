@@ -11,6 +11,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 - CLI: on stderr, the password (as is or Go-quoted, not other encodings) is replaced with `[redacted]`, and with SASL the text a broker adds to a Kafka error is dropped.
 - CLI: a warning when the password file or client key is readable by group or others.
 - CLI: connection errors say which flags to check (credentials, mechanism, untrusted or misnamed certificate, missing client certificate).
+- `test/oracle`: a reference model of the delivery contract that checks every recorded run (handler starts and returns, DLQ acks and commits as seen on the wire, broker offsets), with fault scenarios for lost commit replies, a crash after the DLQ ack, revocation and eviction, on both orderings. 56 fixtures, 28 of them known-bad histories it must reject.
 - `examples/`: silent-commit, slow-key, poison-pill and an OpenTelemetry hooks recipe.
 - Releases attach `offsetkeeper` CLI binaries (linux, darwin, windows; amd64, arm64) with SHA-256 checksums and build provenance, an OpenSSF Scorecard workflow, and CodeQL analysis on every push and PR.
 
