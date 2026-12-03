@@ -1,8 +1,8 @@
-// Package offsetkeeper is a Kafka consumer runtime on franz-go: at-least-once
-// delivery, per-partition order, bounded retries and a confirmed dead-letter
-// queue. It never commits an offset past a record that is unsettled: one still
-// being handled, skipped, or failed. A failed record settles only when its
-// dead-letter write is acked.
+// Package offsetkeeper is a Kafka consumer runtime for Go on franz-go with
+// retries, a dead letter queue (DLQ) and at-least-once offset commits after
+// processing. Records are handled in order within a partition, and no offset is
+// committed past a record that is unsettled: one still being handled, skipped,
+// or failed. A failed record settles only when its dead-letter write is acked.
 //
 // The guarantees are in [docs/CONTRACT.md]; each one names the test that proves it.
 //
@@ -15,8 +15,8 @@
 // partition's contiguous settled prefix, then calls AllowRebalance and polls
 // again. On cancel no new record is started, the settled prefix is committed
 // and Run returns nil (or the commit error). If a record cannot be settled (no
-// DLQ, or the DLQ write failed), the other partitions are cancelled, their
-// settled prefixes are committed, and Run returns the error.
+// DLQ, or the DLQ write failed), the other partitions are cancelled, every
+// partition's settled prefix is committed, and Run returns the error.
 //
 // Example:
 //

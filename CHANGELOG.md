@@ -4,6 +4,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ## [Unreleased]
 
+### Changed
+
+- Docs: README rewritten for first-time readers (diagram, comparison, FAQ, compatibility); package doc tightened.
+
 ## [v0.2.2] - 2026-12-02
 
 ### Fixed
