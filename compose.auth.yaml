@@ -1,0 +1,37 @@
+# Single-node Kafka with TLS and SASL listeners for the CLI's auth tests. Do not
+# start it by hand: TestAuthKafka (cmd/offsetkeeper) generates the certificates,
+# points OFFSETKEEPER_AUTH_CERTS at them, and starts and removes it.
+#
+#   29092  plaintext, test setup only
+#   29093  SASL_SSL, SCRAM-SHA-512
+#   29094  mutual TLS (client certificate required)
+name: offsetkeeper-auth
+services:
+  kafka-auth:
+    image: apache/kafka:4.4.0
+    ports: ["127.0.0.1:29092:29092", "127.0.0.1:29093:29093", "127.0.0.1:29094:29094"]
+    volumes:
+      - ${OFFSETKEEPER_AUTH_CERTS:?set by TestAuthKafka}:/etc/kafka/certs:ro
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:29092,SCRAM://:29093,MTLS://:29094,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:29092,SCRAM://localhost:29093,MTLS://localhost:29094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,SCRAM:SASL_SSL,MTLS:SSL
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_LISTENER_NAME_SCRAM_SSL_KEYSTORE_TYPE: PEM
+      KAFKA_LISTENER_NAME_SCRAM_SSL_KEYSTORE_LOCATION: /etc/kafka/certs/server.pem
+      KAFKA_LISTENER_NAME_SCRAM_SASL_ENABLED_MECHANISMS: SCRAM-SHA-512
+      KAFKA_LISTENER_NAME_SCRAM_SCRAM___SHA___512_SASL_JAAS_CONFIG: org.apache.kafka.common.security.scram.ScramLoginModule required;
+      KAFKA_LISTENER_NAME_MTLS_SSL_KEYSTORE_TYPE: PEM
+      KAFKA_LISTENER_NAME_MTLS_SSL_KEYSTORE_LOCATION: /etc/kafka/certs/server.pem
+      KAFKA_LISTENER_NAME_MTLS_SSL_TRUSTSTORE_TYPE: PEM
+      KAFKA_LISTENER_NAME_MTLS_SSL_TRUSTSTORE_LOCATION: /etc/kafka/certs/ca.pem
+      KAFKA_LISTENER_NAME_MTLS_SSL_CLIENT_AUTH: required
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0

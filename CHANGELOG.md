@@ -6,7 +6,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ### Added
 
+- CLI: `-tls-ca`, `-tls-cert` and `-tls-key` (mutual TLS) and `-tls-server-name`; any of them turns TLS on.
+- CLI: SASL with `-sasl-mechanism plain|scram-sha-256|scram-sha-512` and `-sasl-user`. The password comes from `OFFSETKEEPER_SASL_PASSWORD` or `-sasl-password-file`, never from a flag value. `plain` without TLS is refused unless `-sasl-allow-plaintext` is given.
+- CLI: on stderr, the password (as is or Go-quoted, not other encodings) is replaced with `[redacted]`, and with SASL the text a broker adds to a Kafka error is dropped.
+- CLI: a warning when the password file or client key is readable by group or others.
+- CLI: connection errors say which flags to check (credentials, mechanism, untrusted or misnamed certificate, missing client certificate).
 - `examples/`: silent-commit, slow-key, poison-pill and an OpenTelemetry hooks recipe.
+
+### Changed
+
+- CLI: errors no longer repeat command-line text that may be a misplaced password: positional arguments are counted, a malformed value names only its flag, and an unknown flag is given by position.
+- CLI: TLS connections require TLS 1.2 or newer (Go's current default, now set explicitly).
 
 ## [v0.3.0] - 2026-12-03
 
