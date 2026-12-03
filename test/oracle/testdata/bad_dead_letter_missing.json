@@ -1,0 +1,16 @@
+{"name":"bad_dead_letter_missing","ordering":"ByPartition","want":"dead-lettered and the DLQ does not hold it","events":[
+  {"op":"log","p":0,"o":0,"offsets":[0,1,2],"keys":["a","b","a"]},
+  {"op":"start","m":"A","p":0,"o":0},
+  {"op":"returned","m":"A","p":0,"o":0},
+  {"op":"settled","m":"A","p":0,"o":0},
+  {"op":"start","m":"A","p":0,"o":1},
+  {"op":"returned","m":"A","p":0,"o":1,"err":"boom"},
+  {"op":"ack","m":"A","p":0,"o":1},
+  {"op":"settled","m":"A","p":0,"o":1,"dead":true},
+  {"op":"start","m":"A","p":0,"o":2},
+  {"op":"returned","m":"A","p":0,"o":2},
+  {"op":"settled","m":"A","p":0,"o":2},
+  {"op":"send","m":"A","p":0,"o":3},
+  {"op":"commit","m":"A","p":0,"o":3},
+  {"op":"broker","p":0,"o":3}
+]}

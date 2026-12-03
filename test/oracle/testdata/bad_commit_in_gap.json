@@ -1,0 +1,10 @@
+{"name":"bad_commit_in_gap","ordering":"ByPartition","want":"commit 4 is not one past a fetched record","events":[
+  {"op":"log","p":0,"o":0,"offsets":[0,2,4],"keys":["a","b","c"]},
+  {"op":"start","m":"A","p":0,"o":0},
+  {"op":"returned","m":"A","p":0,"o":0},
+  {"op":"settled","m":"A","p":0,"o":0},
+  {"op":"start","m":"A","p":0,"o":2},
+  {"op":"returned","m":"A","p":0,"o":2},
+  {"op":"settled","m":"A","p":0,"o":2},
+  {"op":"send","m":"A","p":0,"o":4}
+]}

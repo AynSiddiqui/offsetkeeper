@@ -1,0 +1,4 @@
+{"name":"bad_order_partition","ordering":"ByPartition","want":"offset 1 handled before offset 0","events":[
+  {"op":"log","p":0,"o":0,"offsets":[0,1,2],"keys":["a","b","a"]},
+  {"op":"start","m":"A","p":0,"o":1}
+]}

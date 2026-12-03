@@ -5,3 +5,5 @@ coverage.*
 .vscode/
 go.work
 go.work.sum
+# Histories the oracle writes when a scenario fails.
+test/oracle/testdata/failed/

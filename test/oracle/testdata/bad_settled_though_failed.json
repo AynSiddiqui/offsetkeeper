@@ -1,0 +1,12 @@
+{"name":"bad_settled_though_failed","ordering":"ByPartition","want":"settled though its handler had not returned nil","events":[
+  {"op":"log","p":0,"o":0,"offsets":[0,1],"keys":["a","b"]},
+  {"op":"start","m":"A","p":0,"o":0},
+  {"op":"returned","m":"A","p":0,"o":0},
+  {"op":"settled","m":"A","p":0,"o":0},
+  {"op":"start","m":"A","p":0,"o":1},
+  {"op":"returned","m":"A","p":0,"o":1,"err":"boom"},
+  {"op":"settled","m":"A","p":0,"o":1},
+  {"op":"send","m":"A","p":0,"o":2},
+  {"op":"commit","m":"A","p":0,"o":2},
+  {"op":"broker","p":0,"o":2}
+]}
