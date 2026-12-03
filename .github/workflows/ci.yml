@@ -4,9 +4,14 @@ on:
   pull_request:
 permissions:
   contents: read
+# Superseded PR runs are cancelled; pushes to main run to completion.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       matrix:
         go: ["1.26.x", "1.27.x"]
@@ -19,6 +24,7 @@ jobs:
       - run: go test -race -count=1 ./...
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -27,11 +33,13 @@ jobs:
         with: {version: v2.15.0}
   vuln:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
         with: {go-version-input: "1.27.x", go-package: ./...}
   kafka:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -41,6 +49,7 @@ jobs:
         env: {OFFSETKEEPER_BROKERS: "localhost:9092"}
   redpanda:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -50,6 +59,7 @@ jobs:
         env: {OFFSETKEEPER_BROKERS: "localhost:19092"}
   quickstart:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -62,3 +72,47 @@ jobs:
           go get github.com/AynSiddiqui/offsetkeeper/offsetkeeper
           awk '/^```go/{flag=1; next} /^```/{if(flag) exit} flag{print}' "$GITHUB_WORKSPACE/README.md" > main.go
           go build .
+  tidy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version: "1.27.x"}
+      - run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+  api-compat:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {fetch-depth: 0}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version: "1.27.x"}
+      - run: go install golang.org/x/exp/cmd/gorelease@v0.0.0-20261121134650-e1094eeca1b5
+      - name: gorelease
+        # Title and body are attacker-controlled: pass them by env, never as ${{ }} in the script.
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          base=$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-*')
+          status=0
+          out=$("$(go env GOPATH)/bin/gorelease" -base="$base" 2>&1) || status=$?
+          printf '### gorelease -base=%s\n```\n%s\n```\n' "$base" "$out" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -ne 0 ]; then
+            echo "::error::gorelease exited $status"
+            exit "$status"
+          fi
+          # Before v1 gorelease exits 0 on incompatible changes, so look for the section.
+          if grep -q '^## incompatible changes' <<<"$out"; then
+            if grep -Eq '^[a-z]+(\([^)]*\))?!: ' <<<"$PR_TITLE" && grep -Eq '^BREAKING CHANGE: [^[:space:]]' <<<"$PR_BODY"; then
+              echo "Incompatible changes, declared as breaking."
+            else
+              echo "::error::incompatible API changes need '!' in the PR title and a 'BREAKING CHANGE:' footer in the body (docs/CONTRIBUTING.md); push again after editing them"
+              exit 1
+            fi
+          fi
