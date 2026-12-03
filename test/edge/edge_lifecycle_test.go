@@ -24,7 +24,8 @@ import (
 // Case 1: 64 partitions with concurrent handlers.
 // Asserts docs/CONTRACT.md Guarantee 2 (order within a partition; partitions run concurrently)
 // and Guarantee 4 (commits contiguous settled prefix per partition).
-// Concurrency is proven even on GOMAXPROCS=1 by gating partition 0 until partition 1 enters.
+// Concurrency is proven even on GOMAXPROCS=1: each partition's first record holds its handler
+// until two handlers are in flight at once.
 func Test64PartitionsConcurrent(t *testing.T) {
 	const numParts = 64
 	const recsPerPart = 5
@@ -40,28 +41,15 @@ func Test64PartitionsConcurrent(t *testing.T) {
 		orderErrs    []string
 		concurErrors []string
 
-		p0Entered        = make(chan struct{})
-		p0Once           sync.Once
-		anySecondEntered = make(chan struct{})
-		secondOnce       sync.Once
-		peakConcur       atomic.Int32
-		concurrent       atomic.Int32
-		handled          atomic.Int32
+		overlap     = make(chan struct{}) // closed once two handlers are in flight
+		overlapOnce sync.Once
+		concurrent  atomic.Int32
+		handled     atomic.Int32
 	)
-	p0Close := func() { p0Once.Do(func() { close(p0Entered) }) }
-	secondClose := func() { secondOnce.Do(func() { close(anySecondEntered) }) }
-	t.Cleanup(func() {
-		p0Close()
-		secondClose()
-	})
 
 	cfg := e.Cfg(func(_ context.Context, r *kgo.Record) error {
-		cur := concurrent.Add(1)
-		for {
-			old := peakConcur.Load()
-			if cur <= old || peakConcur.CompareAndSwap(old, cur) {
-				break
-			}
+		if concurrent.Add(1) >= 2 {
+			overlapOnce.Do(func() { close(overlap) })
 		}
 		defer concurrent.Add(-1)
 
@@ -76,18 +64,13 @@ func Test64PartitionsConcurrent(t *testing.T) {
 		}
 		defer partActive[r.Partition].Add(-1)
 
-		// Hold partition 0 until a second partition enters to guarantee concurrent overlap even on 1 CPU
-		if r.Partition == 0 && r.Offset == 0 {
-			p0Close()
+		// No particular partition may be the gate: it can be scheduled after all the others
+		// finished, or be polled alone (KIP-848 hands out partitions in steps). A batch of one
+		// partition times out here and the next batch gets the same chance.
+		if r.Offset == 0 {
 			select {
-			case <-anySecondEntered:
+			case <-overlap:
 			case <-time.After(2 * time.Second):
-			}
-		} else {
-			select {
-			case <-p0Entered:
-				secondClose()
-			default:
 			}
 		}
 
@@ -119,8 +102,10 @@ func Test64PartitionsConcurrent(t *testing.T) {
 	if len(orderErrs) > 0 {
 		t.Errorf("ordering violations: %v", orderErrs)
 	}
-	if peak := peakConcur.Load(); peak <= 1 {
-		t.Errorf("peak concurrent handlers across partitions was %d, expected >= 2", peak)
+	select {
+	case <-overlap:
+	default:
+		t.Error("handlers of two partitions were never in flight together")
 	}
 
 	testenv.Eventually(t, 10*time.Second, func() bool {
@@ -814,6 +799,8 @@ func TestPartitionsAddedWhileRunning(t *testing.T) {
 			t.Fatalf("CreatePartitions topic error: %v", resp.Err)
 		}
 	}
+
+	testenv.AwaitPartitions(t, e.Brokers, e.Topic, 4)
 
 	// Produce to new partitions: (2,0) and (3,0)
 	testenv.Produce(t, e.Brokers,

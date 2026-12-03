@@ -118,6 +118,16 @@ func Topic(t testing.TB, brokers []string, partitions int32) string {
 		}
 		return err == nil
 	}, "topic "+topic+" to be created")
+	AwaitPartitions(t, brokers, topic, partitions)
+	return topic
+}
+
+// AwaitPartitions waits until the broker lists a leader for each of topic's
+// partitions partitions. Call it after kadm.CreatePartitions: that returns once
+// the controller accepts, so a producer may still see the old partition count.
+func AwaitPartitions(t testing.TB, brokers []string, topic string, partitions int32) {
+	t.Helper()
+	adm := kadm.NewClient(client(t, brokers))
 	Eventually(t, 30*time.Second, func() bool { // ListOffsets needs a leader for every partition
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -133,7 +143,6 @@ func Topic(t testing.TB, brokers []string, partitions int32) string {
 		}
 		return err == nil
 	}, "topic "+topic+" to have a leader for every partition")
-	return topic
 }
 
 // Produce synchronously produces rs. Each record goes to its own Partition
