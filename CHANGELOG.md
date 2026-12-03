@@ -4,6 +4,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ## [Unreleased]
 
+### Added
+
+- `examples/`: silent-commit, slow-key, poison-pill and an OpenTelemetry hooks recipe.
+
 ## [v0.3.0] - 2026-12-03
 
 ### Added
