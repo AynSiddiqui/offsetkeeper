@@ -184,9 +184,19 @@ func (c *connFlags) tlsConfig(warn io.Writer) (*tls.Config, error) {
 		return nil, errors.New("-tls-cert and -tls-key must be given together")
 	}
 	if c.certFile != "" {
-		cert, err := tls.LoadX509KeyPair(c.certFile, c.keyFile)
+		// Read one by one, not with LoadX509KeyPair: without the path, only
+		// the flag name says which file failed.
+		certPEM, err := os.ReadFile(c.certFile)
 		if err != nil {
-			return nil, fmt.Errorf("load -tls-cert and -tls-key: %w", pathless(err))
+			return nil, fmt.Errorf("read -tls-cert: %w", pathless(err))
+		}
+		keyPEM, err := os.ReadFile(c.keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("read -tls-key: %w", pathless(err))
+		}
+		cert, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			return nil, fmt.Errorf("load -tls-cert and -tls-key: %w", err)
 		}
 		warnReadable(warn, "-tls-key", c.keyFile)
 		cfg.Certificates = []tls.Certificate{cert}

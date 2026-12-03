@@ -45,8 +45,8 @@ func TestPreConnectErrorsDoNotEchoSecrets(t *testing.T) {
 		{"", "missing flag value", "flag needs an argument: -tls-ca", []string{"-tls-ca"}},
 		{"", "missing -tls-ca path", "read -tls-ca: no such file", []string{"-tls-ca", canary}},
 		{"", "-tls-ca without a certificate", "no PEM certificate", []string{"-tls-ca", notPEM}},
-		{"", "missing -tls-cert path", "load -tls-cert and -tls-key: no such file", []string{"-tls-cert", canary, "-tls-key", p.key}},
-		{"", "missing -tls-key path", "load -tls-cert and -tls-key: no such file", []string{"-tls-cert", p.clientCrt, "-tls-key", canary}},
+		{"", "missing -tls-cert path", "read -tls-cert: no such file", []string{"-tls-cert", canary, "-tls-key", p.key}},
+		{"", "missing -tls-key path", "read -tls-key: no such file", []string{"-tls-cert", p.clientCrt, "-tls-key", canary}},
 		{"", "positional", "unexpected positional arguments (1)", []string{canary}},
 		{"replay", "invalid -partition", "invalid value for -partition", []string{"-partition", canary}},
 		{"replay", "invalid -offset", "invalid value for -offset", []string{"-offset=" + canary}},
@@ -220,6 +220,45 @@ func TestSecretFileModeWarning(t *testing.T) {
 		want = fmt.Sprintf("warning: -tls-key is readable by group or others (mode %04o)", mode)
 		if strings.Contains(stderr, want) != warns {
 			t.Errorf("key mode %04o: stderr %q; want warning %v", mode, stderr, warns)
+		}
+	}
+}
+
+// Paths are not printed, so each TLS file error must name its flag.
+func TestTLSFileErrorsNameTheFlag(t *testing.T) {
+	p := newPKI(t)
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing-file-name")
+	locked := filepath.Join(dir, "locked-file-name")
+	if err := os.WriteFile(locked, []byte("x"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	// Root and Windows can read a mode 000 file.
+	_, err := os.ReadFile(locked)
+	canLock := err != nil
+
+	for flagName, args := range map[string]func(bad string) []string{
+		"-tls-ca":   func(bad string) []string { return []string{"-tls-ca", bad} },
+		"-tls-cert": func(bad string) []string { return []string{"-tls-cert", bad, "-tls-key", p.key} },
+		"-tls-key":  func(bad string) []string { return []string{"-tls-cert", p.clientCrt, "-tls-key", bad} },
+	} {
+		for name, tc := range map[string]struct{ path, want string }{
+			"missing":    {missing, "no such file"},
+			"unreadable": {locked, "permission denied"},
+		} {
+			t.Run(flagName+"/"+name, func(t *testing.T) {
+				if name == "unreadable" && !canLock {
+					t.Skip("this user can read a mode 000 file")
+				}
+				code, _, stderr := runCLI(t, append([]string{"dlq", "list", "-brokers", "127.0.0.1:1", "-topic", "t"}, args(tc.path)...)...)
+				first, _, _ := strings.Cut(stderr, "\n")
+				if want := "error: read " + flagName + ": " + tc.want; code != 2 || !strings.HasPrefix(first, want) {
+					t.Errorf("run(%v) = %d, first line %q; want 2 and %q", args(tc.path), code, first, want)
+				}
+				if strings.Contains(stderr, "file-name") {
+					t.Errorf("stderr shows the path: %q", stderr)
+				}
+			})
 		}
 	}
 }
