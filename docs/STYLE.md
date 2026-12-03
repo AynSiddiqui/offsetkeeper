@@ -43,7 +43,7 @@ Source: [Code Review Comments: contexts](https://go.dev/wiki/CodeReviewComments#
 - Prefer synchronous functions; the caller adds concurrency.
 - Every `go` statement has one owner that waits for it (`sync.WaitGroup` or `errgroup`) and a documented stop condition (ctx cancellation or channel close).
 - No goroutines in `init` or package-level vars.
-- Data crosses goroutines by channel or by a result slot written by one goroutine and read after `Wait` (see `partResult`). A mutex is fine for a small guarded value; document what it guards.
+- Data crosses goroutines by channel or by a result slot written by one goroutine and read after `Wait` (see `laneResult`). A mutex is fine for a small guarded value; document what it guards.
 - Document concurrency safety on every exported type: safe for concurrent use or not.
 - A goroutine that can panic must have its failure turned into an error for the owner.
 

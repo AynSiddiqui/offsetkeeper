@@ -57,8 +57,8 @@ BREAKING CHANGE: what breaks and how to migrate.   (only when it does)
   incompatible change fails unless the title has `!` and the body has a
   `BREAKING CHANGE:` footer. Editing the title or body does not rerun it, and
   "Re-run jobs" reuses the old text: push a commit or close and reopen the PR.
-- Scheduled, not on PRs: `nightly` (race tests, `-count=20`) and a weekly
-  `govulncheck`.
+- Scheduled, not on PRs: `nightly` (race tests, `-count=20`, then the lane and
+  hook tests, failing if fewer than 19 of them ran) and a weekly `govulncheck`.
 
 ## Review
 - One logical change per PR. Small PRs get reviewed; large ones get split.
@@ -102,6 +102,9 @@ Full rules and sources: [STYLE.md](STYLE.md). The short list:
   `OFFSETKEEPER_BROKERS=localhost:9092 go test -race -count=1 ./...`
   (Redpanda: `localhost:19092`). Auto topic creation is off; tests create
   topics via kadm.
+- KIP-848 probe: add `OFFSETKEEPER_GROUP_PROTOCOL=consumer` (Kafka 4.4) and
+  run `-run TestConsumerProtocolProbe -v ./offsetkeeper/`; the log shows what
+  the broker says about the group.
 - Each test uses a unique topic and group (`internal/testenv`) so tests never
   share state.
 - Say "real-broker untested" in the PR if you did not run the broker suites.

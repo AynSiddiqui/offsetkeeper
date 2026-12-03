@@ -55,7 +55,7 @@ func NewEnv(t *testing.T, partitions int32) Env {
 func (e Env) Cfg(h offsetkeeper.Handler) offsetkeeper.Config {
 	return offsetkeeper.Config{
 		Brokers: e.Brokers, Group: e.Group, Topics: []string{e.Topic}, Handler: h,
-		MaxAttempts: 3, Backoff: time.Millisecond,
+		MaxAttempts: 3, Backoff: time.Millisecond, ClientOpts: testenv.GroupOpts(),
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 }
@@ -76,6 +76,20 @@ func (e Env) Produce(t *testing.T, prefix string, n int, partitions ...int32) {
 				Topic: e.Topic, Partition: p,
 				Key: fmt.Appendf(nil, "key-%d", i), Value: fmt.Appendf(nil, "%s-%d-%d", prefix, p, i),
 			})
+		}
+	}
+	testenv.Produce(t, e.Brokers, rs...)
+}
+
+// ProduceKeyed writes one record per key to partition, in order. Record i has
+// value "<key>-<i>"; an empty key is sent as a nil key.
+func (e Env) ProduceKeyed(t *testing.T, partition int32, keys ...string) {
+	t.Helper()
+	rs := make([]*kgo.Record, len(keys))
+	for i, k := range keys {
+		rs[i] = &kgo.Record{Topic: e.Topic, Partition: partition, Value: fmt.Appendf(nil, "%s-%d", k, i)}
+		if k != "" {
+			rs[i].Key = []byte(k)
 		}
 	}
 	testenv.Produce(t, e.Brokers, rs...)
@@ -254,7 +268,15 @@ func GroupState(t *testing.T, brokers []string, group string) (state string, mem
 	defer cl.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	gs, err := kadm.NewClient(cl).DescribeGroups(ctx, group)
+	adm := kadm.NewClient(cl)
+	if testenv.ConsumerProtocol() { // DescribeGroups does not see a KIP-848 group
+		gs, err := adm.DescribeConsumerGroups(ctx, group)
+		if err != nil || gs[group].Err != nil {
+			t.Fatalf("describe consumer group: %v / %v", err, gs[group].Err)
+		}
+		return gs[group].State, len(gs[group].Members)
+	}
+	gs, err := adm.DescribeGroups(ctx, group)
 	if err != nil || gs[group].Err != nil {
 		t.Fatalf("describe group: %v / %v", err, gs[group].Err)
 	}

@@ -158,7 +158,7 @@ func TestCrashBeforeCommitRedelivers(t *testing.T) {
 	var c harness.Calls
 	r := harness.Start(t, ctx, func() offsetkeeper.Config {
 		cfg := e.Cfg(func(_ context.Context, rec *kgo.Record) error { c.Add(rec, ""); return nil })
-		cfg.ClientOpts = fastGroup
+		cfg.ClientOpts = append(cfg.ClientOpts, fastGroup...)
 		return cfg
 	}())
 	r.Until(t, "restarted Run to drain the topic", func() bool { return e.Drained(t) })
@@ -329,7 +329,7 @@ func TestFailedDLQPublishDoesNotSettleSource(t *testing.T) {
 		return nil
 	})
 	cfg.DLQTopic = e.Topic + ".dlq-missing" // never created
-	cfg.ClientOpts = []kgo.Opt{kgo.UnknownTopicRetries(1)}
+	cfg.ClientOpts = append(cfg.ClientOpts, kgo.UnknownTopicRetries(1))
 	err := harness.Start(t, ctx, cfg).Wait(t, harness.WaitFor)
 	if err == nil {
 		t.Fatal("Run returned nil though the DLQ write failed")
@@ -459,7 +459,7 @@ func TestDLQWriteConfirmedBeforeSourceCommit(t *testing.T) {
 		return nil
 	})
 	cfg.DLQTopic = dlqTopic
-	cfg.ClientOpts = []kgo.Opt{kgo.WithHooks(log)}
+	cfg.ClientOpts = append(cfg.ClientOpts, kgo.WithHooks(log))
 	logs := &syncBuf{}
 	cfg.Logger = slog.New(slog.NewJSONHandler(logs, nil))
 	r := harness.Start(t, ctx, cfg)

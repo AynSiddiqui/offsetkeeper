@@ -200,7 +200,7 @@ func TestEdge_ClientOptsConsumerGroupOverride(t *testing.T) {
 	}
 
 	cfg := e.Cfg(h)
-	cfg.ClientOpts = []kgo.Opt{kgo.ConsumerGroup(otherGroup)}
+	cfg.ClientOpts = append(cfg.ClientOpts, kgo.ConsumerGroup(otherGroup))
 
 	e.Produce(t, "cg-override", 1)
 
@@ -398,7 +398,7 @@ func TestEdge_ClientOptsSeedBrokersElsewhere(t *testing.T) {
 	}
 
 	cfg := e.Cfg(h)
-	cfg.ClientOpts = []kgo.Opt{kgo.SeedBrokers("127.0.0.1:1")}
+	cfg.ClientOpts = append(cfg.ClientOpts, kgo.SeedBrokers("127.0.0.1:1"))
 
 	e.Produce(t, "seed-override", 2)
 
@@ -641,7 +641,15 @@ func tryGroupState(brokers []string, group string) (state string, members int, o
 	defer cl.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	gs, err := kadm.NewClient(cl).DescribeGroups(ctx, group)
+	adm := kadm.NewClient(cl)
+	if testenv.ConsumerProtocol() { // DescribeGroups does not see a KIP-848 group
+		gs, err := adm.DescribeConsumerGroups(ctx, group)
+		if err != nil || gs[group].Err != nil {
+			return "", 0, false
+		}
+		return gs[group].State, len(gs[group].Members), true
+	}
+	gs, err := adm.DescribeGroups(ctx, group)
 	if err != nil || gs[group].Err != nil {
 		return "", 0, false
 	}

@@ -40,6 +40,13 @@ func backoffDelay(base time.Duration, failed int) time.Duration {
 // error and when ctx is done: a cancelled run must neither wait out a backoff
 // nor start another attempt, so the wait selects on ctx instead of sleeping.
 func retry(ctx context.Context, maxAttempts int, base time.Duration, fn func(context.Context) error) (int, error) {
+	return retryNotify(ctx, maxAttempts, base, fn, nil)
+}
+
+// retryNotify is retry plus onFail, called with the failed attempt, its error and
+// the backoff just before each wait: only when another attempt is scheduled, so
+// not once the cancel is seen.
+func retryNotify(ctx context.Context, maxAttempts int, base time.Duration, fn func(context.Context) error, onFail func(attempt int, err error, backoff time.Duration)) (int, error) {
 	for attempt := 1; ; attempt++ {
 		err := fn(ctx)
 		if err == nil {
@@ -49,7 +56,11 @@ func retry(ctx context.Context, maxAttempts int, base time.Duration, fn func(con
 		if attempt >= maxAttempts || errors.As(err, &perm) || ctx.Err() != nil {
 			return attempt, err
 		}
-		timer := time.NewTimer(backoffDelay(base, attempt))
+		d := backoffDelay(base, attempt)
+		if onFail != nil {
+			onFail(attempt, err, d)
+		}
+		timer := time.NewTimer(d)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

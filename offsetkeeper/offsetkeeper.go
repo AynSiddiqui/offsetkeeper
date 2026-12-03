@@ -9,6 +9,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -21,7 +22,8 @@ const (
 	// maxPollRecords bounds a batch: while a rebalance is in progress, its
 	// handlers and retries must finish within the group rebalance timeout, so a
 	// batch must not be unbounded.
-	maxPollRecords = 500
+	maxPollRecords        = 500
+	defaultMaxConcurrency = 64
 	// commitTimeout bounds every batch commit. A commit must survive the cancel
 	// that ended the handlers (shutdown, error exit), so it ignores ctx and
 	// needs its own limit.
@@ -31,6 +33,17 @@ const (
 	leaveTimeout = 5 * time.Second
 )
 
+// Ordering is how records of one partition are scheduled.
+type Ordering int
+
+const (
+	// ByPartition handles one record of a partition at a time, in offset order.
+	ByPartition Ordering = iota
+	// ByKey handles records of one partition in parallel across keys, and one
+	// at a time in offset order within a key.
+	ByKey
+)
+
 // Handler processes one record. Its return value is the only settlement:
 // nil = done; error = retry, then DLQ (or stop). Wrap with Permanent to skip retries.
 //
@@ -38,10 +51,13 @@ const (
 // fields (a produce rewrites its Partition and Offset) and the commit and the
 // DLQ record still use the record as it was polled. The contents of Key, Value
 // and Headers are shared with that record and must not be modified in place; the
-// DLQ keeps them. Handler is called concurrently for different partitions and
-// sequentially, in offset order, within one partition, so state shared across
-// records needs its own locking. A record can be delivered more than once (a
-// crash or rebalance before its commit, a replay), so make the handler idempotent.
+// DLQ keeps them. Handler is called concurrently for different partitions, so
+// state shared across records needs its own locking. With Ordering ByPartition
+// (the default) it is called sequentially, in offset order, within one partition.
+// With Ordering ByKey it is called concurrently for different keys of one
+// partition (at most MaxConcurrency calls at once), and sequentially, in offset
+// order, for one key. A record can be delivered more than once (a crash or
+// rebalance before its commit, a replay), so make the handler idempotent.
 // Handlers must honour ctx: on shutdown Run waits for in-flight handlers to
 // return without an internal drain timeout.
 type Handler func(ctx context.Context, r *kgo.Record) error
@@ -78,6 +94,23 @@ type Config struct {
 	// Records above ~1 MB need kgo.ProducerBatchMaxBytes in ClientOpts for the
 	// DLQ write, as franz-go defaults to ~1 MB producer batches.
 	ClientOpts []kgo.Opt
+	// Ordering is ByPartition (0, the default) or ByKey. With ByKey, records of
+	// one partition with different keys run in parallel and records with equal
+	// key bytes run one at a time in offset order; a nil key is one lane per
+	// partition and an empty non-nil key is a key of its own. The commit is still
+	// the contiguous settled prefix per partition, so a record settled beyond an
+	// unsettled one is handled again after a crash. With ByKey the handler runs
+	// concurrently for different keys of one partition.
+	Ordering Ordering
+	// MaxConcurrency bounds how many Handler calls run at once in the whole Run
+	// (ByKey only; only the Handler call holds a slot, not a retry backoff, the
+	// failure log or a DLQ produce). 0 means 64.
+	// Negative, or nonzero with ByPartition, is rejected. If one poll spans more
+	// partitions than MaxConcurrency, Run logs a Warn once: v0.2 runs one handler
+	// per partition.
+	MaxConcurrency int
+	// Hooks are optional observers; the zero value observes nothing.
+	Hooks Hooks
 }
 
 // withDefaults validates c and fills defaults. It does not modify c.
@@ -95,6 +128,12 @@ func (c Config) withDefaults() (Config, error) {
 		return c, fmt.Errorf("offsetkeeper: Config.MaxAttempts must be >= 0, got %d", c.MaxAttempts)
 	case c.Backoff < 0:
 		return c, fmt.Errorf("offsetkeeper: Config.Backoff must be >= 0, got %s", c.Backoff)
+	case c.Ordering != ByPartition && c.Ordering != ByKey:
+		return c, fmt.Errorf("offsetkeeper: Config.Ordering must be ByPartition or ByKey, got %d", c.Ordering)
+	case c.MaxConcurrency < 0:
+		return c, fmt.Errorf("offsetkeeper: Config.MaxConcurrency must be >= 0, got %d", c.MaxConcurrency)
+	case c.MaxConcurrency != 0 && c.Ordering == ByPartition:
+		return c, fmt.Errorf("offsetkeeper: Config.MaxConcurrency %d needs Config.Ordering ByKey", c.MaxConcurrency)
 	case c.DLQTopic != "" && slices.Contains(c.Topics, c.DLQTopic):
 		// A dead letter would be consumed again, fail again and be re-dead-lettered forever.
 		return c, fmt.Errorf("offsetkeeper: Config.DLQTopic %q must not be in Config.Topics", c.DLQTopic)
@@ -111,6 +150,9 @@ func (c Config) withDefaults() (Config, error) {
 	if c.Backoff == 0 {
 		c.Backoff = defaultBackoff
 	}
+	if c.Ordering == ByKey && c.MaxConcurrency == 0 {
+		c.MaxConcurrency = defaultMaxConcurrency
+	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()
 	}
@@ -119,16 +161,43 @@ func (c Config) withDefaults() (Config, error) {
 
 // worker is the state shared by the per-partition goroutines of one Run.
 type worker struct {
-	cfg Config
-	cl  *kgo.Client
+	cfg    Config
+	cl     *kgo.Client
+	sem    chan struct{} // MaxConcurrency handler slots; nil means no bound (ByPartition)
+	closed atomic.Bool   // set when Run is returning: no hook starts after it
+	warned bool          // MaxConcurrency Warn logged; touched only by batch
 }
 
-// partResult is one partition's outcome for a batch. Each goroutine writes only
-// its own partResult; Run reads them after wg.Wait.
-type partResult struct {
-	settled *kgo.Record // last record of the contiguous settled prefix; nil if none
-	cur     *kgo.Record // record being handled now; names the culprit if the goroutine dies
-	err     error       // non-nil: a record could not be settled and Run must stop
+// newWorker returns the worker for cfg, which withDefaults has validated.
+func newWorker(cfg Config, cl *kgo.Client) *worker {
+	w := &worker{cfg: cfg, cl: cl}
+	if cfg.Ordering == ByKey {
+		w.sem = make(chan struct{}, cfg.MaxConcurrency)
+	}
+	return w
+}
+
+// item is one record's outcome in a batch. Only its lane's goroutine writes it,
+// and batch reads it after wg.Wait.
+type item struct {
+	rec               *kgo.Record
+	done              bool
+	lastErr           error
+	admitted, started time.Time // poll returned; first attempt started
+	settledAt         time.Time
+}
+
+// laneResult is one lane's outcome for a batch. Each lane goroutine writes only
+// its own laneResult; batch reads them after wg.Wait.
+type laneResult struct {
+	cur *item // record being handled now; names the culprit if the goroutine dies
+	err error // non-nil: a record could not be settled and Run must stop
+}
+
+// partBatch is one partition's records in a batch, in offset order, and its lanes.
+type partBatch struct {
+	items []*item
+	lanes []*laneResult
 }
 
 // Run consumes until ctx is cancelled (returns nil) or a record cannot be settled
@@ -174,7 +243,8 @@ func Run(ctx context.Context, cfg Config) error {
 		cl.Close()
 	}()
 
-	w := &worker{cfg: cfg, cl: cl}
+	w := newWorker(cfg, cl)
+	defer w.closed.Store(true) // runs before the client closes
 	// Checking ctx first means a Run that starts cancelled never polls.
 	for ctx.Err() == nil {
 		fetches := cl.PollRecords(ctx, maxPollRecords)
@@ -196,11 +266,13 @@ func Run(ctx context.Context, cfg Config) error {
 	return nil
 }
 
-// batch handles one poll: one goroutine per partition, then one synchronous
-// commit of every partition's settled prefix. It commits even when it is about
-// to return an error or the ctx is done, so work already settled is not redone.
+// batch handles one poll: one goroutine per lane (a partition is one lane with
+// ByPartition), then one synchronous commit of every partition's settled prefix.
+// It commits even when it is about to return an error or the ctx is done, so
+// work already settled is not redone.
 func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
-	// A failure in one partition cancels the others: Run is about to return, so
+	admitted := time.Now()
+	// A failure in one lane cancels the others: Run is about to return, so
 	// their remaining records would only be redelivered. Handlers that fail
 	// because of this cancel are unsettled, same as on shutdown.
 	bctx, cancel := context.WithCancel(ctx)
@@ -209,7 +281,7 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 	// Group by topic/partition ourselves: EachPartition may visit one partition
 	// several times (split fetches), which would run two goroutines on it at once
 	// and let a later chunk's commit jump past an earlier chunk's failure. One
-	// goroutine per partition then holds by construction.
+	// lane per key (or per partition) then holds by construction.
 	type topicPart struct {
 		topic     string
 		partition int32
@@ -219,49 +291,70 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 		k := topicPart{r.Topic, r.Partition}
 		byPart[k] = append(byPart[k], r)
 	})
+	if w.cfg.Ordering == ByKey && len(byPart) > w.cfg.MaxConcurrency && !w.warned {
+		w.warned = true
+		w.cfg.Logger.Warn("offsetkeeper: Config.MaxConcurrency is below the partitions of one poll; v0.2 runs one handler per partition", "max_concurrency", w.cfg.MaxConcurrency, "partitions", len(byPart))
+	}
 
 	var (
-		wg      sync.WaitGroup
-		results []*partResult
+		wg    sync.WaitGroup
+		parts []*partBatch
 	)
 	for _, recs := range byPart {
 		// kgo hands a partition's records out in offset order; sorting makes the
 		// order we commit by independent of that.
 		slices.SortFunc(recs, func(a, b *kgo.Record) int { return cmp.Compare(a.Offset, b.Offset) })
-		res := &partResult{}
-		results = append(results, res)
-		wg.Go(func() {
-			returned := false
-			defer func() {
-				if returned {
-					return
+		pb := &partBatch{items: make([]*item, len(recs))}
+		for i, r := range recs {
+			pb.items[i] = &item{rec: r, admitted: admitted}
+		}
+		parts = append(parts, pb)
+		for _, lane := range w.lanes(pb.items) {
+			res := &laneResult{}
+			pb.lanes = append(pb.lanes, res)
+			wg.Go(func() {
+				returned := false
+				defer func() {
+					if returned {
+						return
+					}
+					// The goroutine is unwinding without returning: runtime.Goexit
+					// (t.FailNow, t.Skip, a library) that recover() cannot stop.
+					// The record in hand is neither settled nor failed, and kgo
+					// will not redeliver the rest of the batch, so Run must stop
+					// or the next batch's commit would skip it.
+					r := res.cur.rec
+					res.err = fmt.Errorf("offsetkeeper: handler or hook for %s/%d offset %d did not return (runtime.Goexit)", r.Topic, r.Partition, r.Offset)
+					cancel()
+				}()
+				w.runLane(bctx, lane, res)
+				returned = true
+				if res.err != nil {
+					cancel()
 				}
-				// The goroutine is unwinding without returning: runtime.Goexit
-				// (t.FailNow, t.Skip, a library) that recover() cannot stop.
-				// res.settled still holds the prefix settled so far, but the
-				// record in hand is neither settled nor failed, and kgo will not
-				// redeliver the rest of the batch, so Run must stop or the next
-				// batch's commit would skip it.
-				res.err = fmt.Errorf("offsetkeeper: handler for %s/%d offset %d did not return (runtime.Goexit)", res.cur.Topic, res.cur.Partition, res.cur.Offset)
-				cancel()
-			}()
-			w.partition(bctx, recs, res)
-			returned = true
-			if res.err != nil {
-				cancel()
-			}
-		})
+			})
+		}
 	}
 	wg.Wait()
 
-	var toCommit []*kgo.Record
-	var errs []error
-	for _, res := range results {
-		if res.settled != nil {
-			toCommit = append(toCommit, res.settled)
+	// The prefix of a partition is the leading run of settled items, whichever
+	// lane settled them; a lane's stop leaves a hole that ends the prefix.
+	var (
+		toCommit []*kgo.Record
+		prefix   = make([]int, len(parts))
+		errs     []error
+	)
+	for i, pb := range parts {
+		for prefix[i] < len(pb.items) && pb.items[prefix[i]].done {
+			prefix[i]++
 		}
-		if res.err != nil {
-			errs = append(errs, res.err)
+		if k := prefix[i]; k > 0 {
+			toCommit = append(toCommit, pb.items[k-1].rec)
+		}
+		for _, l := range pb.lanes {
+			if l.err != nil {
+				errs = append(errs, l.err)
+			}
 		}
 	}
 	if len(toCommit) > 0 {
@@ -270,47 +363,106 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 		defer ccancel()
 		// CommitRecords commits offset+1 of the highest record per partition with
 		// no contiguity check, so we pass only the last record of each settled prefix.
-		if err := w.cl.CommitRecords(cctx, toCommit...); err != nil {
-			errs = append(errs, fmt.Errorf("offsetkeeper: commit: %w", err))
+		cerr := w.cl.CommitRecords(cctx, toCommit...)
+		if cerr != nil {
+			errs = append(errs, fmt.Errorf("offsetkeeper: commit: %w", cerr))
+		}
+		if w.cfg.Hooks.OnCommit != nil {
+			for i, pb := range parts {
+				if k := prefix[i]; k > 0 {
+					safeHook(w, "OnCommit", w.cfg.Hooks.OnCommit, commitEvent(pb.items, k, cerr))
+				}
+			}
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// partition settles recs (one partition, offset order) one at a time and records
-// the last record of the settled prefix in res.settled as each record settles, so
-// the prefix survives even if this goroutine dies midway (see batch). It stops at
-// the first record that is not settled: a later record must never be handled, or
-// committed, past it. res.err stays nil when it stopped because ctx is done.
-func (w *worker) partition(ctx context.Context, recs []*kgo.Record, res *partResult) {
-	for _, r := range recs {
+// commitEvent describes the commit attempt of items[:k], k > 0, of one partition.
+// Its numbers describe that attempted prefix whether or not the commit succeeded.
+func commitEvent(items []*item, k int, err error) CommitEvent {
+	var latest time.Time
+	var gap time.Duration
+	for _, it := range items[:k] {
+		if it.settledAt.After(latest) {
+			latest = it.settledAt
+		}
+		gap = max(gap, latest.Sub(it.settledAt)) // it was committable only once every lower offset had settled
+	}
+	last := items[k-1].rec
+	return CommitEvent{Topic: last.Topic, Partition: last.Partition, Offset: last.Offset + 1, Records: k, GapWait: gap, InFlight: len(items) - k, Err: err}
+}
+
+// runLane settles items (one lane, offset order) one at a time and stops at the
+// first record that is not settled: a later record of the lane must never be
+// handled, and the prefix must never reach past it. res.err stays nil when it
+// stopped because ctx is done.
+func (w *worker) runLane(ctx context.Context, items []*item, res *laneResult) {
+	for _, it := range items {
 		if ctx.Err() != nil {
 			return
 		}
-		res.cur = r
-		ok, err := w.settle(ctx, r)
-		if !ok {
+		res.cur = it
+		if ok, err := w.settle(ctx, it); !ok {
 			res.err = err
 			return
 		}
-		// Set even if ctx was cancelled meanwhile: the handler already returned
-		// nil, and shutdown must commit such records.
-		res.settled = r
 	}
 }
 
-// settle reports whether r is settled: its handler returned nil, or its DLQ
-// record was acked. (false, nil) means ctx ended first and r stays unsettled;
-// (false, err) means Run must stop.
-func (w *worker) settle(ctx context.Context, r *kgo.Record) (bool, error) {
-	attempts, err := retry(ctx, w.cfg.MaxAttempts, w.cfg.Backoff, func(ctx context.Context) error {
-		err := w.handle(ctx, r)
-		if err != nil && ctx.Err() == nil {
-			w.cfg.Logger.Warn("offsetkeeper: handler failed", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "err", err)
+// acquire takes a MaxConcurrency slot, or returns ctx.Err() if ctx ends first.
+// Only the handler call holds a slot, never a backoff wait or a DLQ produce.
+func (w *worker) acquire(ctx context.Context) error {
+	if w.sem == nil {
+		return nil
+	}
+	select {
+	case w.sem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	// select picks at random when both are ready; a cancelled run must not start a handler.
+	if err := ctx.Err(); err != nil {
+		<-w.sem
+		return err
+	}
+	return nil
+}
+
+func (w *worker) release() {
+	if w.sem != nil {
+		<-w.sem
+	}
+}
+
+// settle reports whether it.rec is settled: its handler returned nil, or its DLQ
+// record was acked; it then records the outcome in it. (false, nil) means ctx
+// ended first and the record stays unsettled; (false, err) means Run must stop.
+func (w *worker) settle(ctx context.Context, it *item) (bool, error) {
+	r := it.rec
+	attempts, err := retryNotify(ctx, w.cfg.MaxAttempts, w.cfg.Backoff, func(ctx context.Context) error {
+		if err := w.acquire(ctx); err != nil {
+			return err
+		}
+		// handle frees the slot on return, so the logs below run without one: a
+		// slow log sink must not hold up other keys.
+		err := w.handle(ctx, it)
+		if err != nil {
+			it.lastErr = err
+			var pe *panicError
+			if errors.As(err, &pe) {
+				w.cfg.Logger.Error("offsetkeeper: handler panic", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "panic", pe.val, "stack", string(pe.stack))
+			}
+			if ctx.Err() == nil {
+				w.cfg.Logger.Warn("offsetkeeper: handler failed", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "err", err)
+			}
 		}
 		return err
+	}, func(attempt int, err error, backoff time.Duration) {
+		safeHook(w, "OnRetry", w.cfg.Hooks.OnRetry, RetryEvent{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Attempt: attempt, Err: err, Backoff: backoff})
 	})
 	if err == nil {
+		w.finish(it, attempts, false)
 		return true, nil
 	}
 	if ctx.Err() != nil {
@@ -330,20 +482,43 @@ func (w *worker) settle(ctx context.Context, r *kgo.Record) (bool, error) {
 	}
 	// Without this line a MaxAttempts=1 failure is indistinguishable from a dropped record.
 	w.cfg.Logger.Warn("offsetkeeper: dead-lettered", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "dlq_topic", w.cfg.DLQTopic, "attempts", attempts)
+	w.finish(it, attempts, true)
 	return true, nil
 }
 
-// handle calls the handler and turns a panic into an error carrying the panic
-// value, so one bad record cannot kill the process or its partition.
-func (w *worker) handle(ctx context.Context, r *kgo.Record) (err error) {
+// finish marks it settled and fires OnSettled.
+func (w *worker) finish(it *item, attempts int, dead bool) {
+	it.done, it.settledAt = true, time.Now()
+	r := it.rec
+	safeHook(w, "OnSettled", w.cfg.Hooks.OnSettled, SettleEvent{
+		Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Attempts: attempts, DeadLettered: dead, LastErr: it.lastErr,
+		QueueWait: it.started.Sub(it.admitted), HandleTime: it.settledAt.Sub(it.started),
+	})
+}
+
+// panicError is a recovered handler panic; settle logs it once the slot is free.
+type panicError struct {
+	val   any
+	stack []byte
+}
+
+func (e *panicError) Error() string { return fmt.Sprintf("handler panic: %v", e.val) }
+
+// handle makes one attempt for it under the slot the caller acquired and frees
+// the slot on return, panic or runtime.Goexit. A panic becomes a *panicError, so
+// one bad record cannot kill the process or its partition.
+func (w *worker) handle(ctx context.Context, it *item) (err error) {
+	defer w.release()
+	if it.started.IsZero() {
+		it.started = time.Now()
+	}
 	defer func() {
 		if p := recover(); p != nil {
-			w.cfg.Logger.Error("offsetkeeper: handler panic", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "panic", p, "stack", string(debug.Stack()))
-			err = fmt.Errorf("handler panic: %v", p)
+			err = &panicError{p, debug.Stack()}
 		}
 	}()
 	// A fresh copy per attempt: kgo's produce path rewrites Partition and Offset
-	// on a record it is given, and r is what the commit and the DLQ read.
-	c := *r
+	// on a record it is given, and it.rec is what the commit and the DLQ read.
+	c := *it.rec
 	return w.cfg.Handler(ctx, &c)
 }
