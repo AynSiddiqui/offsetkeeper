@@ -12,6 +12,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 - CLI: a warning when the password file or client key is readable by group or others.
 - CLI: connection errors say which flags to check (credentials, mechanism, untrusted or misnamed certificate, missing client certificate).
 - `examples/`: silent-commit, slow-key, poison-pill and an OpenTelemetry hooks recipe.
+- Releases attach `offsetkeeper` CLI binaries (linux, darwin, windows; amd64, arm64) with SHA-256 checksums and build provenance, and an OpenSSF Scorecard workflow.
 
 ### Changed
 

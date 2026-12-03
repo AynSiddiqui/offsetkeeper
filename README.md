@@ -6,6 +6,7 @@
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/AynSiddiqui/offsetkeeper/offsetkeeper.svg)](https://pkg.go.dev/github.com/AynSiddiqui/offsetkeeper/offsetkeeper)
 [![CI](https://github.com/AynSiddiqui/offsetkeeper/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AynSiddiqui/offsetkeeper/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/AynSiddiqui/offsetkeeper/badge)](https://scorecard.dev/viewer/?uri=github.com/AynSiddiqui/offsetkeeper)
 [![Release](https://img.shields.io/github/v/release/AynSiddiqui/offsetkeeper)](https://github.com/AynSiddiqui/offsetkeeper/releases)
 [![License](https://img.shields.io/github/license/AynSiddiqui/offsetkeeper)](LICENSE)
 
@@ -148,6 +149,8 @@ go install github.com/AynSiddiqui/offsetkeeper/cmd/offsetkeeper@v0.3.0
 # Or, from a checkout:
 go install ./cmd/offsetkeeper
 ```
+
+Releases after v0.3.0 also attach binary archives to the [releases page](https://github.com/AynSiddiqui/offsetkeeper/releases). Verify a download before unpacking it: `gh attestation verify <file> --repo AynSiddiqui/offsetkeeper --signer-workflow AynSiddiqui/offsetkeeper/.github/workflows/release.yml`.
 
 ### Local demo
 
