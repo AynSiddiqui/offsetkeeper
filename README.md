@@ -73,6 +73,15 @@ func main() {
 }
 ```
 
+## Examples
+
+Runnable programs in [examples/](examples/), each with sample output:
+
+- [silent-commit](examples/silent-commit/): a hand-rolled loop commits past a failed record; offsetkeeper does not (no Docker).
+- [slow-key](examples/slow-key/): one slow key with `ByPartition` and `ByKey` (no Docker).
+- [poison-pill](examples/poison-pill/): bad JSON to the DLQ, `dlq list`, fix, `dlq replay` (Docker).
+- [otel](examples/otel/): OpenTelemetry spans and metrics from `Config.Hooks` (no Docker, separate module).
+
 ## When to use it, when not to
 
 | Use offsetkeeper when | Look elsewhere when |
@@ -262,12 +271,10 @@ The library takes any franz-go option through `Config.ClientOpts`, including TLS
 | | Tested in CI |
 |---|---|
 | Go | 1.26.x and 1.27.x (in-process kfake broker) |
-| Apache Kafka | 4.4.0 (Go 1.27.x) |
-| Redpanda | v26.2.7 (Go 1.27.x) |
+| Apache Kafka | 3.9.2 (classic) and 4.4.0 (classic and KIP-848) on Go 1.27.x |
+| Redpanda | v26.2.7 (classic) on Go 1.27.x |
 
-The module uses franz-go v1.22.4. Other broker versions are not tested here.
-
-The KIP-848 consumer group protocol (`kgo.ServerSideBalancer()` in `Config.ClientOpts`) was tested outside CI on Apache Kafka 4.4.0, with `ByPartition` and with batch `ByKey`. No other broker or version is tested with it.
+The module uses franz-go v1.22.4 (`go 1.26.0` minimum). Other broker versions are not tested here. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the exact compatibility matrix across broker, group protocol (`classic` / `KIP-848`), `Ordering`, and Go version.
 
 ## Roadmap
 
