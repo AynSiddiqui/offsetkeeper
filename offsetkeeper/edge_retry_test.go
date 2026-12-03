@@ -554,7 +554,7 @@ func TestEdgeCommitTimeout(t *testing.T) {
 
 // A broker that goes silent (black hole) must not stall shutdown: Run returns
 // within commitTimeout + leaveTimeout (+ about 2s of kgo's own Close waits,
-// client.go:1425 and :1447) of the cancel, not after kgo's unbounded
+// client.go:1424 and :1446) of the cancel, not after kgo's unbounded
 // LeaveGroup retries (52-72s measured).
 func TestRun_BrokerBlackholeBoundedShutdown(t *testing.T) {
 	if testing.Short() {

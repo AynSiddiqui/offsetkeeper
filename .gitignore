@@ -1,7 +1,6 @@
 *.test
 *.out
 coverage.*
-/offsetkeeper
 .idea/
 .vscode/
 go.work
