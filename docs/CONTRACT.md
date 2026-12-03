@@ -110,7 +110,8 @@ cluster, Apache Kafka and Redpanda.
     when a poll spans more partitions than `MaxConcurrency`.
     Proof: `TestMaxConcurrencyBound`, `TestDLQHoldsNoSlotAndWaitsForAck`,
     `TestBackoffDoesNotHoldSlot`, `TestSlotNotHeldWhileLogging`,
-    `TestSemaphoreOnlyForByKey`, `TestMaxConcurrencyWarn` (internal).
+    `TestSemaphoreOnlyForByKey`, `TestMaxConcurrencyWarn`, `TestNoSlotAfterCancel`
+    (internal).
 11. **Failure isolation.** With `ByKey`, a key that is retrying or dead-lettering
     blocks only its own lane. The commit never passes its unsettled record, and
     its lane continues after the DLQ ack.
@@ -129,16 +130,18 @@ cluster, Apache Kafka and Redpanda.
 14. **Hooks.** Each hook in `Config.Hooks` fires once per event and may be nil.
     `OnSettled` and `OnRetry` run on the lane goroutines, `OnCommit` on `Run`'s
     goroutine after the commit returns. `OnRetry` fires only when another attempt
-    is scheduled, never for a `Permanent` error or after a cancel. A hook that
-    panics is recovered and logged at `Error`; `Run` carries on. A hook must
-    return normally: `runtime.Goexit` in a hook stops `Run` as in a handler. No
-    hook starts after `Run` returns. `CommitEvent` numbers describe the attempted
-    prefix; check `Err` before reading them as committed. Hooks apply to both
-    orderings.
+    is scheduled, never for a `Permanent` error and not once the cancel is seen.
+    A hook that panics is recovered and logged at `Error`; `Run` carries on. A
+    hook must return normally: `runtime.Goexit` in `OnSettled` or `OnRetry` stops
+    `Run` as in a handler; in `OnCommit` the goroutine that called `Run` exits
+    (the commit has already returned). No hook starts after `Run` returns.
+    `CommitEvent` numbers describe the attempted prefix; check `Err` before
+    reading them as committed. Hooks apply to both orderings.
     Proof: `TestHooksSettledRetryCommit`, `TestHookPanicDoesNotStopRun`,
-    `TestNoHookAfterRun`, `TestSafeHookSkipsAfterClosed`,
-    `TestNoRetryEventWithoutRetry`, `TestCommitEventMetrics`,
-    `TestSettleEventDurations` (internal), `TestCommitHookReportsError` (kfake only).
+    `TestNoHookAfterRun`, `TestSafeHookSkipsAfterClosed` (internal),
+    `TestNoRetryEventWithoutRetry` (internal), `TestCommitEventMetrics`
+    (internal), `TestSettleEventDurations` (internal),
+    `TestCommitHookReportsError` (kfake only).
 
 ## Not promised
 
@@ -168,6 +171,11 @@ cluster, Apache Kafka and Redpanda.
   for in-flight partition handlers to return (`wg.Wait`) before committing
   settled offsets and returning; there is no internal drain timeout. Handlers
   must honour `ctx.Done()`.
+- **A commit that outwaits a rebalance.** With the default cooperative
+  balancer, a batch committed while the member's rejoin is in flight waits for
+  the join and sync. Past 10s, `Run` returns `commit: context deadline
+  exceeded`, even on a healthy cluster; the batch is redelivered (guarantee 5).
+  Supervise `Run` and restart it.
 - **Termination on topic deletion.** If a consumed topic is deleted while
   `Run` is active, franz-go reports fetch errors which `Run` logs at `Warn`, and
   `Run` continues running without crashing or terminating.

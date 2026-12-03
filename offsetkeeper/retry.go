@@ -44,7 +44,8 @@ func retry(ctx context.Context, maxAttempts int, base time.Duration, fn func(con
 }
 
 // retryNotify is retry plus onFail, called with the failed attempt, its error and
-// the backoff just before each wait: only when another attempt is scheduled.
+// the backoff just before each wait: only when another attempt is scheduled, so
+// not once the cancel is seen.
 func retryNotify(ctx context.Context, maxAttempts int, base time.Duration, fn func(context.Context) error, onFail func(attempt int, err error, backoff time.Duration)) (int, error) {
 	for attempt := 1; ; attempt++ {
 		err := fn(ctx)

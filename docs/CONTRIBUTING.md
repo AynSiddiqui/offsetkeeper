@@ -51,6 +51,15 @@ BREAKING CHANGE: what breaks and how to migrate.   (only when it does)
 - No sign-off (DCO) needed: inbound contributions are under the Apache-2.0
   license, section 5.
 
+## CI checks
+- `tidy`: `go mod tidy` must leave `go.mod` and `go.sum` unchanged.
+- `api-compat` (PRs only): `gorelease` against the previous stable tag. An
+  incompatible change fails unless the title has `!` and the body has a
+  `BREAKING CHANGE:` footer. Editing the title or body does not rerun it, and
+  "Re-run jobs" reuses the old text: push a commit or close and reopen the PR.
+- Scheduled, not on PRs: `nightly` (race tests, `-count=20`, then the lane and
+  hook tests, failing if fewer than 19 of them ran) and a weekly `govulncheck`.
+
 ## Review
 - One logical change per PR. Small PRs get reviewed; large ones get split.
 - Treat each review comment as a ticket: change the code or reply with why not.

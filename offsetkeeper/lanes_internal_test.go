@@ -229,6 +229,22 @@ func TestSlotNotHeldWhileLogging(t *testing.T) {
 	<-done
 }
 
+// A free slot and a done ctx are both ready, and select picks between them at
+// random: acquire must refuse every time, or a cancelled run starts a handler.
+func TestNoSlotAfterCancel(t *testing.T) {
+	w := &worker{sem: make(chan struct{}, 1)}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	cancel()
+	for i := range 64 {
+		if err := w.acquire(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("acquire #%d on a cancelled ctx = %v, want context.Canceled", i, err)
+		}
+	}
+	if n := len(w.sem); n != 0 {
+		t.Errorf("%d slots held after refused acquires, want 0", n)
+	}
+}
+
 // OnRetry fires only when another attempt is scheduled: not for a cancelled run,
 // not for a Permanent error. A cancel logs no handler Warn; a Permanent error does.
 func TestNoRetryEventWithoutRetry(t *testing.T) {

@@ -1,0 +1,30 @@
+name: nightly
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+# No concurrency group on purpose: a nightly run is never cancelled.
+jobs:
+  stress:
+    runs-on: ubuntu-latest
+    # About 1.5x one CI `go test -race -count=1` step (about 90s) times 20.
+    # Local 12-core run of -count=20 took 1012s; hosted runners are smaller.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version: "1.27.x"}
+      # No test calls testing.Short yet, so -short is a forward-looking no-op.
+      # -timeout replaces go test's 10m per-package default, which -count=20 exceeds.
+      - run: go test -race -count=20 -short -timeout=40m ./...
+      # The lane and hook tests again, on their own. -run matching nothing still
+      # exits 0, so count the distinct tests that ran.
+      - name: lane and hook tests
+        run: |
+          set -euo pipefail
+          go test -race -count=20 -run 'Key|Lane|Hook|Slot' -timeout=20m -v ./offsetkeeper/ ./test/edge/ | tee lanes.log
+          n=$(awk '$1 == "===" && $2 == "RUN" && $3 !~ "/" {seen[$3] = 1} END {for (t in seen) n++; print n + 0}' lanes.log)
+          echo "$n distinct tests ran"
+          [ "$n" -ge 19 ]

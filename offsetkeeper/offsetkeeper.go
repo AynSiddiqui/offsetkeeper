@@ -324,7 +324,7 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 					// will not redeliver the rest of the batch, so Run must stop
 					// or the next batch's commit would skip it.
 					r := res.cur.rec
-					res.err = fmt.Errorf("offsetkeeper: handler for %s/%d offset %d did not return (runtime.Goexit)", r.Topic, r.Partition, r.Offset)
+					res.err = fmt.Errorf("offsetkeeper: handler or hook for %s/%d offset %d did not return (runtime.Goexit)", r.Topic, r.Partition, r.Offset)
 					cancel()
 				}()
 				w.runLane(bctx, lane, res)

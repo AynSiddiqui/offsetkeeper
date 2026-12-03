@@ -7,14 +7,15 @@ import (
 )
 
 // Hooks are optional observers of a Run; nil fields are skipped and the zero
-// value observes nothing. Hooks run on the goroutines that do the work, inside
-// the poll batch, so a slow hook delays its lane or the commit: they must not
-// block, and must be safe for concurrent use. A panic in a hook is recovered and
-// logged at Error. A hook must return normally: runtime.Goexit in a hook
-// (t.FailNow, t.Skip) stops Run as it does in a handler (from OnCommit the
-// goroutine that called Run exits). No hook starts after Run returns. Events
-// carry no key or value, but Err and LastErr come from your handler or the broker
-// and can include user data, so do not export them as metric labels.
+// value observes nothing. Hooks is a value struct with no state of its own; its
+// callbacks must be safe for concurrent use. They run on the goroutines that do
+// the work, inside the poll batch, so a slow hook delays its lane or the commit:
+// they must not block. A panic in a hook is recovered and logged at Error. A
+// hook must return normally: runtime.Goexit in a hook (t.FailNow, t.Skip) stops
+// Run as it does in a handler (from OnCommit the goroutine that called Run
+// exits). No hook starts after Run returns. Events carry no key or value, but
+// Err and LastErr come from your handler or the broker and can include user
+// data, so do not export them as metric labels.
 type Hooks struct {
 	// OnSettled fires when a record settles: its handler returned nil, or its DLQ
 	// record was acked. The commit follows at the end of the batch; a record

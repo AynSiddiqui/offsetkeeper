@@ -4,18 +4,24 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ## [Unreleased]
 
+## [v0.3.0] - 2026-12-03
+
 ### Added
 
-- `Config.Ordering` (`ByPartition`, the default, or `ByKey`): with `ByKey`, records of one partition with different keys run in parallel inside each poll batch, and records with the same key run one at a time in offset order. The commit stays the contiguous settled prefix per partition.
+- `Config.Ordering` (`ByPartition`, the default, or `ByKey`): with `ByKey`, records of one partition with different keys run in parallel inside each poll batch, and records with the same key run one at a time in offset order while the member owns the partition. The commit stays the contiguous settled prefix per partition.
 - `Config.MaxConcurrency`: bounds handler calls running at once in a `Run` with `ByKey` (default 64).
 - `Config.Hooks` with `OnSettled`, `OnRetry` and `OnCommit` observers and their event types.
 - Contract guarantees 9 to 14 and their tests.
 - `docs/IDEMPOTENCY.md`: a deduplication and progress-tracking recipe, including the second dead letter a crash between the DLQ ack and the commit produces.
 - Tested: the KIP-848 consumer group protocol (`kgo.ServerSideBalancer()` in `Config.ClientOpts`) on Apache Kafka 4.4.0, with `ByPartition` and with `ByKey` (batch mode). Other brokers and versions are unverified.
 
-### Fixed
+### Changed
 
-- Docs: CONTRACT 5 now says that a batch committed while a cooperative rejoin is in flight waits for it, and that `Run` returns a commit error if the wait exceeds 10s. The behaviour is not new.
+- Docs: README rewritten for first-time readers (diagram, comparison, FAQ, compatibility); package doc tightened.
+
+### Known issues
+
+- Not new, now documented (CONTRACT 5 and "Not promised"): if a cooperative rejoin stays in flight for more than 10s while a batch commits, `Run` returns `commit: context deadline exceeded`, even on a healthy cluster. The batch is redelivered.
 
 ## [v0.2.2] - 2026-12-02
 
@@ -56,7 +62,8 @@ First release.
 - `offsetkeeper dlq list` (streams rows, escapes free text) and `offsetkeeper dlq replay` (one record, or every record not yet replayed), with `-tls` and a 15s connection check.
 - `CONTRACT.md`, with a named test for every guarantee. Contract and edge-case suites run on kfake, Apache Kafka and Redpanda.
 
-[Unreleased]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.3.0...HEAD
+[v0.3.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.2.2...v0.3.0
 [v0.2.2]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.2.1...v0.2.2
 [v0.2.1]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.2.0...v0.2.1
 [v0.2.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.1.0...v0.2.0

@@ -1,26 +1,44 @@
-# offsetkeeper
+# offsetkeeper: Go Kafka consumer with retries and a dead letter queue (franz-go)
 
-A Kafka consumer runtime for Go on franz-go with retries and a dead-letter
-queue that cannot commit past an unsettled record.
+![offsetkeeper: Go Kafka consumer with retries, a dead letter queue and at-least-once offset commits](docs/assets/banner.svg)
 
-**Status:** v0.2.2. Before v1.0.0 the API may change in a minor release; the [changelog](CHANGELOG.md) says when.
+**A Kafka consumer runtime for Go that commits offsets only after processing: at-least-once delivery, bounded retries, and a dead letter queue whose broker ack comes before the offset commit (with default producer settings), and optional key-ordered concurrency.**
+
+[![Go Reference](https://pkg.go.dev/badge/github.com/AynSiddiqui/offsetkeeper/offsetkeeper.svg)](https://pkg.go.dev/github.com/AynSiddiqui/offsetkeeper/offsetkeeper)
+[![CI](https://github.com/AynSiddiqui/offsetkeeper/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AynSiddiqui/offsetkeeper/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/AynSiddiqui/offsetkeeper)](https://github.com/AynSiddiqui/offsetkeeper/releases)
+[![License](https://img.shields.io/github/license/AynSiddiqui/offsetkeeper)](LICENSE)
+
+- **No commit past a failed record.** The committed offset only covers a contiguous run of records that succeeded or reached the DLQ.
+- **Built-in retries and DLQ.** Set `MaxAttempts` and `DLQTopic`; with default producer settings the source offset waits for the broker's ack of the dead letter.
+- **Key-ordered concurrency, opt in.** With `Ordering: ByKey`, distinct keys of a partition run concurrently and each key stays in order. See [Key-ordered concurrency](#key-ordered-concurrency).
+- **Redrive from the command line.** `offsetkeeper dlq list` and `dlq replay`. Apache-2.0, built on [franz-go](https://github.com/twmb/franz-go).
+
+**Status:** v0.3.0. Before v1.0.0 the API may change in a minor release; the [changelog](CHANGELOG.md) says when.
 
 ```bash
 go get github.com/AynSiddiqui/offsetkeeper/offsetkeeper
 ```
 
-- [docs/CONTRACT.md](docs/CONTRACT.md): what is guaranteed, and the test behind each guarantee
-- [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md): workflow: tests, commits, review and releases
-- [docs/STYLE.md](docs/STYLE.md): how the code is written
+## How a record is processed
 
-## Prerequisites
-
-- Go ≥1.26.
-- A running Kafka cluster (or wire-compatible broker such as Redpanda).
-- Source topics must be pre-created.
-- The DLQ topic must be pre-created as a plain, non-compacted, non-transactional topic with `max.message.bytes` and producer `ProducerBatchMaxBytes` large enough to fit source key, value and headers plus ~4.2 KiB of offsetkeeper headers.
+```mermaid
+flowchart TD
+    F[Fetch a batch, up to 500 records] --> H["Handler: one record at a time per partition (per key with ByKey)"]
+    H -->|nil| S[Settled]
+    H -->|error or panic| R{Attempts left and not Permanent?}
+    R -->|yes| B[Wait: doubling backoff, max 30s] --> H
+    R -->|no| D{DLQTopic set?}
+    D -->|no| X[Run returns an error, record stays uncommitted]
+    D -->|yes| P[Produce to DLQ]
+    P -->|broker ack| S
+    P -->|fails| X
+    S --> C[After the batch: commit each partition's contiguous settled prefix]
+```
 
 ## Quickstart
+
+You need Go 1.26 or newer, a broker on `localhost:9092`, and the topics `my-topic` and `my-topic.dlq` ([local demo](#local-demo) creates all of it with Docker).
 
 ```go
 package main
@@ -55,47 +73,76 @@ func main() {
 }
 ```
 
-## What it guarantees
+## When to use it, when not to
 
-See [docs/CONTRACT.md](docs/CONTRACT.md) for the full contract and test suite.
+| Use offsetkeeper when | Look elsewhere when |
+|---|---|
+| Losing a record is worse than handling it twice | You need exactly-once processing: delivery is at-least-once, so side effects must be idempotent |
+| Records must be handled in order per partition, or per key with distinct keys of a partition concurrent ([`Ordering: ByKey`](#key-ordered-concurrency)) | One slow record must not delay later batches: even with `ByKey`, the next poll waits for the whole batch |
+| A bad record should be retried, then parked in a DLQ | You need non-blocking retry topics: retries here block their partition, and the next poll waits for the whole batch |
+| You run Kafka or a wire-compatible broker such as Redpanda | You use Pulsar, RabbitMQ or another protocol |
+| Handlers take one record at a time | You need a batch handler API |
+
+## Comparison
+
+### Versus your own consume loop
+
+On franz-go, sarama or confluent-kafka-go you can build all of this yourself. These are the parts to write and test:
+
+| Concern | In your own loop | In offsetkeeper |
+|---|---|---|
+| Commit after processing | Turn auto-commit off, commit yourself | Auto-commit is disabled; synchronous commit after each batch |
+| A failure in the middle of a batch | Track the contiguous prefix (franz-go's `CommitRecords` does not check for gaps) | Never commits past an unsettled record |
+| Retries | Bound them, back off, stop on shutdown | `MaxAttempts`, `Backoff`, `Permanent` |
+| Dead letter queue | Produce, wait for the ack, only then commit | Built in |
+| Rebalance and shutdown | Hold the rebalance, commit with a context that outlives cancel | Built in, with [documented limits](docs/CONTRACT.md#not-promised) |
+| Redrive | Write a tool | `offsetkeeper dlq replay` |
+
+The price: you get one record at a time per partition (per key with `ByKey`) and offsetkeeper's commit policy, not your own.
+
+### Other projects with dead-letter handling
+
+Both are Java; notes checked 2026-12-02.
+
+- **Spring Kafka** has dead-letter topics. On a request for a first-class replay API ([#4523](https://github.com/spring-projects/spring-kafka/issues/4523)), a maintainer replied that it "sounds more like service or product not a framework API".
+- **Confluent Parallel Consumer**: the request for max retries and a callback, a potential DLQ hook, was still open ([#196](https://github.com/confluentinc/parallel-consumer/issues/196)).
+
+## Guarantees
+
+[docs/CONTRACT.md](docs/CONTRACT.md) is the full contract; each guarantee there names the test that proves it.
 
 - **At-least-once delivery.** Handlers may see a record more than once and must be idempotent.
-- **Per-partition order.** With the default `Ordering: ByPartition`, records are handled sequentially in offset order within a partition. With `Ordering: ByKey`, per-key order instead (see below).
-- **Confirmed DLQ before commit.** A record that still fails after its retries goes to the DLQ, and its source offset is committed only after the broker acks the DLQ write.
+- **Per-partition order.** With the default `Ordering: ByPartition`, records are handled sequentially in offset order within a partition; with `ByKey`, order is per key instead. There is no order across partitions.
+- **Confirmed DLQ before commit.** A record that still fails after its retries goes to the DLQ, and its source offset is committed only after the broker acks the DLQ write. `ClientOpts` that weaken acks or disable idempotence void this.
 - **No commit past failure.** Offsets never advance beyond an unsettled record (a record that failed without a DLQ, or whose DLQ write failed).
 - **Rebalance timeout.** Handlers and retries must finish within the rebalance timeout if a rebalance begins mid-batch.
 
-## Key-parallel handling
+## Key-ordered concurrency
 
-Set `Ordering: offsetkeeper.ByKey` to run records of one partition in parallel across keys. Records with the same key still run one at a time in offset order, records with a nil key share one lane, and `MaxConcurrency` (default 64) bounds handler calls at once. The commit is still the contiguous settled prefix, so a record settled behind an unsettled one is handled again after a restart: keep handlers [idempotent](docs/IDEMPOTENCY.md). `Config.Hooks` observes settlements, retries and commits (see the `Config` example); its errors can include user data, so do not export them as metric labels.
+New in v0.3.0. By default each partition is handled in order. With `Ordering: offsetkeeper.ByKey`, distinct keys of a partition run concurrently, and records with the same key run one at a time in offset order while this member owns the partition. Records with a nil key share one lane, and `MaxConcurrency` (default 64) bounds handler calls at once in a `Run`. This happens inside one poll batch: the next batch starts after the whole batch has settled and committed. The commit is still the contiguous settled prefix, so a record settled beyond an unsettled one is handled again after a restart: keep handlers [idempotent](docs/IDEMPOTENCY.md). `Config.Hooks` observes settlements, retries and commits; its errors can include user data, so do not export them as metric labels.
 
-`BenchmarkKeyLanes`, 5ms handler, 1000 uniform keys, `MaxConcurrency` 64: `ByKey` reached 12× the throughput of `ByPartition` on 4 partitions and 3.4× on 16. With handlers that return at once it was 6–9% slower. Settings: in-process kfake broker, Go 1.27.4, Linux amd64, i5-10500H, GOMAXPROCS 12, 400 records of 256 B per iteration, `MaxAttempts` 3, 10 runs. One machine, not a promise.
+Measured on an in-process kfake broker (not a real one), 5 ms handler, uniform keys, `MaxConcurrency` 64: `ByKey` had 12.1× the throughput of v0.2.2 on 4 partitions and 3.37× on 16. With a 0 ms handler `ByKey` was 6–9% slower than v0.2.2. Settings: Intel i5-10500H, GOMAXPROCS 12, Linux amd64, Go 1.27.4, 1000 keys, 400 records of 256 B per iteration, `MaxAttempts` 3, 10 runs of `BenchmarkKeyLanes`. One machine, not a promise.
 
 ## Operating
 
-- **Topics & sizing:** Pre-create source topics. A DLQ record equals source key+value+headers plus ~4.2 KiB of offsetkeeper headers; the DLQ topic `max.message.bytes` and producer `ProducerBatchMaxBytes` must both fit it. Records above ~1 MB need `kgo.ProducerBatchMaxBytes` in `ClientOpts` for the DLQ write (franz-go default producer batch limit is ~1 MB). If a consumed topic is deleted while running, it is logged as a fetch error and `Run` keeps running.
-- **Time budget:** Budget serial handlers, retries, backoffs, DLQ writes and commits to finish within the group rebalance timeout if a rebalance begins mid-batch. On shutdown, `Run` waits for in-flight handlers to return before committing (no internal drain timeout); handlers must honour `ctx`.
+- **Topics & sizing:** Pre-create source topics, and the DLQ topic as a plain, non-compacted, non-transactional topic. A DLQ record equals source key+value+headers plus ~4.2 KiB of offsetkeeper headers; the DLQ topic `max.message.bytes` and producer `ProducerBatchMaxBytes` must both fit it. Records above ~1 MB need `kgo.ProducerBatchMaxBytes` in `ClientOpts` for the DLQ write (franz-go default producer batch limit is ~1 MB). If a consumed topic is deleted while running, it is logged as a fetch error and `Run` keeps running.
+- **Time budget:** Budget serial handlers (per partition, or per key with `ByKey`), retries, backoffs, DLQ writes and commits to finish within the group rebalance timeout if a rebalance begins mid-batch. On shutdown, `Run` waits for in-flight handlers to return before committing (no internal drain timeout); handlers must honour `ctx`.
 - **Replay limits:** Run one `dlq replay` at a time per DLQ. Replay routes via the partitioner and strips reserved `offsetkeeper.` headers. Subject to broker retention and group offset expiry (which can cause duplicates); `ReplayOne` does not advance the bulk checkpoint. An invisible tail offset waits until cancelled (Ctrl-C).
-- **CLI flags:** The CLI connects via plaintext by default, or with `-tls` using system roots; SASL is not supported.
 
-## When not to use
-
-- **Non-Kafka brokers:** offsetkeeper targets Kafka (and Kafka-wire-compatible brokers like Redpanda) via franz-go; it does not support Pulsar, RabbitMQ, or other messaging protocols.
-- **Exactly-once processing:** Delivery is at-least-once; side effects must be idempotent.
-- **Key-parallel processing beyond one batch:** `ByKey` parallelises keys inside a poll batch; the next batch starts only after the whole batch settled and committed, so one slow record holds up every key behind the batch barrier.
-
-## DLQ tools
+## DLQ tools: list and replay dead letters
 
 Install the CLI tool:
 
 ```bash
-go install github.com/AynSiddiqui/offsetkeeper/cmd/offsetkeeper@v0.2.2
+go install github.com/AynSiddiqui/offsetkeeper/cmd/offsetkeeper@v0.3.0
 
 # Or, from a checkout:
 go install ./cmd/offsetkeeper
 ```
 
 ### Local demo
+
+From a checkout of this repository:
 
 ```bash
 docker compose up -d kafka
@@ -120,7 +167,7 @@ List records in a dead-letter queue (streams rows as they are read; free-text co
 offsetkeeper dlq list -brokers localhost:9092 -topic my-topic.dlq
 ```
 
-Replay records back to their source topics (use `-tls` for TLS clusters with system roots):
+Replay records back to their source topics. The CLI connects in plaintext, or with `-tls` using system root CAs; SASL is not supported.
 
 ```bash
 # Replay all records not yet replayed by a previous full replay
@@ -130,11 +177,73 @@ offsetkeeper dlq replay -brokers localhost:9092 -topic my-topic.dlq
 offsetkeeper dlq replay -brokers localhost:9092 -topic my-topic.dlq -partition 0 -offset 42
 ```
 
-Running `replay` without `-partition` and `-offset` replays every record not yet replayed by a previous full replay (tracked via a consumer group). A single-record replay is not tracked. Run only one replay at a time per DLQ topic.
+Running `replay` without `-partition` and `-offset` replays every record not yet replayed by a previous full replay (tracked via a consumer group). A single-record replay is not tracked. A replayed record is produced to its source topic again, so every group consuming that topic receives it, after records already there.
+
+## FAQ
+
+### How do I add a dead letter queue to a Kafka consumer in Go?
+
+Create the DLQ topic, then set `Config.DLQTopic`. The dead letter keeps the source key, value and headers and adds `offsetkeeper.*` headers naming the source topic, partition, offset, error and attempt count.
+
+### How do I retry failed records with franz-go before sending them to a DLQ?
+
+Return an error from the handler. `MaxAttempts` is the total number of attempts (default 3) and `Backoff` the first delay (default 100ms), doubled up to 30s. Wrap an error in `offsetkeeper.Permanent` to skip the retries.
+
+### How do I commit a Kafka offset only after processing succeeds?
+
+`Run` does it: auto-commit is off, and after each batch it commits, per partition, only up to the last record before the first unsettled one. A record is settled when the handler returns nil or its dead letter is acked.
+
+### Can this stop my Kafka consumer from losing messages?
+
+It never commits past a record that has not succeeded or reached the DLQ, so a crash redelivers instead of skipping. It cannot protect against topic retention expiring records before they are read, a broker or topic configured to lose acknowledged writes, `ClientOpts` that weaken DLQ acks, or a handler that returns nil before its work is durable.
+
+### Can I handle different keys of one partition concurrently?
+
+Yes, set `Ordering: offsetkeeper.ByKey`. Each key stays in offset order while the member owns the partition, and the commit never passes an unsettled record. See [Key-ordered concurrency](#key-ordered-concurrency).
+
+### What happens to a poison pill?
+
+With a DLQ it is retried (or not, if `Permanent`), dead-lettered, and the partition moves on. Without one, `Run` returns an error and the record is delivered again on restart. Deserialization is yours: handlers get the raw `*kgo.Record`.
+
+### What if the DLQ write fails?
+
+`Run` commits what already settled and returns the error. The failed record stays uncommitted and is redelivered. See [CONTRACT.md](docs/CONTRACT.md#not-promised) for the case of a broker that never answers.
+
+### Does it support SASL and TLS?
+
+The library takes any franz-go option through `Config.ClientOpts`, including TLS and SASL. The CLI supports plaintext, or TLS with system root CAs; it has no SASL.
+
+## Compatibility
+
+| | Tested in CI |
+|---|---|
+| Go | 1.26.x and 1.27.x (in-process kfake broker) |
+| Apache Kafka | 4.4.0 (Go 1.27.x) |
+| Redpanda | v26.2.7 (Go 1.27.x) |
+
+The module uses franz-go v1.22.4. Other broker versions are not tested here.
+
+The KIP-848 consumer group protocol (`kgo.ServerSideBalancer()` in `Config.ClientOpts`) was tested outside CI on Apache Kafka 4.4.0, with `ByPartition` and with batch `ByKey`. No other broker or version is tested with it.
+
+## Roadmap
+
+**Planned, not in v0.3.0:**
+
+- SASL, custom CA and mTLS in the CLI.
+
+Follow [issues](https://github.com/AynSiddiqui/offsetkeeper/issues) and the [changelog](CHANGELOG.md).
+
+## Documentation
+
+- [Go reference](https://pkg.go.dev/github.com/AynSiddiqui/offsetkeeper/offsetkeeper)
+- [docs/CONTRACT.md](docs/CONTRACT.md): what is guaranteed, and the test behind each guarantee
+- [docs/IDEMPOTENCY.md](docs/IDEMPOTENCY.md): deduplicating handlers and tracking progress
+- [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md): workflow: tests, commits, review and releases
+- [docs/STYLE.md](docs/STYLE.md): how the code is written
 
 ## Contributing
 
-See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for workflow and commits, [docs/STYLE.md](docs/STYLE.md) for code rules, and [docs/SECURITY.md](docs/SECURITY.md) to report a vulnerability.
+See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) to contribute, and [docs/SECURITY.md](docs/SECURITY.md) to report a vulnerability.
 
 ## How this is built
 
