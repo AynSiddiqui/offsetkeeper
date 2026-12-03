@@ -167,7 +167,7 @@ List records in a dead-letter queue (streams rows as they are read; free-text co
 offsetkeeper dlq list -brokers localhost:9092 -topic my-topic.dlq
 ```
 
-Replay records back to their source topics. The CLI connects in plaintext, or with `-tls` using system root CAs; SASL is not supported.
+Replay records back to their source topics. The CLI connects in plaintext unless told otherwise (see [TLS and SASL](#tls-and-sasl)).
 
 ```bash
 # Replay all records not yet replayed by a previous full replay
@@ -178,6 +178,40 @@ offsetkeeper dlq replay -brokers localhost:9092 -topic my-topic.dlq -partition 0
 ```
 
 Running `replay` without `-partition` and `-offset` replays every record not yet replayed by a previous full replay (tracked via a consumer group). A single-record replay is not tracked. A replayed record is produced to its source topic again, so every group consuming that topic receives it, after records already there.
+
+### TLS and SASL
+
+Both subcommands take the same connection flags. These, except `-tls` with the system root CAs, are not in the v0.3.0 release: until the next release, install from a checkout.
+
+| Flag | Meaning |
+|---|---|
+| `-tls` | Connect over TLS, verifying brokers with the system root CAs |
+| `-tls-ca <file>` | Trust only the CAs in this PEM file |
+| `-tls-cert <file>`, `-tls-key <file>` | Client certificate and unencrypted private key (PEM) for mutual TLS |
+| `-tls-server-name <name>` | Verify this name in every broker certificate instead of the broker's host |
+| `-sasl-mechanism <m>` | `plain`, `scram-sha-256` or `scram-sha-512` |
+| `-sasl-user <user>` | SASL username |
+| `-sasl-password-file <file>` | Read the password from a file; one trailing newline is ignored |
+| `-sasl-allow-plaintext` | Allow `plain` without TLS, which sends the password unencrypted |
+
+Any `-tls-*` flag turns TLS on. The password comes from `OFFSETKEEPER_SASL_PASSWORD` or `-sasl-password-file` (set only one); no flag takes it as a value, so it stays out of `ps` and shell history. The CLI replaces the password with `[redacted]` in its error messages. `plain` without TLS is refused unless you pass `-sasl-allow-plaintext`; SCRAM is allowed without TLS, but the records then travel unencrypted. There is no option to skip certificate verification.
+
+```bash
+# SASL_SSL with SCRAM-SHA-512 and a private CA
+read -rs OFFSETKEEPER_SASL_PASSWORD && export OFFSETKEEPER_SASL_PASSWORD
+offsetkeeper dlq list -brokers broker:9093 -topic my-topic.dlq \
+  -tls-ca ca.pem -sasl-mechanism scram-sha-512 -sasl-user ops
+
+# Mutual TLS
+offsetkeeper dlq replay -brokers broker:9094 -topic my-topic.dlq \
+  -tls-ca ca.pem -tls-cert client.crt -tls-key client.key
+```
+
+The SASL and mutual TLS paths are tested against Apache Kafka 4.4.0 outside CI, from a checkout with Docker:
+
+```bash
+OFFSETKEEPER_AUTH_KAFKA=1 go test -race -count=1 -run TestAuthKafka -v ./cmd/offsetkeeper/
+```
 
 ## FAQ
 
@@ -211,7 +245,7 @@ With a DLQ it is retried (or not, if `Permanent`), dead-lettered, and the partit
 
 ### Does it support SASL and TLS?
 
-The library takes any franz-go option through `Config.ClientOpts`, including TLS and SASL. The CLI supports plaintext, or TLS with system root CAs; it has no SASL.
+The library takes any franz-go option through `Config.ClientOpts`, including TLS and SASL. The CLI supports TLS (system or custom CA, mutual TLS) and SASL PLAIN and SCRAM; see [TLS and SASL](#tls-and-sasl). OAuth, Kerberos and AWS IAM are not supported by the CLI.
 
 ## Compatibility
 
@@ -226,10 +260,6 @@ The module uses franz-go v1.22.4. Other broker versions are not tested here.
 The KIP-848 consumer group protocol (`kgo.ServerSideBalancer()` in `Config.ClientOpts`) was tested outside CI on Apache Kafka 4.4.0, with `ByPartition` and with batch `ByKey`. No other broker or version is tested with it.
 
 ## Roadmap
-
-**Planned, not in v0.3.0:**
-
-- SASL, custom CA and mTLS in the CLI.
 
 Follow [issues](https://github.com/AynSiddiqui/offsetkeeper/issues) and the [changelog](CHANGELOG.md).
 

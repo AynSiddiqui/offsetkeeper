@@ -4,6 +4,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ## [Unreleased]
 
+### Added
+
+- CLI: `-tls-ca`, `-tls-cert` and `-tls-key` (mutual TLS) and `-tls-server-name`; any of them turns TLS on.
+- CLI: SASL with `-sasl-mechanism plain|scram-sha-256|scram-sha-512` and `-sasl-user`. The password comes from `OFFSETKEEPER_SASL_PASSWORD` or `-sasl-password-file`, never from a flag value, and is redacted from error messages. `plain` without TLS is refused unless `-sasl-allow-plaintext` is given.
+- CLI: connection errors say which flags to check (credentials, mechanism, untrusted or misnamed certificate, missing client certificate).
+
+### Changed
+
+- CLI: unexpected positional arguments are counted, no longer echoed (one may be a password).
+
 ## [v0.3.0] - 2026-12-03
 
 ### Added

@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"flag"
 	"fmt"
 	"io"
@@ -84,15 +83,10 @@ func parseBrokers(raw string) []string {
 	return list
 }
 
-// newClient creates a client for brokers, over TLS with the system root CAs when
-// useTLS is set. It fails fast by pinging the brokers with a 15s timeout.
-// There is no SASL; the CLI is for clusters that need nothing else.
-func newClient(ctx context.Context, brokers []string, useTLS bool) (*kgo.Client, error) {
-	opts := []kgo.Opt{kgo.SeedBrokers(brokers...)}
-	if useTLS {
-		opts = append(opts, kgo.DialTLSConfig(new(tls.Config)))
-	}
-	cl, err := kgo.NewClient(opts...)
+// newClient creates a client for brokers with the connection options of
+// [connFlags]. It fails fast by pinging the brokers with a 15s timeout.
+func newClient(ctx context.Context, brokers []string, connOpts []kgo.Opt) (*kgo.Client, error) {
+	cl, err := kgo.NewClient(append([]kgo.Opt{kgo.SeedBrokers(brokers...)}, connOpts...)...)
 	if err != nil {
 		return nil, fmt.Errorf("create client: %w", err)
 	}
@@ -100,7 +94,7 @@ func newClient(ctx context.Context, brokers []string, useTLS bool) (*kgo.Client,
 	defer cancel()
 	if err := cl.Ping(pctx); err != nil {
 		cl.Close()
-		return nil, fmt.Errorf("connect to brokers %s: %w (check -tls: omit if plaintext, pass if TLS required)", strings.Join(brokers, ","), err)
+		return nil, fmt.Errorf("connect to brokers %s: %w (%s)", strings.Join(brokers, ","), err, connectHint(err))
 	}
 	return cl, nil
 }
@@ -114,7 +108,8 @@ func escape(s string) string {
 
 func validateCommon(fs *flag.FlagSet, brokers, topic string, stderr io.Writer) ([]string, bool) {
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
+		// Not echoed: a stray argument may be a password.
+		fmt.Fprintf(stderr, "unexpected positional arguments (%d)\n", fs.NArg())
 		fs.Usage()
 		return nil, false
 	}
@@ -153,12 +148,12 @@ func runDLQ(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 func runDLQList(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	fs := initFlagSet("dlq list", "offsetkeeper dlq list -brokers <brokers> -topic <topic> [-tls]\n\n"+
+	fs := initFlagSet("dlq list", "offsetkeeper dlq list -brokers <brokers> -topic <topic> "+connUsage+"\n\n"+
 		"Rows print as they arrive: offsets in order within a partition, partitions interleaved.\n"+
 		"source_topic and error are escaped (\\t, \\n, \\\\, \\\", non-printable bytes) so each record is one line.", stderr)
 	brokers := fs.String("brokers", "", "comma-separated Kafka broker addresses (required)")
 	topic := fs.String("topic", "", "DLQ topic name (required)")
-	useTLS := fs.Bool("tls", false, "connect over TLS using the system root CAs (no SASL)")
+	conn := addConnFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -166,8 +161,15 @@ func runDLQList(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	if !ok {
 		return 2
 	}
+	connOpts, secret, err := conn.options(fs)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		fs.Usage()
+		return 2
+	}
+	stderr = redact(stderr, secret)
 
-	cl, err := newClient(ctx, brokerList, *useTLS)
+	cl, err := newClient(ctx, brokerList, connOpts)
 	if err != nil {
 		fmt.Fprintf(stderr, "offsetkeeper: %v\n", err)
 		return 1
@@ -203,10 +205,10 @@ func runDLQList(ctx context.Context, args []string, stdout, stderr io.Writer) in
 }
 
 func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	fs := initFlagSet("dlq replay", "offsetkeeper dlq replay -brokers <brokers> -topic <topic> [-partition <partition> -offset <offset>] [-tls]", stderr)
+	fs := initFlagSet("dlq replay", "offsetkeeper dlq replay -brokers <brokers> -topic <topic> [-partition <partition> -offset <offset>] "+connUsage, stderr)
 	brokers := fs.String("brokers", "", "comma-separated Kafka broker addresses (required)")
 	topic := fs.String("topic", "", "DLQ topic name (required)")
-	useTLS := fs.Bool("tls", false, "connect over TLS using the system root CAs (no SASL)")
+	conn := addConnFlags(fs)
 	partition := fs.Int("partition", -1, "partition of the DLQ record to replay (must be given with -offset)")
 	offset := fs.Int64("offset", -1, "offset of the DLQ record to replay (must be given with -partition)")
 	if err := fs.Parse(args); err != nil {
@@ -243,7 +245,15 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return 2
 	}
 
-	cl, err := newClient(ctx, brokerList, *useTLS)
+	connOpts, secret, err := conn.options(fs)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		fs.Usage()
+		return 2
+	}
+	stderr = redact(stderr, secret)
+
+	cl, err := newClient(ctx, brokerList, connOpts)
 	if err != nil {
 		fmt.Fprintf(stderr, "offsetkeeper: %v\n", err)
 		return 1
