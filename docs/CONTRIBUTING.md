@@ -136,9 +136,22 @@ Full rules and sources: [STYLE.md](STYLE.md). The short list:
   For the first release tag (`v0.1.0`), run `gorelease -base=none -version=v0.1.0`.
   An incompatible change needs a major bump (or `0.y` minor while pre-1.0)
   and a `BREAKING CHANGE:` footer.
-- Release steps: green CI on `main`, stage the dated `## [vX.Y.Z] - YYYY-MM-DD` section in `CHANGELOG.md` (with its compare link) and the README status and install pin, tag `vX.Y.Z`
-  (annotated), push the tag, create the GitHub release from the changelog
-  section. Releases are not signed and ship no SBOM.
+- Release steps: green CI on `main`, bump the exact Go patch pinned in
+  `release.yml` to the latest release (Dependabot does not), stage the dated `## [vX.Y.Z] - YYYY-MM-DD` section in `CHANGELOG.md` (with its compare link) and the README status and install pin, tag `vX.Y.Z`
+  (annotated), push the tag. Pushing the tag publishes: the release workflow
+  (`.github/workflows/release.yml`) builds the CLI binaries and creates the
+  GitHub release with that changelog section as its notes. The release stays a
+  draft until the provenance is attested; the last step then publishes it. Do
+  not create or publish the release by hand. Check that the workflow passed.
+- **Release recovery**: if the workflow failed, delete only the leftover draft
+  release, keep the tag, and rerun the workflow. Never move a published tag;
+  ship a correction as a new version.
+- A green Scorecard run does not prove that the badge updated; publication
+  errors are only warnings.
+- **Provenance**: the CLI binary archives carry SLSA build provenance. Verify a
+  downloaded archive with
+  `gh attestation verify <file> --repo AynSiddiqui/offsetkeeper --signer-workflow AynSiddiqui/offsetkeeper/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z`.
+  The Go module source is not signed, and there is no SBOM.
 - **Post-tag smoke test** in a fresh module without `replace`:
   ```bash
   SMOKE_DIR=$(mktemp -d)
