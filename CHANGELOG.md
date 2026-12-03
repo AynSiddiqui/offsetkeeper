@@ -4,6 +4,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ## [Unreleased]
 
+### Added
+
+- `Config.Ordering` (`ByPartition`, the default, or `ByKey`): with `ByKey`, records of one partition with different keys run in parallel inside each poll batch, and records with the same key run one at a time in offset order. The commit stays the contiguous settled prefix per partition.
+- `Config.MaxConcurrency`: bounds handler calls running at once in a `Run` with `ByKey` (default 64).
+- `Config.Hooks` with `OnSettled`, `OnRetry` and `OnCommit` observers and their event types.
+- Contract guarantees 9 to 14 and their tests.
+- `docs/IDEMPOTENCY.md`: a deduplication and progress-tracking recipe, including the second dead letter a crash between the DLQ ack and the commit produces.
+- Tested: the KIP-848 consumer group protocol (`kgo.ServerSideBalancer()` in `Config.ClientOpts`) on Apache Kafka 4.4.0, with `ByPartition` and with `ByKey` (batch mode). Other brokers and versions are unverified.
+
+### Fixed
+
+- Docs: CONTRACT 5 now says that a batch committed while a cooperative rejoin is in flight waits for it, and that `Run` returns a commit error if the wait exceeds 10s. The behaviour is not new.
+
 ## [v0.2.2] - 2026-12-02
 
 ### Fixed

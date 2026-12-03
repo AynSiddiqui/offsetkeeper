@@ -165,7 +165,7 @@ func TestEdgeRecordShapes_1MiBValue(t *testing.T) {
 	})
 	cfg.DLQTopic = dlqTopic
 	cfg.MaxAttempts = 1
-	cfg.ClientOpts = []kgo.Opt{kgo.ProducerBatchMaxBytes(2 << 20)}
+	cfg.ClientOpts = append(cfg.ClientOpts, kgo.ProducerBatchMaxBytes(2<<20))
 
 	r := harness.Start(t, ctx, cfg)
 	r.Until(t, "handled 1MiB record and dead-lettered", func() bool {

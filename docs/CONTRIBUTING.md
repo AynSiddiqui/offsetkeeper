@@ -93,6 +93,9 @@ Full rules and sources: [STYLE.md](STYLE.md). The short list:
   `OFFSETKEEPER_BROKERS=localhost:9092 go test -race -count=1 ./...`
   (Redpanda: `localhost:19092`). Auto topic creation is off; tests create
   topics via kadm.
+- KIP-848 probe: add `OFFSETKEEPER_GROUP_PROTOCOL=consumer` (Kafka 4.4) and
+  run `-run TestConsumerProtocolProbe -v ./offsetkeeper/`; the log shows what
+  the broker says about the group.
 - Each test uses a unique topic and group (`internal/testenv`) so tests never
   share state.
 - Say "real-broker untested" in the PR if you did not run the broker suites.

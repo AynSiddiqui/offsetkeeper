@@ -60,10 +60,16 @@ func main() {
 See [docs/CONTRACT.md](docs/CONTRACT.md) for the full contract and test suite.
 
 - **At-least-once delivery.** Handlers may see a record more than once and must be idempotent.
-- **Per-partition order.** Records are handled sequentially in offset order within a partition.
+- **Per-partition order.** With the default `Ordering: ByPartition`, records are handled sequentially in offset order within a partition. With `Ordering: ByKey`, per-key order instead (see below).
 - **Confirmed DLQ before commit.** A record that still fails after its retries goes to the DLQ, and its source offset is committed only after the broker acks the DLQ write.
 - **No commit past failure.** Offsets never advance beyond an unsettled record (a record that failed without a DLQ, or whose DLQ write failed).
 - **Rebalance timeout.** Handlers and retries must finish within the rebalance timeout if a rebalance begins mid-batch.
+
+## Key-parallel handling
+
+Set `Ordering: offsetkeeper.ByKey` to run records of one partition in parallel across keys. Records with the same key still run one at a time in offset order, records with a nil key share one lane, and `MaxConcurrency` (default 64) bounds handler calls at once. The commit is still the contiguous settled prefix, so a record settled behind an unsettled one is handled again after a restart: keep handlers [idempotent](docs/IDEMPOTENCY.md). `Config.Hooks` observes settlements, retries and commits (see the `Config` example); its errors can include user data, so do not export them as metric labels.
+
+`BenchmarkKeyLanes`, 5ms handler, 1000 uniform keys, `MaxConcurrency` 64: `ByKey` reached 12× the throughput of `ByPartition` on 4 partitions and 3.4× on 16. With handlers that return at once it was 6–9% slower. Settings: in-process kfake broker, Go 1.27.4, Linux amd64, i5-10500H, GOMAXPROCS 12, 400 records of 256 B per iteration, `MaxAttempts` 3, 10 runs. One machine, not a promise.
 
 ## Operating
 
@@ -76,7 +82,7 @@ See [docs/CONTRACT.md](docs/CONTRACT.md) for the full contract and test suite.
 
 - **Non-Kafka brokers:** offsetkeeper targets Kafka (and Kafka-wire-compatible brokers like Redpanda) via franz-go; it does not support Pulsar, RabbitMQ, or other messaging protocols.
 - **Exactly-once processing:** Delivery is at-least-once; side effects must be idempotent.
-- **Key-parallel processing:** Records are processed sequentially per partition. If you require concurrent handling of distinct keys within the same partition, offsetkeeper does not support key-parallelism yet.
+- **Key-parallel processing beyond one batch:** `ByKey` parallelises keys inside a poll batch; the next batch starts only after the whole batch settled and committed, so one slow record holds up every key behind the batch barrier.
 
 ## DLQ tools
 

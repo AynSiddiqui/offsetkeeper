@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"sync/atomic"
 
 	"github.com/AynSiddiqui/offsetkeeper/offsetkeeper"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -25,6 +26,35 @@ func ExampleRun() {
 	})
 	if err != nil {
 		log.Fatal(err)
+	}
+}
+
+func ExampleConfig_byKey() {
+	var settled, deadLettered, retries, commitErrors atomic.Int64
+	_ = offsetkeeper.Config{
+		Brokers:  []string{"localhost:9092"},
+		Group:    "billing",
+		Topics:   []string{"invoices"},
+		DLQTopic: "invoices.dlq",
+		// Different keys of a partition run in parallel; one key runs in offset order.
+		Ordering:       offsetkeeper.ByKey,
+		MaxConcurrency: 32,
+		Hooks: offsetkeeper.Hooks{
+			// Hooks must not block and must be safe for concurrent use: count here, export elsewhere.
+			OnSettled: func(e offsetkeeper.SettleEvent) {
+				settled.Add(1)
+				if e.DeadLettered {
+					deadLettered.Add(1)
+				}
+			},
+			OnRetry: func(offsetkeeper.RetryEvent) { retries.Add(1) },
+			OnCommit: func(e offsetkeeper.CommitEvent) {
+				if e.Err != nil {
+					commitErrors.Add(1)
+				}
+			},
+		},
+		Handler: func(context.Context, *kgo.Record) error { return nil },
 	}
 }
 

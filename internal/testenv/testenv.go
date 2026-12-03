@@ -49,6 +49,30 @@ func Brokers(t testing.TB) []string {
 	return Kfake(t).ListenAddrs()
 }
 
+// ConsumerProtocol reports whether OFFSETKEEPER_GROUP_PROTOCOL=consumer asks
+// the suite to run its consumers on the KIP-848 group protocol. Unset means the
+// classic protocol; any other value panics, so a typo cannot pass as a probe run.
+func ConsumerProtocol() bool {
+	switch v := os.Getenv("OFFSETKEEPER_GROUP_PROTOCOL"); v {
+	case "":
+		return false
+	case "consumer":
+		return true
+	default:
+		panic(fmt.Sprintf("OFFSETKEEPER_GROUP_PROTOCOL must be empty or %q, got %q", "consumer", v))
+	}
+}
+
+// GroupOpts returns the client options ConsumerProtocol asks for. kgo falls
+// back to classic without an error when the broker lacks KIP-848, so a test
+// that claims the protocol must ask the broker which one the group uses.
+func GroupOpts() []kgo.Opt {
+	if ConsumerProtocol() {
+		return []kgo.Opt{kgo.ServerSideBalancer()}
+	}
+	return nil
+}
+
 // Kfake starts an in-process single-broker cluster, closed on cleanup. Tests
 // that inject broker faults (Cluster.ControlKey) use it directly; they must
 // skip when OFFSETKEEPER_BROKERS is set, because a real broker cannot be told
