@@ -17,4 +17,4 @@ metric messaging.process.duration count=3 unit=s
 metric offsetkeeper.retries count=1 unit={retry}
 ```
 
-Limits: hooks carry no context or headers, so spans have no producer link and handler spans do not nest under them; the commit span has no duration; handler errors are not exported.
+Limits: hooks carry no context or headers, so spans have no producer link and handler spans do not nest under them; the commit span has no duration; handler errors are not exported. `messaging.client.consumed.messages` counts at settlement (semconv v1.45.0 counts on delivery), and `offsetkeeper.retries` is a custom metric.

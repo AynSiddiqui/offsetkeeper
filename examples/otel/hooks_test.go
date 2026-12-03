@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
@@ -43,5 +46,54 @@ func TestHooksSpans(t *testing.T) {
 		if strings.Contains(all, "example.com rejected") || len(s.Events) != 0 {
 			t.Errorf("%s exports the error text", s.Name)
 		}
+	}
+}
+
+func TestHooksMetrics(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	h, err := otelHooks(sdktrace.NewTracerProvider(), sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)), "g")
+	if err != nil {
+		t.Fatalf("otelHooks: %v", err)
+	}
+	h.OnRetry(offsetkeeper.RetryEvent{Topic: "t", Err: errors.New("again")})
+	h.OnSettled(offsetkeeper.SettleEvent{Topic: "t", HandleTime: 2 * time.Second})
+	h.OnSettled(offsetkeeper.SettleEvent{Topic: "t", DeadLettered: true, HandleTime: time.Second})
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	// "name error.type" -> counter value, or the histogram's sum in seconds.
+	got := map[string]float64{}
+	add := func(name string, set attribute.Set, v float64) {
+		if group, _ := set.Value("messaging.consumer.group.name"); group.AsString() != "g" {
+			t.Errorf("%s group = %q, want g", name, group.AsString())
+		}
+		errType, _ := set.Value("error.type")
+		got[name+" "+errType.AsString()] += v
+	}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			switch d := m.Data.(type) {
+			case metricdata.Sum[int64]:
+				for _, p := range d.DataPoints {
+					add(m.Name, p.Attributes, float64(p.Value))
+				}
+			case metricdata.Histogram[float64]:
+				for _, p := range d.DataPoints {
+					add(m.Name, p.Attributes, p.Sum)
+				}
+			}
+		}
+	}
+	want := map[string]float64{
+		"offsetkeeper.retries ":                     1,
+		"messaging.client.consumed.messages ":       1,
+		"messaging.client.consumed.messages _OTHER": 1,
+		"messaging.process.duration ":               2,
+		"messaging.process.duration _OTHER":         1,
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("metrics = %v, want %v", got, want)
 	}
 }
