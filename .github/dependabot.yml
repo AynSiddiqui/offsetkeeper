@@ -4,10 +4,16 @@ updates:
     directory: /
     schedule: {interval: weekly}
     commit-message: {prefix: build(deps)}
+    # kfake is an untagged module: Dependabot fails with "does not contain package pkg/kfake".
+    ignore:
+      - dependency-name: github.com/twmb/franz-go/pkg/kfake
   - package-ecosystem: gomod
     directory: /examples/otel
     schedule: {interval: weekly}
     commit-message: {prefix: build(deps)}
+    # kfake is an untagged module: Dependabot fails with "does not contain package pkg/kfake".
+    ignore:
+      - dependency-name: github.com/twmb/franz-go/pkg/kfake
   - package-ecosystem: github-actions
     directory: /
     schedule: {interval: weekly}
