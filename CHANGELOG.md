@@ -4,6 +4,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ## [Unreleased]
 
+## [v0.4.0] - 2026-12-03
+
 ### Added
 
 - CLI: `-tls-ca`, `-tls-cert` and `-tls-key` (mutual TLS) and `-tls-server-name`; any of them turns TLS on.
@@ -78,7 +80,8 @@ First release.
 - `offsetkeeper dlq list` (streams rows, escapes free text) and `offsetkeeper dlq replay` (one record, or every record not yet replayed), with `-tls` and a 15s connection check.
 - `CONTRACT.md`, with a named test for every guarantee. Contract and edge-case suites run on kfake, Apache Kafka and Redpanda.
 
-[Unreleased]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.4.0...HEAD
+[v0.4.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.3.0...v0.4.0
 [v0.3.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.2.2...v0.3.0
 [v0.2.2]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.2.1...v0.2.2
 [v0.2.1]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.2.0...v0.2.1
