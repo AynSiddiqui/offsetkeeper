@@ -1,0 +1,23 @@
+version: 2
+builds:
+  - main: ./cmd/offsetkeeper
+    binary: offsetkeeper
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags: [-s -w] # the default ldflags embed the build time
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - {goos: windows, formats: [zip]}
+    files: # fixed mtime: checkout times must not change the archive
+      - {src: LICENSE, info: {mtime: "{{ .CommitDate }}"}}
+      - {src: README.md, info: {mtime: "{{ .CommitDate }}"}}
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+release:
+  draft: true # release.yml publishes it after the provenance is attested
+  prerelease: auto
