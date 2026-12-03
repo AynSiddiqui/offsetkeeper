@@ -144,6 +144,9 @@ Full rules and sources: [STYLE.md](STYLE.md). The short list:
   GitHub release with that changelog section as its notes. The release stays a
   draft until the provenance is attested; the last step then publishes it. Do
   not create or publish the release by hand. Check that the workflow passed.
+- **Tag protection**: the `release tags` ruleset lets only repository admins
+  create, move or delete `v*` tags, so workflow tokens and other collaborators
+  cannot publish or rewrite a release.
 - **Release recovery**: if the workflow failed, delete only the leftover draft
   release, keep the tag, and rerun the workflow. Never move a published tag;
   ship a correction as a new version.
