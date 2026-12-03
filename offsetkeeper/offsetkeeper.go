@@ -134,9 +134,17 @@ type partResult struct {
 // Run consumes until ctx is cancelled (returns nil) or a record cannot be settled
 // (returns the error). If the final commit fails, that error is returned even
 // after a cancel. On shutdown, Run waits for in-flight handlers to return before
-// committing (there is no drain timeout; handlers must honour ctx). A deleted
-// topic is logged as a fetch error and Run keeps running. It creates and closes
-// its own kgo.Client and validates cfg first.
+// committing (there is no drain timeout; handlers must honour ctx). With an
+// unreachable broker it returns about 17s after the cancel, not counting handler
+// time or ClientOpts OnPartitionsRevoked/Lost callbacks, which are unbounded
+// like handlers. While a group join or sync is in flight (for example in a slow
+// rebalance), Run also waits for it: an unanswered join takes about 70s (10s
+// RequestTimeoutOverhead + 60s RebalanceTimeout, both settable through
+// ClientOpts, e.g. [kgo.RebalanceTimeout]), a join followed by an unanswered
+// sync up to about 130s, and no upper bound is promised then. An already sent,
+// unanswered DLQ produce is waited for too (docs/CONTRACT.md guarantee 6). A
+// deleted topic is logged as a fetch error and Run keeps running. It creates and
+// closes its own kgo.Client and validates cfg first.
 func Run(ctx context.Context, cfg Config) error {
 	cfg, err := cfg.withDefaults()
 	if err != nil {
@@ -159,7 +167,7 @@ func Run(ctx context.Context, cfg Config) error {
 		// Close alone hangs if the last poll did not AllowRebalance (error exit).
 		cl.AllowRebalance()
 		// Close would leave with a ctx that never expires; leaving first with a
-		// bounded one makes the Close below return at once (kgo client.go:1372-1375).
+		// bounded one keeps Close from waiting on that request (kgo client.go:1371-1374).
 		lctx, cancel := context.WithTimeout(context.Background(), leaveTimeout)
 		defer cancel()
 		_ = cl.LeaveGroupContext(lctx) // best effort: the session timeout evicts us anyway

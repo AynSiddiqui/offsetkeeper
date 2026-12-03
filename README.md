@@ -3,14 +3,15 @@
 A Kafka consumer runtime for Go on franz-go with retries and a dead-letter
 queue that cannot commit past an unsettled record.
 
-**Status:** v0.2.1. Before v1.0.0 the API may change in a minor release; the [changelog](CHANGELOG.md) says when.
+**Status:** v0.2.2. Before v1.0.0 the API may change in a minor release; the [changelog](CHANGELOG.md) says when.
 
 ```bash
 go get github.com/AynSiddiqui/offsetkeeper/offsetkeeper
 ```
 
 - [docs/CONTRACT.md](docs/CONTRACT.md): what is guaranteed, and the test behind each guarantee
-- [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md): how the code is written
+- [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md): workflow: tests, commits, review and releases
+- [docs/STYLE.md](docs/STYLE.md): how the code is written
 
 ## Prerequisites
 
@@ -82,7 +83,7 @@ See [docs/CONTRACT.md](docs/CONTRACT.md) for the full contract and test suite.
 Install the CLI tool:
 
 ```bash
-go install github.com/AynSiddiqui/offsetkeeper/cmd/offsetkeeper@v0.2.1
+go install github.com/AynSiddiqui/offsetkeeper/cmd/offsetkeeper@v0.2.2
 
 # Or, from a checkout:
 go install ./cmd/offsetkeeper

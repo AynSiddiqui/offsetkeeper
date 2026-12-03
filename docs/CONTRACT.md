@@ -49,7 +49,15 @@ cluster, Apache Kafka and Redpanda.
    handler that fails only because of the cancel is not dead-lettered.
    If the broker is unreachable, `Run` still returns: the final commit is
    bounded at 10s and the group leave at 5s, then kgo's close adds up to 2s,
-   so about 17s after the cancel (handlers excluded; they are not bounded).
+   so about 17s after the cancel (handlers excluded; they are not bounded, and
+   neither are `OnPartitionsRevoked`/`Lost` callbacks set through `ClientOpts`).
+   While a group join or sync is in flight (the first join, or a rebalance),
+   `Run` also waits for it: an unanswered join takes about 70s (10s
+   `RequestTimeoutOverhead` + 60s `RebalanceTimeout`, both settable through
+   `ClientOpts`, e.g. `kgo.RebalanceTimeout`), and a join followed by an
+   unanswered sync up to about 130s; no upper bound is promised then. The 17s
+   also excludes a DLQ produce that was sent and never answered (see Not
+   promised).
    Proof: `TestShutdownDrains`, `TestShutdownDrainsWithDLQ`,
    `TestNoRecordHandledAfterCancel`, `TestRetryBackoffStopsOnShutdown`,
    `TestRun_BrokerBlackholeBoundedShutdown`, `TestRunLeavesGroupOnShutdown`.
