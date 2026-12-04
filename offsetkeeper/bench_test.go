@@ -5,7 +5,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"math/rand/v2"
+	"slices"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -149,4 +153,188 @@ func committed(ctx context.Context, b *testing.B, adm *kadm.Client, group, topic
 		}
 	}
 	return n
+}
+
+const (
+	// barrierRate keeps every case below saturation, so latency shows blocking and
+	// not a backlog that only grows. 1ms handlers on one partition serially take
+	// about 20% of the time; with one key in 64 at 100ms about 55%; that key's own
+	// lane about 31%. ByKey control has well under one handler in flight on average.
+	barrierRate   = 200 // records/s, all partitions together
+	barrierWindow = 5 * time.Second
+	barrierKeys   = 64
+	barrierSlow   = 0 // index of the key that stalls
+)
+
+// BenchmarkBarrier measures per-record latency (handler start minus the
+// producer's CreateTime, which has millisecond resolution; producer and consumer
+// share a clock) under an open-loop producer: records are sent on a fixed
+// schedule whether or not earlier ones have been handled. Keys are uniform over
+// barrierKeys with a fixed seed, and a key always goes to the same partition. In
+// load=stall one key's handler takes 100ms and all others 1ms; fast-* metrics
+// cover the other 63 keys in both loads, so control and stall compare like with
+// like. ns/op is the window length and means nothing. Use -benchtime=1x.
+func BenchmarkBarrier(b *testing.B) {
+	for _, parts := range []int32{1, 4} {
+		for _, load := range []struct {
+			name string
+			slow time.Duration
+		}{{"control", time.Millisecond}, {"stall", 100 * time.Millisecond}} {
+			for _, o := range []struct {
+				name string
+				ord  offsetkeeper.Ordering
+			}{{"ByPartition", offsetkeeper.ByPartition}, {"ByKey", offsetkeeper.ByKey}} {
+				b.Run(fmt.Sprintf("p=%d/load=%s/order=%s", parts, load.name, o.name), func(b *testing.B) {
+					benchBarrier(b, parts, load.slow, o.ord)
+				})
+			}
+		}
+	}
+}
+
+func benchBarrier(b *testing.B, parts int32, slow time.Duration, ord offsetkeeper.Ordering) {
+	brokers := testenv.Brokers(b)
+	topic, group := testenv.Topic(b, brokers, parts), testenv.Group(b)
+	slowKey := strconv.Itoa(barrierSlow)
+	var mu sync.Mutex // guards fast, lagging and produceErr
+	var fast, lagging []time.Duration
+	var produceErr error
+	cfg := offsetkeeper.Config{
+		Brokers: brokers, Group: group, Topics: []string{topic}, Ordering: ord,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Handler: func(ctx context.Context, r *kgo.Record) error {
+			lat := time.Since(r.Timestamp)
+			d := time.Millisecond
+			if r.Key != nil { // the warm-up records are keyless
+				mu.Lock()
+				if string(r.Key) == slowKey {
+					d = slow
+					lagging = append(lagging, lat)
+				} else {
+					fast = append(fast, lat)
+				}
+				mu.Unlock()
+			}
+			select {
+			case <-time.After(d):
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), benchTimeout)
+	var runErr error
+	runDone := make(chan struct{})
+	go func() { runErr = offsetkeeper.Run(ctx, cfg); close(runDone) }()
+	b.Cleanup(func() {
+		cancel()
+		<-runDone
+		if runErr != nil {
+			b.Errorf("Run returned %v", runErr)
+		}
+	})
+
+	// No linger: kgo's default would add its wait to every measured latency.
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RecordPartitioner(kgo.ManualPartitioner()), kgo.ProducerLinger(0))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(cl.Close)
+	adm := kadm.NewClient(cl)
+	var want int64
+	wait := func() {
+		for committed(ctx, b, adm, group, topic) < want {
+			select {
+			case <-time.After(2 * time.Millisecond):
+			case <-runDone:
+				b.Fatalf("Run stopped early: %v", runErr)
+			case <-ctx.Done():
+				b.Fatalf("not all records committed within %s", benchTimeout)
+			}
+		}
+	}
+	warm := make([]*kgo.Record, parts)
+	for i := range warm {
+		warm[i] = &kgo.Record{Topic: topic, Partition: int32(i)}
+	}
+	if err := cl.ProduceSync(ctx, warm...).FirstErr(); err != nil {
+		b.Fatal(err)
+	}
+	want = int64(parts)
+	wait() // the group join and assignment are not part of the measurement
+
+	const records = int(barrierRate * barrierWindow / time.Second)
+	rng := rand.New(rand.NewPCG(1, 2))
+	value := make([]byte, benchSize)
+	var elapsed time.Duration // first produce to last commit
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		b.StartTimer()
+		start := time.Now()
+		for i := range records {
+			select { // a time already past fires at once, so a late send does not shift the schedule
+			case <-time.After(time.Until(start.Add(time.Duration(i) * time.Second / barrierRate))):
+			case <-ctx.Done():
+				b.Fatal(ctx.Err())
+			}
+			k := rng.IntN(barrierKeys)
+			cl.Produce(ctx, &kgo.Record{Topic: topic, Partition: int32(k) % parts, Key: []byte(strconv.Itoa(k)), Value: value}, func(_ *kgo.Record, err error) {
+				if err != nil {
+					mu.Lock()
+					produceErr = err
+					mu.Unlock()
+				}
+			})
+		}
+		b.StopTimer() // the drain is untimed, but its records' latencies count
+		if err := cl.Flush(ctx); err != nil {
+			b.Fatal(err)
+		}
+		mu.Lock()
+		err := produceErr
+		mu.Unlock()
+		if err != nil {
+			b.Fatal(err)
+		}
+		want += int64(records)
+		wait()
+		elapsed += time.Since(start)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if got := len(fast) + len(lagging); got != records*b.N {
+		b.Fatalf("handled %d records, want %d: a redelivery would skew the percentiles", got, records*b.N)
+	}
+	ms := func(s []time.Duration, p float64) float64 {
+		return float64(percentile(s, p)) / float64(time.Millisecond)
+	}
+	b.ReportMetric(ms(fast, 0.50), "fast-p50-ms")
+	b.ReportMetric(ms(fast, 0.99), "fast-p99-ms")
+	b.ReportMetric(ms(fast, 1), "fast-max-ms")
+	if slow > time.Millisecond {
+		b.ReportMetric(ms(lagging, 0.99), "slow-p99-ms")
+	}
+	b.ReportMetric(float64(records*b.N)/elapsed.Seconds(), "records/s")
+}
+
+// percentile returns the nearest-rank p-quantile (0 < p <= 1) of s, which must
+// not be empty. It sorts s.
+func percentile(s []time.Duration, p float64) time.Duration {
+	slices.Sort(s)
+	return s[int(math.Ceil(p*float64(len(s))))-1]
+}
+
+func TestPercentile(t *testing.T) {
+	s := make([]time.Duration, 200)
+	for i := range s {
+		s[i] = time.Duration(200 - i) // 200 down to 1
+	}
+	for p, want := range map[float64]time.Duration{0.50: 100, 0.99: 198, 1: 200} {
+		if got := percentile(s, p); got != want {
+			t.Errorf("percentile(1..200, %v) = %d, want %d", p, got, want)
+		}
+	}
 }
