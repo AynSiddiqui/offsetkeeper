@@ -1,0 +1,74 @@
+name: spec
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 0" # weekly: the long runs (NoFIFO, Streaming)
+  push:
+    branches: [main]
+    paths: ["docs/spec/**"]
+  pull_request:
+    paths: ["docs/spec/**"]
+permissions:
+  contents: read
+# Superseded PR runs are cancelled; pushes to main run to completion.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  tlc:
+    name: tlc (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # expect: "pass", or the invariant TLC must report as violated.
+        # minutes: the short ones took 2-65s on a local 12-thread machine.
+        # long: runs only on workflow_dispatch and the weekly schedule, so a
+        # PR touching docs/spec is not held for hours.
+        # NoFIFO and Streaming have never completed, so theirs are guesses:
+        # NoFIFO reached 25.6M distinct states in 10 local minutes with the
+        # queue still growing; Streaming is larger and gets close to the
+        # 360-minute limit of a hosted job. Lower both after a first green run.
+        include:
+          - {name: BrokenFence, cfg: BrokenFence, expect: NoOldOwnerRewind, minutes: 15}
+          - {name: BrokenChain, cfg: BrokenChain, expect: SameKeyOneAtATimeInOffsetOrder, minutes: 10}
+          - {name: ChainFixed, cfg: BrokenChain, expect: pass, minutes: 10, fix_chain: true}
+          - {name: SilentRejoin, cfg: SilentRejoin, expect: CheckpointMonotonic, minutes: 15}
+          - {name: NoFIFO, cfg: NoFIFO, expect: pass, minutes: 240, long: true}
+          - {name: Streaming, cfg: Streaming, expect: pass, minutes: 350, long: true}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ !matrix.long || github.event_name != 'pull_request' && github.event_name != 'push' }}
+        with: {persist-credentials: false}
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: ${{ !matrix.long || github.event_name != 'pull_request' && github.event_name != 'push' }}
+        with: {distribution: temurin, java-version: "21"}
+      - name: fetch tla2tools 1.7.4
+        if: ${{ !matrix.long || github.event_name != 'pull_request' && github.event_name != 'push' }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
+      - name: model check
+        if: ${{ !matrix.long || github.event_name != 'pull_request' && github.event_name != 'push' }}
+        working-directory: docs/spec
+        shell: bash
+        env:
+          CFG: ${{ matrix.cfg }}.cfg
+          EXPECT: ${{ matrix.expect }}
+          FIX_CHAIN: ${{ matrix.fix_chain }}
+        run: |
+          if [ "$FIX_CHAIN" = true ]; then
+            sed -i 's/BrokenChain = TRUE/BrokenChain = FALSE/' "$CFG"
+            grep -q 'BrokenChain = FALSE' "$CFG"
+          fi
+          heap=$(awk '/^MemTotal/ {print int($2 / 1024 * 0.6)}' /proc/meminfo)
+          rc=0
+          java -XX:+UseParallelGC "-Xmx${heap}m" -cp "$RUNNER_TEMP/tla2tools.jar" tlc2.TLC \
+            -workers auto -metadir "$RUNNER_TEMP/states" -config "$CFG" Streaming.tla | tee "$RUNNER_TEMP/tlc.log" || rc=$?
+          if [ "$EXPECT" = pass ]; then
+            [ "$rc" -eq 0 ] && grep -q '^Model checking completed. No error has been found.' "$RUNNER_TEMP/tlc.log"
+          else
+            # 12 is TLC's exit code for a violated invariant.
+            [ "$rc" -eq 12 ] && grep -qx "Error: Invariant $EXPECT is violated." "$RUNNER_TEMP/tlc.log"
+          fi
