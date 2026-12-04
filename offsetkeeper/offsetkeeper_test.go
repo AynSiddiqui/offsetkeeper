@@ -92,6 +92,28 @@ func TestConfigValidation(t *testing.T) {
 	}
 }
 
+func TestConfigNameLengths(t *testing.T) {
+	long := func(n int) string { return strings.Repeat("a", n) }
+	for name, tc := range map[string]struct {
+		mut   func(*Config)
+		field string // "" means valid
+	}{
+		"group at limit":      {func(c *Config) { c.Group = long(16382) }, ""},
+		"group over limit":    {func(c *Config) { c.Group = long(16383) }, "Config.Group"},
+		"dlq at limit":        {func(c *Config) { c.DLQTopic = long(249) }, ""},
+		"dlq over limit":      {func(c *Config) { c.DLQTopic = long(250) }, "Config.DLQTopic"},
+		"dlq bytes not runes": {func(c *Config) { c.DLQTopic = strings.Repeat("é", 125) }, "Config.DLQTopic"}, // 125 runes, 250 bytes
+		"long regex pattern":  {func(c *Config) { c.Topics, c.ClientOpts = []string{long(250)}, []kgo.Opt{kgo.ConsumeRegex()} }, ""},
+	} {
+		c := validConfig()
+		tc.mut(&c)
+		_, err := c.withDefaults()
+		if tc.field == "" && err != nil || tc.field != "" && (err == nil || !strings.Contains(err.Error(), tc.field)) {
+			t.Errorf("%s: withDefaults error = %v, want field %q", name, err, tc.field)
+		}
+	}
+}
+
 type customErr struct{}
 
 func (*customErr) Error() string { return "custom" }

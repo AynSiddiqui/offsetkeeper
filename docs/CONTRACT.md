@@ -61,15 +61,19 @@ cluster, Apache Kafka and Redpanda.
    neither are `OnPartitionsRevoked`/`Lost` callbacks set through `ClientOpts`).
    While a group join or sync is in flight (the first join, or a rebalance),
    `Run` also waits for it: an unanswered join takes about 70s (10s
-   `RequestTimeoutOverhead` + 60s `RebalanceTimeout`, both settable through
-   `ClientOpts`, e.g. `kgo.RebalanceTimeout`), and a join followed by an
-   unanswered sync up to about 130s; no upper bound is promised then. The 17s
-   also excludes a DLQ produce that was sent and never answered (see Not
-   promised).
+   `RequestTimeoutOverhead` + 60s `RebalanceTimeout`). An unanswered join is
+   retried until `SessionTimeout` (45s by default) has passed, so lowering
+   `RebalanceTimeout` alone does not shorten the wait accordingly: lower
+   `RequestTimeoutOverhead`, `RebalanceTimeout` and `SessionTimeout` together
+   through `ClientOpts`. A join followed by an unanswered sync takes up to
+   about 130s with the defaults (derived from kgo's source, not tested); no
+   upper bound is promised then. The 17s also excludes a DLQ produce that was
+   sent and never answered (see Not promised).
    Proof: `TestShutdownDrains`, `TestShutdownDrainsWithDLQ`,
    `TestNoRecordHandledAfterCancel`, `TestRetryBackoffStopsOnShutdown`,
    `TestRun_BrokerBlackholeBoundedShutdown`, `TestRunLeavesGroupOnShutdown`,
-   `TestShutdownDuringDLQProduce` (kfake only).
+   `TestShutdownDuringDLQProduce`, `TestShutdownWaitsForUnansweredJoin` (kfake
+   only).
 7. **DLQ record.** Same key, value and headers as the source, plus
    `offsetkeeper.source.topic`, `offsetkeeper.source.partition`,
    `offsetkeeper.source.offset`, `offsetkeeper.error` (capped at 4 KiB) and

@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ## [Unreleased]
 
+### Fixed
+
+- `Run` rejects a `Config.DLQTopic` over 249 bytes at start, instead of failing at the first dead letter, and names `Config.Group` when it is over 16382 bytes (kgo's client-side limits).
+- Docs: the shutdown wait for an unanswered group join is retried until `SessionTimeout` has passed, so lowering `kgo.RebalanceTimeout` alone, as previously suggested, does not shorten it accordingly.
+
 ## [v0.4.0] - 2026-12-03
 
 ### Added

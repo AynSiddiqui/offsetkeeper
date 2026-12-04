@@ -31,6 +31,11 @@ const (
 	// leaveTimeout bounds the LeaveGroup at shutdown. kgo's own Close leaves with
 	// a ctx that never expires, so an unreachable broker would stall Run for a minute.
 	leaveTimeout = 5 * time.Second
+	// kgo's own client-side limits, in bytes: NewClient refuses a longer group
+	// (kgo config.go:289) and a produce to a longer topic fails (config.go:23,
+	// producer.go:649), which for DLQTopic would be at the first dead letter.
+	maxGroupLen = 16382
+	maxTopicLen = 249
 )
 
 // Ordering is how records of one partition are scheduled.
@@ -137,7 +142,13 @@ func (c Config) withDefaults() (Config, error) {
 	case c.DLQTopic != "" && slices.Contains(c.Topics, c.DLQTopic):
 		// A dead letter would be consumed again, fail again and be re-dead-lettered forever.
 		return c, fmt.Errorf("offsetkeeper: Config.DLQTopic %q must not be in Config.Topics", c.DLQTopic)
+	case len(c.Group) > maxGroupLen:
+		return c, fmt.Errorf("offsetkeeper: Config.Group is %d bytes, max %d", len(c.Group), maxGroupLen)
+	case len(c.DLQTopic) > maxTopicLen:
+		return c, fmt.Errorf("offsetkeeper: Config.DLQTopic is %d bytes, max %d", len(c.DLQTopic), maxTopicLen)
 	}
+	// Topics lengths are left to kgo.NewClient, which Run calls next: with
+	// kgo.ConsumeRegex in ClientOpts an entry is a pattern and may be longer.
 	if i := slices.Index(c.Brokers, ""); i >= 0 {
 		return c, fmt.Errorf("offsetkeeper: Config.Brokers[%d] must not be empty", i)
 	}
@@ -208,9 +219,13 @@ type partBatch struct {
 // time or ClientOpts OnPartitionsRevoked/Lost callbacks, which are unbounded
 // like handlers. While a group join or sync is in flight (for example in a slow
 // rebalance), Run also waits for it: an unanswered join takes about 70s (10s
-// RequestTimeoutOverhead + 60s RebalanceTimeout, both settable through
-// ClientOpts, e.g. [kgo.RebalanceTimeout]), a join followed by an unanswered
-// sync up to about 130s, and no upper bound is promised then. An already sent,
+// RequestTimeoutOverhead + 60s RebalanceTimeout). An unanswered join is retried
+// until SessionTimeout (45s by default) has passed, so lowering RebalanceTimeout
+// alone does not shorten the wait accordingly: lower
+// [kgo.RequestTimeoutOverhead], [kgo.RebalanceTimeout] and [kgo.SessionTimeout]
+// together through ClientOpts. A join followed by an unanswered sync takes up to
+// about 130s with the defaults (derived from kgo's source, not tested), and no
+// upper bound is promised then. An already sent,
 // unanswered DLQ produce is waited for too (docs/CONTRACT.md guarantee 6). A
 // deleted topic is logged as a fetch error and Run keeps running. It creates and
 // closes its own kgo.Client and validates cfg first.
