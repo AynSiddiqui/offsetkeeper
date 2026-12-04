@@ -46,6 +46,7 @@ type Trace struct {
 	Ordering string  `json:"ordering"`       // ByPartition or ByKey
 	Want     string  `json:"want,omitempty"` // "" = the model accepts; else the violation it must report
 	Note     string  `json:"note,omitempty"` // why a failed scenario's history was kept
+	Wire     bool    `json:"wire,omitempty"` // the consumers' wire was recorded; any "reply" implies it
 	Events   []Event `json:"events"`
 }
 
@@ -68,13 +69,14 @@ type member struct {
 	failed map[int64]bool   // the latest return was an error
 	done   map[int64]bool   // as partition.done, by this member
 	sent   map[int64]int64  // committed offset requested -> the checkpoint known at its latest send
+	reply  map[int64]bool   // committed offset -> a successful reply since its last "commit"
 }
 
 func (s *partition) member(name string) *member {
 	if s.members[name] == nil {
 		s.members[name] = &member{
 			last: map[string]int64{}, active: map[int64]bool{}, failed: map[int64]bool{},
-			done: map[int64]bool{}, sent: map[int64]int64{},
+			done: map[int64]bool{}, sent: map[int64]int64{}, reply: map[int64]bool{},
 		}
 	}
 	return s.members[name]
@@ -85,6 +87,7 @@ func check(tr Trace) error {
 	if tr.Ordering != "ByPartition" && tr.Ordering != "ByKey" {
 		return fmt.Errorf("unknown ordering %q", tr.Ordering)
 	}
+	wired := tr.Wire || slices.ContainsFunc(tr.Events, func(e Event) bool { return e.Op == "reply" })
 	parts := map[int32]*partition{}
 	part := func(p int32) *partition {
 		if parts[p] == nil {
@@ -154,16 +157,29 @@ func check(tr Trace) error {
 		case "reply", "commit": // the success, seen on the wire and then by the hook
 			if e.Op == "commit" {
 				if err = s.prefix(e.Offset); err != nil || e.Err != "" {
-					break // a failed commit may or may not be applied: the broker samples say
+					delete(s.member(e.Member).reply, e.Offset) // that commit is over
+					break                                      // a failed commit may or may not be applied: the broker samples say
 				}
 			}
-			known, sent := s.member(e.Member).sent[e.Offset]
+			m := s.member(e.Member)
+			known, sent := m.sent[e.Offset]
 			switch {
 			case !sent:
 				err = fmt.Errorf("commit %d reported done with no request on the wire", e.Offset)
 			case e.Offset < known:
 				// A rewind even if a later commit hides it from the broker samples.
 				err = fmt.Errorf("commit %d succeeded though %d was already committed when it was sent", e.Offset, known)
+			case e.Op == "reply":
+				m.reply[e.Offset] = true
+			case wired && !m.reply[e.Offset]:
+				// A hook's word alone must not move the checkpoint.
+				err = fmt.Errorf("commit %d reported successful with no successful reply on the wire", e.Offset)
+			}
+			if e.Op == "commit" {
+				delete(m.reply, e.Offset) // a later commit needs its own
+			}
+			if err != nil {
+				break
 			}
 			s.acked = max(s.acked, e.Offset)
 		case "dlq":

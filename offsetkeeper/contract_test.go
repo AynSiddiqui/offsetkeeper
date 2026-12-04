@@ -179,10 +179,13 @@ func TestRebalanceDuringHandler(t *testing.T) {
 	var c harness.Calls
 	var blocking atomic.Bool
 	blocked, release := make(chan struct{}), make(chan struct{})
+	gate := harness.NewGate(4) // A's blocked batch must hold every partition: B may take any of them
 	handler := func(who string) offsetkeeper.Handler {
 		return func(ctx context.Context, r *kgo.Record) error {
 			c.Add(r, who)
-			if who == "A" && blocking.CompareAndSwap(false, true) {
+			// Meet on the last record of each partition's wave: nothing of it is
+			// left unpolled for B to take over rightfully.
+			if who == "A" && r.Offset%per == per-1 && gate.Join(ctx, r.Partition) && blocking.CompareAndSwap(false, true) {
 				close(blocked)
 				select {
 				case <-release:
@@ -194,6 +197,7 @@ func TestRebalanceDuringHandler(t *testing.T) {
 		}
 	}
 	a := harness.Start(t, ctx, e.Cfg(handler("A")))
+	gate.Await(t, a, e, "w1", per, 4)
 	a.Until(t, "member A to block in a handler", func() bool { return blocking.Load() })
 	<-blocked
 	b := harness.Start(t, ctx, e.Cfg(handler("B")))
@@ -837,34 +841,52 @@ func TestHandlerGoexitStopsRun(t *testing.T) {
 	}
 }
 
-// One partition fails while the other blocks: Run's error exit commits the failing
-// partition's settled prefix and nothing past an unsettled record. Whether both
-// partitions arrive in one poll is up to kgo, so the exact two-partition choreography
-// is TestBatchErrorCommitsOtherPartitions; this only asserts what holds either way.
+// One partition fails while the other blocks: Run's error exit commits each
+// partition's settled prefix and nothing past an unsettled record.
 func TestErrorExitCommitsOtherPartitions(t *testing.T) {
+	const per = 5 // records per partition per round; the third fails or blocks
 	e, ctx := harness.NewEnv(t, 2), harness.Ctx(t)
-	e.Produce(t, "r", 5)
-	var c harness.Calls
-	r := harness.Start(t, ctx, e.Cfg(func(ctx context.Context, rec *kgo.Record) error {
-		c.Add(rec, "")
-		switch {
-		case rec.Partition == 0 && rec.Offset == 2:
-			return harness.ErrBoom
-		case rec.Partition == 1 && rec.Offset >= 2:
-			<-ctx.Done() // unsettled until the failure cancels the batch
-			return ctx.Err()
+	e.Produce(t, "r", per)
+	gate := harness.NewGate(2)
+	var committed, stopped [2]atomic.Int64 // last OnCommit; offset that failed or blocked
+	blocked := make(chan struct{})
+	cfg := e.Cfg(func(ctx context.Context, rec *kgo.Record) error {
+		p := rec.Partition
+		if rec.Offset%per != 2 {
+			return nil
 		}
-		return nil
-	}))
+		// The two records before this one must be in this batch, uncommitted:
+		// only then does the error exit have a prefix to commit.
+		if committed[p].Load() > rec.Offset-2 {
+			gate.Miss()
+			return nil
+		}
+		if !gate.Join(ctx, p) {
+			return nil
+		}
+		stopped[p].Store(rec.Offset)
+		if p == 0 {
+			select {
+			case <-blocked:
+			case <-ctx.Done():
+			}
+			return harness.ErrBoom
+		}
+		close(blocked)
+		<-ctx.Done() // unsettled until the failure cancels the batch
+		return ctx.Err()
+	})
+	cfg.Hooks.OnCommit = func(ev offsetkeeper.CommitEvent) { committed[ev.Partition].Store(ev.Offset) }
+	r := harness.Start(t, ctx, cfg)
+	gate.Await(t, r, e, "r", per, 2)
 	if err := r.Wait(t, harness.WaitFor); !errors.Is(err, harness.ErrBoom) {
 		t.Fatalf("Run returned %v, want the handler error", err)
 	}
 	got := e.Committed(t)
-	if got[0] != 2 {
-		t.Errorf("failing partition committed %d, want 2", got[0])
-	}
-	if got[1] > 2 {
-		t.Errorf("partition 1 committed %d, want at most 2 (offset 2 never settled)", got[1])
+	for p := range int32(2) {
+		if want := stopped[p].Load(); got[p] != want {
+			t.Errorf("partition %d committed %d, want %d (settled prefix, not the unsettled record)", p, got[p], want)
+		}
 	}
 }
 

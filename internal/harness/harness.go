@@ -64,12 +64,15 @@ func (e Env) Cfg(h offsetkeeper.Handler) offsetkeeper.Config {
 // values are "<prefix>-<partition>-<i>", the key is "key-<i>".
 func (e Env) Produce(t *testing.T, prefix string, n int, partitions ...int32) {
 	t.Helper()
+	testenv.Produce(t, e.Brokers, e.records(prefix, n, partitions...)...)
+}
+
+func (e Env) records(prefix string, n int, partitions ...int32) (rs []*kgo.Record) {
 	if len(partitions) == 0 {
 		for p := range e.Partitions {
 			partitions = append(partitions, p)
 		}
 	}
-	var rs []*kgo.Record
 	for _, p := range partitions {
 		for i := range n {
 			rs = append(rs, &kgo.Record{
@@ -78,7 +81,7 @@ func (e Env) Produce(t *testing.T, prefix string, n int, partitions ...int32) {
 			})
 		}
 	}
-	testenv.Produce(t, e.Brokers, rs...)
+	return rs
 }
 
 // ProduceKeyed writes one record per key to partition, in order. Record i has
@@ -177,6 +180,111 @@ func (c *Calls) Offsets(p int32) (os []int64) {
 		}
 	}
 	return os
+}
+
+// Gate finds a batch holding all n partitions at once, whatever the earlier
+// polls held: only one batch runs at a time, so handlers of n partitions in
+// flight together are in the same one. Under ByPartition only.
+type Gate struct {
+	n      int
+	mu     sync.Mutex // guards in and missed
+	in     map[int32]bool
+	missed int
+	met    chan struct{} // closed under mu
+}
+
+// NewGate returns a Gate for n partitions.
+func NewGate(n int) *Gate {
+	return &Gate{n: n, in: map[int32]bool{}, met: make(chan struct{})}
+}
+
+// Met reports whether the n partitions have been in flight together.
+func (g *Gate) Met() bool {
+	select {
+	case <-g.met:
+		return true
+	default:
+		return false
+	}
+}
+
+// Join is called by a handler of partition p. It reports true once the gate is
+// met. A handler whose batch lacks a partition gives up after 200ms and gets
+// false; it should return nil so that a later batch can try.
+func (g *Gate) Join(ctx context.Context, p int32) bool {
+	g.mu.Lock()
+	if !g.Met() {
+		g.in[p] = true
+		if len(g.in) == g.n {
+			close(g.met)
+		}
+	}
+	g.mu.Unlock()
+	select {
+	case <-g.met:
+		return true
+	case <-ctx.Done():
+	case <-time.After(200 * time.Millisecond):
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.Met() {
+		return true
+	}
+	delete(g.in, p)
+	g.missed++
+	return false
+}
+
+// Miss counts a joiner that cannot Join, because the batch it is in lacks what
+// the caller needs, so that Await still produces another round.
+func (g *Gate) Miss() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.missed++
+}
+
+// Await waits until g is met. The caller has produced one round, e.Produce(t,
+// prefix, n), holding joiners records that Join or Miss; whenever every produced
+// one has missed, Await produces another such round.
+func (g *Gate) Await(t *testing.T, r *Runner, e Env, prefix string, n, joiners int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), WaitFor)
+	defer cancel()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for produced := joiners; !g.Met(); {
+		select {
+		case <-g.met:
+		case <-ctx.Done():
+			t.Fatalf("no batch held all %d partitions within %s", g.n, WaitFor)
+		case <-r.Exited:
+			if !g.Met() {
+				t.Fatalf("Run exited before the partitions were in flight together: %v", r.Err)
+			}
+		case <-tick.C:
+			g.mu.Lock()
+			missed := g.missed
+			g.mu.Unlock()
+			if missed == produced {
+				e.produceRound(ctx, t, prefix, n)
+				produced += joiners
+			}
+		}
+	}
+}
+
+// produceRound is Produce bounded by ctx, with a producer closed on return.
+func (e Env) produceRound(ctx context.Context, t *testing.T, prefix string, n int) {
+	t.Helper()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(e.Brokers...), kgo.RecordPartitioner(kgo.ManualPartitioner()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	if err := cl.ProduceSync(ctx, e.records(prefix, n)...).FirstErr(); err != nil {
+		t.Fatalf("produce: %v", err)
+	}
 }
 
 // Runner runs offsetkeeper.Run in a goroutine.
