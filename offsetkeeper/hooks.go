@@ -25,6 +25,30 @@ type Hooks struct {
 	OnRetry func(RetryEvent)
 	// OnCommit fires once per partition after each commit attempt, on success or failure.
 	OnCommit func(CommitEvent)
+	// OnWindowFull fires when a partition's fetch is paused because its
+	// PartitionWindow is full (streaming ByKey only).
+	OnWindowFull func(WindowFullEvent)
+	// OnDrain fires once per topic after a revoke, loss or shutdown has drained
+	// its partitions (streaming ByKey only).
+	OnDrain func(DrainEvent)
+}
+
+// WindowFullEvent describes a partition whose fetch was paused.
+type WindowFullEvent struct {
+	Topic     string
+	Partition int32
+	Limit     int // Config.PartitionWindow in effect
+}
+
+// DrainEvent describes how the partitions of one topic were drained.
+type DrainEvent struct {
+	Reason     string // "revoked", "lost" or "shutdown"
+	Topic      string
+	Partitions []int32
+	Drained    int // records settled while draining
+	Cancelled  int // records left unsettled; they are redelivered
+	Stuck      int // handlers or dead-letter produces abandoned past DrainTimeout
+	Took       time.Duration
 }
 
 // SettleEvent describes one settled record.

@@ -114,6 +114,21 @@ type Config struct {
 	// partitions than MaxConcurrency, Run logs a Warn once: v0.2 runs one handler
 	// per partition.
 	MaxConcurrency int
+	// PartitionWindow (streaming ByKey only) is the most records of one partition
+	// that may be queued, running, or settled and not yet confirmed committed; the
+	// partition's fetch is paused when it is full. 0 means 1000. Negative, or
+	// nonzero with ByPartition, is rejected. Where ByKey keeps the batch path (an
+	// eager balancer, kgo.ServerSideBalancer, or an OnPartitions* callback in
+	// ClientOpts) it is ignored, with one Info log.
+	PartitionWindow int
+	// DrainTimeout (streaming ByKey only) bounds how long a revoke or a shutdown
+	// waits for running handlers. 0 means kgo.RebalanceTimeout minus 20s (two 10s
+	// commits), at least 1s: 40s with kgo's default. An explicit value above
+	// RebalanceTimeout minus 20s makes Run return an error without handling
+	// anything. If the 1s floor plus one commit reaches RebalanceTimeout, Run logs
+	// a Warn: the group may evict the member first. Negative, or nonzero with
+	// ByPartition, is rejected. Ignored like PartitionWindow on the batch path.
+	DrainTimeout time.Duration
 	// Hooks are optional observers; the zero value observes nothing.
 	Hooks Hooks
 }
@@ -137,8 +152,16 @@ func (c Config) withDefaults() (Config, error) {
 		return c, fmt.Errorf("offsetkeeper: Config.Ordering must be ByPartition or ByKey, got %d", c.Ordering)
 	case c.MaxConcurrency < 0:
 		return c, fmt.Errorf("offsetkeeper: Config.MaxConcurrency must be >= 0, got %d", c.MaxConcurrency)
+	case c.PartitionWindow < 0:
+		return c, fmt.Errorf("offsetkeeper: Config.PartitionWindow must be >= 0, got %d", c.PartitionWindow)
+	case c.DrainTimeout < 0:
+		return c, fmt.Errorf("offsetkeeper: Config.DrainTimeout must be >= 0, got %s", c.DrainTimeout)
 	case c.MaxConcurrency != 0 && c.Ordering == ByPartition:
 		return c, fmt.Errorf("offsetkeeper: Config.MaxConcurrency %d needs Config.Ordering ByKey", c.MaxConcurrency)
+	case c.PartitionWindow != 0 && c.Ordering == ByPartition:
+		return c, fmt.Errorf("offsetkeeper: Config.PartitionWindow %d needs Config.Ordering ByKey", c.PartitionWindow)
+	case c.DrainTimeout != 0 && c.Ordering == ByPartition:
+		return c, fmt.Errorf("offsetkeeper: Config.DrainTimeout %s needs Config.Ordering ByKey", c.DrainTimeout)
 	case c.DLQTopic != "" && slices.Contains(c.Topics, c.DLQTopic):
 		// A dead letter would be consumed again, fail again and be re-dead-lettered forever.
 		return c, fmt.Errorf("offsetkeeper: Config.DLQTopic %q must not be in Config.Topics", c.DLQTopic)
@@ -177,6 +200,7 @@ type worker struct {
 	sem    chan struct{} // MaxConcurrency handler slots; nil means no bound (ByPartition)
 	closed atomic.Bool   // set when Run is returning: no hook starts after it
 	warned bool          // MaxConcurrency Warn logged; touched only by batch
+	path   path          // ByKey path, selected while the client is created
 }
 
 // newWorker returns the worker for cfg, which withDefaults has validated.
@@ -234,16 +258,8 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	// Ours go last: later options win, so a ClientOpts value cannot turn
-	// auto-commit back on or drop the rebalance gate the commit path relies on.
-	opts := append(slices.Clone(cfg.ClientOpts),
-		kgo.SeedBrokers(cfg.Brokers...),
-		kgo.ConsumerGroup(cfg.Group),
-		kgo.ConsumeTopics(cfg.Topics...),
-		kgo.DisableAutoCommit(),
-		kgo.BlockRebalanceOnPoll(),
-	)
-	cl, err := kgo.NewClient(opts...)
+	w := newWorker(cfg, nil)
+	cl, err := w.newClient()
 	if err != nil {
 		return fmt.Errorf("offsetkeeper: create client: %w", err)
 	}
@@ -258,8 +274,12 @@ func Run(ctx context.Context, cfg Config) error {
 		cl.Close()
 	}()
 
-	w := newWorker(cfg, cl)
 	defer w.closed.Store(true) // runs before the client closes
+	// Not polled yet; a join may be in flight, so the close above still applies.
+	if w.path.err != nil {
+		return w.path.err
+	}
+	w.logPath()
 	// Checking ctx first means a Run that starts cancelled never polls.
 	for ctx.Err() == nil {
 		fetches := cl.PollRecords(ctx, maxPollRecords)
@@ -279,6 +299,34 @@ func Run(ctx context.Context, cfg Config) error {
 		cl.AllowRebalance()
 	}
 	return nil
+}
+
+// newClient creates Run's client, selects w.path and sets w.cl. It is the only
+// client Run creates: closing a second one would close the caller's SASL
+// mechanisms.
+func (w *worker) newClient() (*kgo.Client, error) {
+	cfg := w.cfg
+	var opts []kgo.Opt
+	if cfg.Ordering == ByKey {
+		// Ours go first: a ClientOpts callback replaces ours, never the reverse.
+		opts = []kgo.Opt{kgo.OnPartitionsAssigned(w.onAssigned), kgo.OnPartitionsRevoked(w.onRevoked), kgo.OnPartitionsLost(w.onLost)}
+	}
+	opts = append(opts, cfg.ClientOpts...)
+	// These go last: later options win, so a ClientOpts value cannot turn
+	// auto-commit back on or drop the rebalance gate the commit path relies on.
+	opts = append(opts,
+		kgo.SeedBrokers(cfg.Brokers...),
+		kgo.ConsumerGroup(cfg.Group),
+		kgo.ConsumeTopics(cfg.Topics...),
+		kgo.DisableAutoCommit(),
+		kgo.BlockRebalanceOnPoll(),
+	)
+	if cfg.Ordering == ByKey {
+		opts = append(opts, kgo.WithHooks(selectHook{w})) // appends to the caller's hooks
+	}
+	cl, err := kgo.NewClient(opts...)
+	w.cl = cl
+	return cl, err
 }
 
 // batch handles one poll: one goroutine per lane (a partition is one lane with
