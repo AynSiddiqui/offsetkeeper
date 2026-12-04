@@ -1,0 +1,10 @@
+{"name":"bad_stale_reply","ordering":"ByPartition","wire":true,"want":"commit 1 reported successful with no successful reply on the wire","events":[
+  {"op":"log","p":0,"o":0,"offsets":[0],"keys":["a"]},
+  {"op":"start","m":"A","p":0,"o":0},
+  {"op":"returned","m":"A","p":0,"o":0},
+  {"op":"send","m":"A","p":0,"o":1},
+  {"op":"reply","m":"A","p":0,"o":1},
+  {"op":"commit","m":"A","p":0,"o":1,"err":"boom"},
+  {"op":"send","m":"A","p":0,"o":1},
+  {"op":"commit","m":"A","p":0,"o":1}
+]}

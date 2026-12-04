@@ -521,57 +521,54 @@ func TestHandlerBlocks3sAfterCancel(t *testing.T) {
 // and Guarantee 4 (commits prefix of other settled partitions).
 func TestConcurrentPanicsAndGoexit(t *testing.T) {
 	e, ctx := harness.NewEnv(t, 4), harness.Ctx(t)
-	e.Produce(t, "m", 2) // 2 records per partition: offsets 0 and 1
+	e.Produce(t, "m", 2) // a round: 2 records per partition
 
+	gate := harness.NewGate(4) // all four must fail in one batch
 	var (
-		p3Settled  = make(chan struct{})
-		p0Panicked = make(chan struct{})
-		p3Once     sync.Once
-		p0Once     sync.Once
+		base      [4]atomic.Int64 // offset of the record each partition failed on
+		committed atomic.Int64    // partition 3's last OnCommit
 	)
-	t.Cleanup(func() {
-		p3Once.Do(func() { close(p3Settled) })
-		p0Once.Do(func() { close(p0Panicked) })
-	})
-
 	cfg := e.Cfg(func(hctx context.Context, r *kgo.Record) error {
-		switch r.Partition {
-		case 0:
-			// Ensure partition 3 has settled its prefix offset 0 first
-			select {
-			case <-p3Settled:
-			case <-time.After(5 * time.Second):
-			}
-			panic("p0 panic")
-		case 1:
-			// Wait until partition 0 has panicked and batch context is cancelled, then Goexit
-			select {
-			case <-hctx.Done():
-			case <-time.After(5 * time.Second):
-			}
-			runtime.Goexit()
-		case 2:
-			select {
-			case <-hctx.Done():
-			case <-time.After(5 * time.Second):
-			}
-			panic("p2 panic")
-		case 3:
-			if r.Offset == 0 {
-				p3Once.Do(func() { close(p3Settled) })
-				return nil // settles offset 0
-			}
-			select {
-			case <-hctx.Done():
-			case <-time.After(5 * time.Second):
-			}
-			runtime.Goexit()
+		// p0-p2 fail on the first record of a round, p3 on the second, with
+		// its first settled in the same batch and so not committed yet.
+		want := int64(0)
+		if r.Partition == 3 {
+			want = 1
 		}
+		if r.Offset%2 != want {
+			return nil
+		}
+		if r.Partition == 3 && committed.Load() > r.Offset-1 {
+			gate.Miss()
+			return nil
+		}
+		if !gate.Join(hctx, r.Partition) {
+			return nil
+		}
+		base[r.Partition].Store(r.Offset)
+		if r.Partition == 0 {
+			panic("p0 panic")
+		}
+		// The others wait for p0's panic to cancel the batch.
+		select {
+		case <-hctx.Done():
+		case <-time.After(5 * time.Second):
+		}
+		if r.Partition == 2 {
+			panic("p2 panic")
+		}
+		runtime.Goexit() // p1 and p3
 		return nil
 	})
+	cfg.Hooks.OnCommit = func(ev offsetkeeper.CommitEvent) {
+		if ev.Partition == 3 {
+			committed.Store(ev.Offset)
+		}
+	}
 	cfg.MaxAttempts = 1
 
 	r := harness.Start(t, ctx, cfg)
+	gate.Await(t, r, e, "m", 2, 4)
 	err := r.Wait(t, 10*time.Second)
 	if err == nil {
 		t.Fatal("expected Run to return an error, got nil")
@@ -587,8 +584,8 @@ func TestConcurrentPanicsAndGoexit(t *testing.T) {
 
 	testenv.Eventually(t, 5*time.Second, func() bool {
 		c := e.Committed(t)
-		return c[3] == 1 && c[0] == 0 && c[1] == 0 && c[2] == 0
-	}, "partition 3 settled offset 0 committed while failed partitions stay at 0")
+		return c[3] == base[3].Load() && c[0] == base[0].Load() && c[1] == base[1].Load() && c[2] == base[2].Load()
+	}, "partition 3's settled offset committed while failed partitions stay before theirs")
 }
 
 // Case 6: Three members joining and leaving repeatedly (flapping) while records flow.
@@ -619,6 +616,7 @@ func TestRebalanceFlappingMembers(t *testing.T) {
 		closeOnce.Do(func() { close(release) })
 	})
 
+	gate := harness.NewGate(numParts) // A's blocked batch must hold every partition
 	handler := func(who string) offsetkeeper.Handler {
 		return func(ctx context.Context, r *kgo.Record) error {
 			key := fmt.Sprintf("%d-%d", r.Partition, r.Offset)
@@ -630,7 +628,9 @@ func TestRebalanceFlappingMembers(t *testing.T) {
 			}
 			mu.Unlock()
 
-			if who == "A" && blocking.CompareAndSwap(false, true) {
+			// Meet on the last record of each partition's wave: nothing of it is
+			// left unpolled for B to take over rightfully.
+			if who == "A" && r.Offset%recsPerPart == recsPerPart-1 && gate.Join(ctx, r.Partition) && blocking.CompareAndSwap(false, true) {
 				close(blocked)
 				select {
 				case <-release:
@@ -650,6 +650,7 @@ func TestRebalanceFlappingMembers(t *testing.T) {
 	// Wave 1: initial records for Member A
 	e.Produce(t, "w1", recsPerPart)
 	mA := startMember("A")
+	gate.Await(t, mA, e, "w1", recsPerPart, numParts)
 
 	select {
 	case <-blocked:
@@ -913,17 +914,21 @@ func TestFatalErrorDuringRetryBackoff(t *testing.T) {
 		p0WaitDone     = make(chan struct{})
 		t0             time.Time
 		t0Mu           sync.Mutex
+		gate           = harness.NewGate(2) // both partitions must be in one batch
+		base           [2]atomic.Int64      // offset of each partition's record that met the other
 	)
 	t.Cleanup(func() {
 		p1SignalOnce.Do(func() { close(p1Attempt1Done) })
 	})
 
-	cfg := e.Cfg(func(_ context.Context, r *kgo.Record) error {
+	cfg := e.Cfg(func(ctx context.Context, r *kgo.Record) error {
+		if !gate.Join(ctx, r.Partition) {
+			return nil
+		}
+		base[r.Partition].CompareAndSwap(0, r.Offset)
 		if r.Partition == 1 {
 			att := p1Attempts.Add(1)
 			if att == 1 {
-				// Signal partition 0 after attempt 1 fails and it enters backoff
-				defer p1SignalOnce.Do(func() { close(p1Attempt1Done) })
 				return errors.New("temporary error")
 			}
 			return nil
@@ -942,8 +947,16 @@ func TestFatalErrorDuringRetryBackoff(t *testing.T) {
 	})
 	cfg.Backoff = 5 * time.Second
 	cfg.MaxAttempts = 3
+	// OnRetry runs after retry's last ctx check, just before the backoff wait:
+	// signalling partition 0 here means only the wait itself can see its cancel.
+	cfg.Hooks.OnRetry = func(ev offsetkeeper.RetryEvent) {
+		if ev.Partition == 1 {
+			p1SignalOnce.Do(func() { close(p1Attempt1Done) })
+		}
+	}
 
 	r := harness.Start(t, ctx, cfg)
+	gate.Await(t, r, e, "m", 2, 4)
 	err := r.Wait(t, 10*time.Second)
 
 	t0Mu.Lock()
@@ -966,6 +979,6 @@ func TestFatalErrorDuringRetryBackoff(t *testing.T) {
 
 	testenv.Eventually(t, 5*time.Second, func() bool {
 		c := e.Committed(t)
-		return c[0] == 0 && c[1] == 0
-	}, "no offsets committed for unsettled partitions")
+		return c[0] == base[0].Load() && c[1] == base[1].Load()
+	}, "no unsettled offset committed")
 }

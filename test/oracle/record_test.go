@@ -56,7 +56,7 @@ func newHistory(t *testing.T, name string, e harness.Env, o offsetkeeper.Orderin
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &history{t: t, env: e, adm: kadm.NewClient(cl), tr: Trace{Name: name, Ordering: orderingName(o)}}
+	h := &history{t: t, env: e, adm: kadm.NewClient(cl), tr: Trace{Name: name, Ordering: orderingName(o), Wire: true}}
 	// Registered before any Run starts, so it runs after they have all stopped.
 	t.Cleanup(func() {
 		defer h.judge()
@@ -94,6 +94,9 @@ func (h *history) write(path string) {
 	var b strings.Builder
 	head, _ := json.Marshal(h.tr.Name) // marshalling strings and Events cannot fail
 	b.WriteString(`{"name":` + string(head) + `,"ordering":"` + h.tr.Ordering + `",`)
+	if h.tr.Wire {
+		b.WriteString(`"wire":true,`)
+	}
 	if h.tr.Note != "" {
 		note, _ := json.Marshal(h.tr.Note)
 		b.WriteString(`"note":` + string(note) + `,`)
