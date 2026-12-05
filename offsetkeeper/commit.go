@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net"
 	"slices"
 	"time"
 
@@ -27,6 +29,9 @@ const (
 
 // errNoReply is the outcome of a commit whose local wait ended first.
 var errNoReply = fmt.Errorf("no reply in time, so it may still be applied: %w", context.DeadlineExceeded)
+
+// errNoResult is the outcome of a claim the response does not mention.
+var errNoResult = errors.New("the commit response has no result for the partition")
 
 // claim is the settled prefix of one part, as one commit attempt sends it. ev is
 // what OnCommit gets, with the outcome in ev.Err.
@@ -100,6 +105,7 @@ type reply struct {
 	route int
 	resp  *kmsg.OffsetCommitResponse
 	err   error
+	at    time.Time // when it arrived
 }
 
 // send starts reqs, each on a goroutine of its own that outlives a caller that
@@ -120,13 +126,14 @@ func (w *worker) send(reqs [2]*kmsg.OffsetCommitRequest, until time.Time) <-chan
 		w.inflight++
 		w.wg.Go(func() {
 			resp, err := req.RequestWith(w.callCtx, w.cl)
+			at := time.Now()
 			w.mu.Lock()
 			w.inflight--
 			w.mu.Unlock()
-			out <- reply{route, resp, err}
+			out <- reply{route, resp, err, at}
 			// A late reply changes nothing else: it frees the committer. A timely
 			// one must not kick, or a failure is retried before commitRetry.
-			if !time.Now().Before(until) {
+			if !at.Before(until) {
 				w.wake()
 			}
 		})
@@ -141,28 +148,40 @@ func (w *worker) apply(cs []claim, out <-chan reply, until time.Time) {
 		return
 	}
 	got := [2]reply{{err: errNoReply}, {err: errNoReply}}
+	// A reply counts only if it arrived before until, however the select below
+	// ordered it against the timer.
+	take := func(r reply) {
+		if r.at.Before(until) {
+			got[r.route] = r
+		}
+	}
 	t := time.NewTimer(time.Until(until))
 	defer t.Stop()
 wait:
 	for range cap(out) {
 		select {
 		case r := <-out:
-			got[r.route] = r
+			take(r)
 		case <-t.C:
 			break wait
 		}
+	}
+	for len(out) > 0 {
+		take(<-out)
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for i := range cs {
 		c := &cs[i]
 		c.ev.Err = verdict(*c, got[c.route()])
-		if w.parts[c.p.tp] != c.p {
-			continue
-		}
-		c.ev.InFlight = len(c.p.window) - c.ev.Records
-		if c.ev.Err == nil {
+		current := w.parts[c.p.tp] == c.p
+		if current && c.ev.Err == nil {
 			w.popCommitted(c.p, c.ev.Records)
+		}
+		// What the window holds now. Nothing pops a detached era's.
+		c.ev.InFlight = len(c.p.window)
+		if !current && c.ev.Err == nil {
+			c.ev.InFlight = max(0, c.ev.InFlight-c.ev.Records)
 		}
 	}
 }
@@ -183,7 +202,7 @@ func verdict(c claim, r reply) error {
 			}
 		}
 	}
-	return errors.New("the commit response has no result for the partition")
+	return errNoResult
 }
 
 // ownershipMoved reports whether the broker refused a commit because the group
@@ -194,10 +213,20 @@ func ownershipMoved(err error) bool {
 }
 
 // transient reports whether a background commit that failed with err is tried
-// again: anything but a broker error that retrying cannot mend.
+// again: a retriable broker error or one saying ownership moved, a response that
+// confirms nothing, or a request that did not get there and back. Anything else,
+// such as a protocol or configuration error, would fail the same way each time.
 func transient(err error) bool {
 	var ke *kerr.Error
-	return !errors.As(err, &ke) || ke.Retriable || ownershipMoved(err)
+	if errors.As(err, &ke) {
+		return ke.Retriable || ownershipMoved(err)
+	}
+	var ne net.Error // dial and I/O errors, and context expiry
+	return errors.As(err, &ne) || errors.Is(err, context.Canceled) || errors.Is(err, errNoResult) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
+		kgo.IsRetryableBrokerErr(err) ||
+		// kgo does not export it: the coordinator is not in its metadata yet.
+		err.Error() == "unknown broker"
 }
 
 func commitError(c claim) error {
@@ -218,7 +247,6 @@ func (w *worker) wake() {
 func (w *worker) commitLoop() {
 	retry := time.NewTimer(commitRetry)
 	retry.Stop()
-	var last time.Time
 	for {
 		select {
 		case <-w.ctx.Done():
@@ -226,12 +254,14 @@ func (w *worker) commitLoop() {
 		case <-w.kick:
 		case <-retry.C:
 		}
+		w.mu.Lock()
+		floor := commitFloor - time.Since(w.launched)
+		w.mu.Unlock()
 		select {
 		case <-w.ctx.Done():
 			return
-		case <-time.After(commitFloor - time.Since(last)):
+		case <-time.After(floor):
 		}
-		last = time.Now()
 		if w.commitBackground() {
 			retry.Reset(commitRetry)
 		}
@@ -244,6 +274,7 @@ func (w *worker) commitLoop() {
 func (w *worker) commitBackground() (again bool) {
 	w.commitMu.Lock()
 	w.mu.Lock()
+	w.launched = time.Now() // not before the wait for commitMu: the floor runs from here
 	var cs []claim
 	var out <-chan reply
 	until := time.Now().Add(commitTimeout)
@@ -271,13 +302,9 @@ func (w *worker) report(cs []claim) {
 		case !transient(err):
 			w.fail(commitError(c))
 		case errors.Is(err, kerr.UnknownTopicOrPartition) || errors.Is(err, kerr.UnknownTopicID):
-			w.mu.Lock()
-			seen := w.unknown[c.ev.Topic]
-			w.unknown[c.ev.Topic] = true
-			w.mu.Unlock()
-			if !seen {
-				w.cfg.Logger.Warn("offsetkeeper: commit for an unknown topic, will retry", "topic", c.ev.Topic, "err", err)
-			}
+			w.warnOnce(w.unknown, "offsetkeeper: commit for an unknown topic, will retry", c)
+		case errors.Is(err, errNoResult):
+			w.warnOnce(w.noResult, "offsetkeeper: commit response has no result for a partition, will retry", c)
 		default:
 			failed = append(failed, c)
 		}
@@ -288,6 +315,17 @@ func (w *worker) report(cs []claim) {
 			"topic", c.ev.Topic, "partition", c.ev.Partition, "offset", c.ev.Offset, "err", c.ev.Err)
 	}
 	w.fireCommit(cs)
+}
+
+// warnOnce logs msg for c's topic unless seen already holds it.
+func (w *worker) warnOnce(seen map[string]bool, msg string, c claim) {
+	w.mu.Lock()
+	done := seen[c.ev.Topic]
+	seen[c.ev.Topic] = true
+	w.mu.Unlock()
+	if !done {
+		w.cfg.Logger.Warn(msg, "topic", c.ev.Topic, "err", c.ev.Err)
+	}
 }
 
 func (w *worker) fireCommit(cs []claim) {
@@ -322,6 +360,9 @@ func (w *worker) commitFinal(parts []*part) error {
 		until = w.commitDeadline
 	}
 	cs := claimsOf(parts)
+	// A topic confirmed recreated gets no further commit, even for an era the
+	// caller took out of both maps before that.
+	cs = slices.DeleteFunc(cs, func(c claim) bool { return w.recreated[c.p.tp.topic] })
 	for _, p := range parts {
 		p.sealed = true
 	}

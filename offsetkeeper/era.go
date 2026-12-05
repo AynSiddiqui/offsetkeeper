@@ -66,7 +66,8 @@ func (w *worker) startStream(ctx context.Context) {
 	w.draining = map[topicPart]map[*part]struct{}{}
 	w.kick = make(chan struct{}, 1)
 	w.callCtx, w.callCancel = context.WithCancel(context.WithoutCancel(ctx))
-	w.unknown, w.recreated, w.checking = map[string]bool{}, map[string]bool{}, map[string]bool{}
+	w.unknown, w.noResult = map[string]bool{}, map[string]bool{}
+	w.recreated, w.checking = map[string]bool{}, map[string]bool{}
 }
 
 // fail records the first error that stops a streaming Run and cancels it.
@@ -111,7 +112,7 @@ func (w *worker) pollStream() {
 // returns the ones it just paused. Records of a recreated topic are dropped.
 func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	now := time.Now()
-	ids := topicIDs(fetches)
+	ids, mixed := partitionIDs(fetches)
 	var changed []topicPart
 	defer func() { // after the unlock below
 		for _, tp := range changed {
@@ -131,7 +132,7 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 			w.failLocked(fmt.Errorf("offsetkeeper: %s/%d offset %d: polled from a partition this member does not own", tp.topic, tp.partition, recs[0].Offset))
 			return full
 		}
-		if !w.identify(p, ids[tp.topic]) {
+		if mixed[tp] || !w.identify(p, ids[tp]) {
 			w.lose(p)
 			w.cl.PauseFetchPartitions(map[string][]int32{tp.topic: {tp.partition}})
 			changed = append(changed, tp)

@@ -238,7 +238,9 @@ type worker struct {
 	closing        bool            // a shutdown began
 	drainDeadline  time.Time       // of that shutdown
 	commitDeadline time.Time       // by which each of its final commits ends
+	launched       time.Time       // when the last background attempt started
 	unknown        map[string]bool // topics a commit was told are unknown, warned once
+	noResult       map[string]bool // topics a commit response left out, warned once
 	recreated      map[string]bool // topics recreated under us, stopped until Run restarts
 	checking       map[string]bool // topics with that question outstanding
 	zeroIDs        bool            // test hook: fetched topic ids read as zero

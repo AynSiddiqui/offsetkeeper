@@ -17,10 +17,26 @@ import (
 
 var noID [16]byte
 
-func topicIDs(fetches kgo.Fetches) map[string][16]byte {
-	ids := map[string][16]byte{}
-	fetches.EachTopic(func(t kgo.FetchTopic) { ids[t.Topic] = t.TopicID })
-	return ids
+// partitionIDs returns the topic id each polled partition's records were fetched
+// under, absent if none, and the partitions whose chunks name two. A poll may
+// hold several chunks of one topic, so ids are never merged by name.
+func partitionIDs(fetches kgo.Fetches) (ids map[topicPart][16]byte, mixed map[topicPart]bool) {
+	ids, mixed = map[topicPart][16]byte{}, map[topicPart]bool{}
+	for _, f := range fetches {
+		for _, t := range f.Topics {
+			for _, p := range t.Partitions {
+				if t.TopicID == noID || len(p.Records) == 0 {
+					continue
+				}
+				tp := topicPart{t.Topic, p.Partition}
+				if id, ok := ids[tp]; ok && id != t.TopicID {
+					mixed[tp] = true
+				}
+				ids[tp] = t.TopicID
+			}
+		}
+	}
+	return ids, mixed
 }
 
 // identify checks a fetched topic id against p's, adopting one only while the
@@ -61,15 +77,18 @@ func (w *worker) suspectRecreated(fetches kgo.Fetches) {
 	}
 }
 
-// stopTopic ends every era of a recreated topic without committing, until Run
-// restarts. mu is held.
+// stopTopic ends every era of a recreated topic without committing, and stops
+// fetching it, until Run restarts. mu is held.
 func (w *worker) stopTopic(topic string) {
 	w.recreated[topic] = true
+	var held []int32
 	for tp, p := range w.parts {
 		if tp.topic == topic {
 			w.lose(p)
+			held = append(held, tp.partition)
 		}
 	}
+	w.cl.PauseFetchPartitions(map[string][]int32{topic: held})
 	for tp, set := range w.draining {
 		for p := range set {
 			p.sealed = p.sealed || tp.topic == topic

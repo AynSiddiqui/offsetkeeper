@@ -19,9 +19,9 @@ func (w *worker) onAssigned(ctx context.Context, cl *kgo.Client, assigned map[st
 	if w.asked(ctx) || !w.streams(cl) || w.parts == nil {
 		return
 	}
-	cl.ResumeFetchPartitions(assigned) // a pause outlives the era that set it
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.resume(cl, assigned) // a pause outlives the era that set it
 	for topic, partitions := range assigned {
 		for _, n := range partitions {
 			tp := topicPart{topic, n}
@@ -58,11 +58,16 @@ func (w *worker) onLost(ctx context.Context, cl *kgo.Client, lost map[string][]i
 	w.end(cl, lost, true)
 }
 
-// end tears down the eras of partitions without committing. It waits for the
-// commit in hand first, so nothing read before it is applied after it.
+// end tears down the eras of partitions without committing. A revoke waits for
+// the commit in hand first. A loss waits for nothing, so no record of a lost
+// partition starts after it: the commit in hand finds its eras gone.
 func (w *worker) end(cl *kgo.Client, partitions map[string][]int32, lost bool) {
-	w.commitMu.Lock()
+	if !lost {
+		w.commitMu.Lock()
+		defer w.commitMu.Unlock()
+	}
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	for topic, ns := range partitions {
 		for _, n := range ns {
 			if p := w.parts[topicPart{topic, n}]; p != nil {
@@ -73,7 +78,20 @@ func (w *worker) end(cl *kgo.Client, partitions map[string][]int32, lost bool) {
 	if lost {
 		w.ackMember, w.ackGen = "", 0
 	}
-	w.mu.Unlock()
-	w.commitMu.Unlock()
-	cl.ResumeFetchPartitions(partitions)
+	w.resume(cl, partitions)
+}
+
+// resume lets partitions be fetched again, except those of a recreated topic,
+// which it pauses: they are not handled until Run restarts. mu is held.
+func (w *worker) resume(cl *kgo.Client, partitions map[string][]int32) {
+	resumed, paused := map[string][]int32{}, map[string][]int32{}
+	for topic, ns := range partitions {
+		if w.recreated[topic] {
+			paused[topic] = ns
+		} else {
+			resumed[topic] = ns
+		}
+	}
+	cl.ResumeFetchPartitions(resumed)
+	cl.PauseFetchPartitions(paused)
 }

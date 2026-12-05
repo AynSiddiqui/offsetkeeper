@@ -38,6 +38,18 @@ In v0.3.0, `Ordering: ByKey` is **batch-scoped** (a poll batch settles and commi
 | Broker lacking KIP-848 | `KIP-848` (`kgo.ServerSideBalancer()`) | `ByPartition`, `ByKey` (batch) | `1.26.0+` | **documented** | [`internal/testenv/testenv.go`](../internal/testenv/testenv.go): `franz-go` falls back to classic without an error when the broker lacks KIP-848; untested |
 | Any broker | `classic`, `KIP-848` | `ByKey` (streaming) | `1.26.0+` | **not implemented** | `README.md` / [`docs/CONTRACT.md`](CONTRACT.md): streaming `ByKey` is not implemented in v0.3.0 |
 
+## Negotiated `OffsetCommit` version and recreated topics
+
+Streaming `ByKey` (unreleased) commits by topic id when `OffsetCommit` v10 is negotiated, and by topic name below that.
+
+| Broker + version | Negotiated `OffsetCommit` | Evidence |
+|---|---|---|
+| Apache Kafka `4.4.0` | v10 | `TestCommitDoesNotCrossTopicRecreation` passes (local run) |
+| Redpanda `v26.2.7` | v8 | the same test skips and reports v8 (local run) |
+| Apache Kafka `3.9.2` | **unknown** | Not measured |
+
+**Below v10, a commit sent before `Run` has confirmed that a topic was deleted and recreated can move the recreated topic's committed offset.** A consumer that then starts from that offset skips the new topic's records below it. Confirmation takes a fetch error and a metadata answer, so it is not immediate. Once it is confirmed, nothing more is committed for the topic until `Run` restarts. `kgo.MaxVersions` in `Config.ClientOpts` can lower the version on any broker, and a topic without an id is committed by name whatever the broker.
+
 ## How KIP-848 is verified
 
 Passing `kgo.ServerSideBalancer()` in `Config.ClientOpts` opts a consumer into the KIP-848 consumer group protocol when the broker supports it, and `franz-go` falls back silently to the classic protocol when it does not.

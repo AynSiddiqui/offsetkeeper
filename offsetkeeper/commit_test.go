@@ -1118,8 +1118,8 @@ func TestFinalCommitFencingLoggedOnly(t *testing.T) {
 	}
 }
 
-// One commit at a time: another commit, or a loss, waits until the one in hand
-// has applied its reply.
+// One commit at a time: a final commit, or a revoke, waits until the one in hand
+// has applied its reply. A loss waits for nothing.
 func TestCommitHeldUntilApplied(t *testing.T) {
 	c, brokers, topic := faults(t, 1)
 	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{})
@@ -1132,16 +1132,33 @@ func TestCommitHeldUntilApplied(t *testing.T) {
 	go func() { defer close(background); l.w.commitBackground() }()
 	eventually(t, "the request on the wire", func() bool { return l.sent.n.Load() == 1 })
 	go func() { final <- l.w.commitFinal(parts) }()
+	revoked := make(chan struct{})
+	go func() {
+		defer close(revoked)
+		l.w.onRevoked(context.Background(), l.w.cl, map[string][]int32{topic: {0}})
+	}()
+	<-time.After(100 * time.Millisecond) // for the two to queue for commitMu
 	go func() {
 		defer close(lost)
 		l.w.onLost(context.Background(), l.w.cl, map[string][]int32{topic: {0}})
 	}()
-	<-time.After(300 * time.Millisecond) // negative window
 	select {
 	case <-lost:
-		t.Error("the loss returned while a commit was in hand")
+	case <-time.After(5 * time.Second):
+		t.Error("the loss waited for the commit in hand")
+	}
+	l.w.mu.Lock()
+	ack, owned := l.w.ackMember, len(l.w.parts)
+	l.w.mu.Unlock()
+	if ack != "" || owned != 0 || parts[0].ctx.Err() == nil {
+		t.Errorf("ack %q, %d parts, ctx %v during the held commit; want the era gone and the ack cleared", ack, owned, parts[0].ctx.Err())
+	}
+	<-time.After(300 * time.Millisecond) // negative window
+	select {
 	case err := <-final:
 		t.Errorf("the final commit ran beside the one in hand: %v", err)
+	case <-revoked:
+		t.Error("the revoke returned while a commit was in hand")
 	default:
 	}
 	if n := l.sent.n.Load(); n != 1 {
@@ -1150,6 +1167,7 @@ func TestCommitHeldUntilApplied(t *testing.T) {
 	release()
 	<-background
 	<-lost
+	<-revoked
 	if err := <-final; err != nil {
 		t.Errorf("final: %v", err)
 	}
