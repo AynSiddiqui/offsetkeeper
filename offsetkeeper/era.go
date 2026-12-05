@@ -38,6 +38,8 @@ type part struct {
 	lanes  map[laneKey]*lane
 	paused bool
 
+	topicID [16]byte // its records' topic id, zero while it commits by name
+
 	ready  bool // no older era of the partition still runs: lanes may start
 	dead   bool // torn down: nothing more starts
 	sealed bool // lost, or its final commit was read: later results are dropped
@@ -62,6 +64,9 @@ func (w *worker) startStream(ctx context.Context) {
 	w.ctx, w.cancel = context.WithCancel(ctx)
 	w.parts = map[topicPart]*part{}
 	w.draining = map[topicPart]map[*part]struct{}{}
+	w.kick = make(chan struct{}, 1)
+	w.callCtx, w.callCancel = context.WithCancel(context.WithoutCancel(ctx))
+	w.unknown, w.recreated, w.checking = map[string]bool{}, map[string]bool{}, map[string]bool{}
 }
 
 // fail records the first error that stops a streaming Run and cancels it.
@@ -92,6 +97,7 @@ func (w *worker) pollStream() {
 			return
 		}
 		w.logFetchErrors(fetches)
+		w.suspectRecreated(fetches)
 		// Admit before AllowRebalance, so no callback runs between a poll
 		// returning and its records being registered.
 		full := w.admit(fetches)
@@ -102,17 +108,34 @@ func (w *worker) pollStream() {
 
 // admit registers one poll's records: in their partition's window while it has
 // room, held beyond that. It pauses the fetch of each partition left full and
-// returns the ones it just paused.
+// returns the ones it just paused. Records of a recreated topic are dropped.
 func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	now := time.Now()
+	ids := topicIDs(fetches)
+	var changed []topicPart
+	defer func() { // after the unlock below
+		for _, tp := range changed {
+			w.cfg.Logger.Warn("offsetkeeper: fetched another topic id; the partition is not consumed until it is assigned again",
+				"topic", tp.topic, "partition", tp.partition)
+		}
+	}()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for tp, recs := range byPartition(fetches) {
+		if w.recreated[tp.topic] {
+			continue // buffered before the topic was stopped
+		}
 		p := w.parts[tp]
 		if p == nil {
 			// Committing past it later would skip it, so stop.
 			w.failLocked(fmt.Errorf("offsetkeeper: %s/%d offset %d: polled from a partition this member does not own", tp.topic, tp.partition, recs[0].Offset))
 			return full
+		}
+		if !w.identify(p, ids[tp.topic]) {
+			w.lose(p)
+			w.cl.PauseFetchPartitions(map[string][]int32{tp.topic: {tp.partition}})
+			changed = append(changed, tp)
+			continue
 		}
 		for _, r := range recs {
 			it := &item{rec: r, admitted: now}
@@ -176,7 +199,7 @@ func (w *worker) enqueue(p *part, it *item) {
 // dispatch gives lane l of p a goroutine, unless it has one or may not run. mu
 // is held.
 func (w *worker) dispatch(p *part, k laneKey, l *lane) {
-	if p.ready && !l.running && w.ctx.Err() == nil {
+	if p.ready && !l.running && !w.closing && w.ctx.Err() == nil {
 		l.running = true
 		w.wg.Go(func() { w.runStreamLane(p, k, l) })
 	}
@@ -306,7 +329,7 @@ func (w *worker) runStreamLane(p *part, k laneKey, l *lane) {
 func (w *worker) next(p *part, k laneKey, l *lane) *item {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if p.dead || w.ctx.Err() != nil || len(l.q) == 0 {
+	if p.dead || w.closing || w.ctx.Err() != nil || len(l.q) == 0 {
 		l.running = false
 		if len(l.q) == 0 {
 			delete(p.lanes, k)
@@ -367,6 +390,7 @@ func (w *worker) runRecord(p *part, it *item) bool {
 		if o.dead {
 			w.logDeadLettered(own.rec, o.attempts)
 		}
+		w.wake()
 		w.reportSettled(own, o.attempts, o.dead)
 		return true
 	}

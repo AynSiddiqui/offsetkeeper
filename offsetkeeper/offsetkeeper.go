@@ -24,10 +24,6 @@ const (
 	// batch must not be unbounded.
 	maxPollRecords        = 500
 	defaultMaxConcurrency = 64
-	// commitTimeout bounds every batch commit. A commit must survive the cancel
-	// that ended the handlers (shutdown, error exit), so it ignores ctx and
-	// needs its own limit.
-	commitTimeout = 10 * time.Second
 	// leaveTimeout bounds the LeaveGroup at shutdown. kgo's own Close leaves with
 	// a ctx that never expires, so an unreachable broker would stall Run for a minute.
 	leaveTimeout = 5 * time.Second
@@ -37,6 +33,11 @@ const (
 	maxGroupLen = 16382
 	maxTopicLen = 249
 )
+
+// commitTimeout bounds every commit. A commit must survive the cancel that ended
+// the handlers (shutdown, error exit), so it ignores ctx and needs its own
+// limit. A var only so tests can shorten it.
+var commitTimeout = 10 * time.Second
 
 // Ordering is how records of one partition are scheduled.
 type Ordering int
@@ -223,7 +224,24 @@ type worker struct {
 	// drainEntry is a test hook: it runs as a drain goroutine starts, standing
 	// for one the scheduler runs late. nil outside tests.
 	drainEntry func()
-	wg         sync.WaitGroup // lanes and drain waits
+	wg         sync.WaitGroup // lanes, drain waits, the committer, its requests and topic checks
+
+	// Commits and topic identity; mu guards all but commitMu and kick. commitMu is
+	// held from a prefix snapshot until its result is applied, and taken before mu.
+	commitMu       sync.Mutex
+	ackMember      string          // member and generation of the last assignment:
+	ackGen         int32           // the only ones a commit may carry
+	kick           chan struct{}   // cap 1, never closed: there may be something to commit
+	inflight       int             // commit requests not yet answered
+	callCtx        context.Context // of commit requests; cancelled only as Run exits
+	callCancel     context.CancelFunc
+	closing        bool            // a shutdown began
+	drainDeadline  time.Time       // of that shutdown
+	commitDeadline time.Time       // by which each of its final commits ends
+	unknown        map[string]bool // topics a commit was told are unknown, warned once
+	recreated      map[string]bool // topics recreated under us, stopped until Run restarts
+	checking       map[string]bool // topics with that question outstanding
+	zeroIDs        bool            // test hook: fetched topic ids read as zero
 }
 
 type topicPart struct {

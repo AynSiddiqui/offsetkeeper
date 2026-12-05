@@ -131,6 +131,7 @@ func startEngine(t *testing.T, cfg Config, g *gated, before ...func(*worker)) *w
 			g.releaseAll()
 		}
 		cancel()
+		w.callCancel()
 		done := make(chan struct{})
 		go func() { defer close(done); w.wg.Wait() }()
 		select {

@@ -11,8 +11,10 @@ import (
 // they use their cl argument, never w.cl. Each does nothing off the streaming
 // path, or before startStream (Run does not call it yet).
 
-// onAssigned starts a new era for each partition. It never waits: an era whose
-// partition still has an older one running only queues until that one is done.
+// onAssigned starts a new era for each partition and opens the commit gate for
+// this generation: kgo calls it after every join, also with nothing new. It
+// never waits: an era whose partition still has an older one running only queues
+// until that one is done.
 func (w *worker) onAssigned(ctx context.Context, cl *kgo.Client, assigned map[string][]int32) {
 	if w.asked(ctx) || !w.streams(cl) || w.parts == nil {
 		return
@@ -33,28 +35,45 @@ func (w *worker) onAssigned(ctx context.Context, cl *kgo.Client, assigned map[st
 			w.parts[tp] = p
 		}
 	}
+	w.ackMember, w.ackGen = cl.GroupMetadata()
+	w.wake()
 }
 
-// onRevoked treats a revoke as a loss for now, which only ever redelivers.
-// Draining and the final commit are not built yet.
+// onRevoked ends the eras of the revoked partitions. Draining them and the final
+// commit are not built yet, so it only ever redelivers. The member is unchanged,
+// so the gate stays open for what it keeps.
 func (w *worker) onRevoked(ctx context.Context, cl *kgo.Client, revoked map[string][]int32) {
-	w.onLost(ctx, cl, revoked)
+	if w.asked(ctx) || !w.streams(cl) || w.parts == nil {
+		return
+	}
+	w.end(cl, revoked, false)
 }
 
 // onLost ends the eras of partitions this member no longer owns, committing
-// nothing.
+// nothing, and shuts the commit gate until the next assignment.
 func (w *worker) onLost(ctx context.Context, cl *kgo.Client, lost map[string][]int32) {
 	if w.asked(ctx) || !w.streams(cl) || w.parts == nil {
 		return
 	}
+	w.end(cl, lost, true)
+}
+
+// end tears down the eras of partitions without committing. It waits for the
+// commit in hand first, so nothing read before it is applied after it.
+func (w *worker) end(cl *kgo.Client, partitions map[string][]int32, lost bool) {
+	w.commitMu.Lock()
 	w.mu.Lock()
-	for topic, partitions := range lost {
-		for _, n := range partitions {
+	for topic, ns := range partitions {
+		for _, n := range ns {
 			if p := w.parts[topicPart{topic, n}]; p != nil {
 				w.lose(p)
 			}
 		}
 	}
+	if lost {
+		w.ackMember, w.ackGen = "", 0
+	}
 	w.mu.Unlock()
-	cl.ResumeFetchPartitions(lost)
+	w.commitMu.Unlock()
+	cl.ResumeFetchPartitions(partitions)
 }
