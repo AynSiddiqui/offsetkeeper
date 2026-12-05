@@ -117,15 +117,22 @@ type Config struct {
 	// PartitionWindow (streaming ByKey only) is the most records of one partition
 	// that may be queued, running, or settled and not yet confirmed committed; the
 	// partition's fetch is paused when it is full. 0 means 1000. Negative, or
-	// nonzero with ByPartition, is rejected. Where ByKey keeps the batch path (an
-	// eager balancer, kgo.ServerSideBalancer, or an OnPartitions* callback in
-	// ClientOpts) it is ignored, with one Info log.
+	// nonzero with ByPartition, is rejected.
+	//
+	// ByKey streams unless ClientOpts sets an eager balancer,
+	// kgo.ServerSideBalancer, any of the three OnPartitions* callbacks, or options
+	// replayed from another Run's client. Then it keeps the batch path, ignores
+	// this field and logs why once at Info. A custom balancer is trusted to report
+	// whether it is cooperative. kgo.ServerSideBalancer keeps the batch path even
+	// on a broker without KIP-848. A classic member of a group that other members
+	// moved to KIP-848 cannot be detected; how its commits are fenced there is
+	// unverified.
 	PartitionWindow int
 	// DrainTimeout (streaming ByKey only) bounds how long a revoke or a shutdown
 	// waits for running handlers. 0 means kgo.RebalanceTimeout minus 20s (two 10s
-	// commits), at least 1s: 40s with kgo's default. An explicit value above
-	// RebalanceTimeout minus 20s makes Run return an error without handling
-	// anything. If the 1s floor plus one commit reaches RebalanceTimeout, Run logs
+	// commits), at least 1s: 40s with kgo's default. Where ByKey streams, an
+	// explicit value above RebalanceTimeout minus 20s makes Run return an error
+	// without handling anything. If the 1s floor plus one commit reaches RebalanceTimeout, Run logs
 	// a Warn: the group may evict the member first. Negative, or nonzero with
 	// ByPartition, is rejected. Ignored like PartitionWindow on the batch path.
 	DrainTimeout time.Duration
@@ -197,10 +204,11 @@ func (c Config) withDefaults() (Config, error) {
 type worker struct {
 	cfg    Config
 	cl     *kgo.Client
-	sem    chan struct{} // MaxConcurrency handler slots; nil means no bound (ByPartition)
-	closed atomic.Bool   // set when Run is returning: no hook starts after it
-	warned bool          // MaxConcurrency Warn logged; touched only by batch
-	path   path          // ByKey path, selected while the client is created
+	sem    chan struct{}              // MaxConcurrency handler slots; nil means no bound (ByPartition)
+	closed atomic.Bool                // set when Run is returning: no hook starts after it
+	warned bool                       // MaxConcurrency Warn logged; touched only by batch
+	path   path                       // ByKey path, selected while the client is created
+	owner  atomic.Pointer[kgo.Client] // the client path was selected on
 }
 
 // newWorker returns the worker for cfg, which withDefaults has validated.
@@ -308,8 +316,9 @@ func (w *worker) newClient() (*kgo.Client, error) {
 	cfg := w.cfg
 	var opts []kgo.Opt
 	if cfg.Ordering == ByKey {
-		// Ours go first: a ClientOpts callback replaces ours, never the reverse.
-		opts = []kgo.Opt{kgo.OnPartitionsAssigned(w.onAssigned), kgo.OnPartitionsRevoked(w.onRevoked), kgo.OnPartitionsLost(w.onLost)}
+		// Ours go first: a ClientOpts callback replaces ours, never the reverse, and
+		// our hook (WithHooks appends) runs before a caller's can see this client.
+		opts = []kgo.Opt{kgo.WithHooks(selectHook{w}), kgo.OnPartitionsAssigned(w.onAssigned), kgo.OnPartitionsRevoked(w.onRevoked), kgo.OnPartitionsLost(w.onLost)}
 	}
 	opts = append(opts, cfg.ClientOpts...)
 	// These go last: later options win, so a ClientOpts value cannot turn
@@ -321,9 +330,6 @@ func (w *worker) newClient() (*kgo.Client, error) {
 		kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(),
 	)
-	if cfg.Ordering == ByKey {
-		opts = append(opts, kgo.WithHooks(selectHook{w})) // appends to the caller's hooks
-	}
 	cl, err := kgo.NewClient(opts...)
 	w.cl = cl
 	return cl, err

@@ -6,7 +6,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ### Added
 
-- `Config.PartitionWindow` and `Config.DrainTimeout` for streaming `ByKey`. Negative values, and any value with `ByPartition`, are rejected; a `DrainTimeout` above `kgo.RebalanceTimeout` minus 20s makes `Run` return an error before handling anything. Where `ByKey` keeps the batch behaviour (an eager balancer, `kgo.ServerSideBalancer`, or an `OnPartitions*` callback in `ClientOpts`) they are ignored and `Run` logs why once.
+- `Config.PartitionWindow` and `Config.DrainTimeout` for streaming `ByKey`. Negative values, and nonzero values with `ByPartition`, are rejected. Where `ByKey` streams, a `DrainTimeout` above `kgo.RebalanceTimeout` minus 20s makes `Run` return an error before handling anything. Where it keeps the batch behaviour (an eager balancer, `kgo.ServerSideBalancer`, an `OnPartitions*` callback in `ClientOpts`, or options replayed from another `Run`'s client) both are ignored and `Run` logs why once.
 - `Hooks.OnWindowFull` and `Hooks.OnDrain`, with `WindowFullEvent` and `DrainEvent`, for streaming `ByKey`.
 
 ### Changed

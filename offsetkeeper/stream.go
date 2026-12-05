@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -27,16 +28,36 @@ type partitionsFunc = func(context.Context, *kgo.Client, map[string][]int32)
 
 // The group callbacks of a ByKey client, empty until streaming is wired up. They
 // can run inside kgo.NewClient, so they use their cl argument, never w.cl.
-func (w *worker) onAssigned(context.Context, *kgo.Client, map[string][]int32) {}
-func (w *worker) onRevoked(context.Context, *kgo.Client, map[string][]int32)  {}
-func (w *worker) onLost(context.Context, *kgo.Client, map[string][]int32)     {}
+func (w *worker) onAssigned(_ context.Context, cl *kgo.Client, _ map[string][]int32) {
+	if !w.streams(cl) {
+		return
+	}
+}
+
+func (w *worker) onRevoked(_ context.Context, cl *kgo.Client, _ map[string][]int32) {
+	if !w.streams(cl) {
+		return
+	}
+}
+
+func (w *worker) onLost(_ context.Context, cl *kgo.Client, _ map[string][]int32) {
+	if !w.streams(cl) {
+		return
+	}
+}
 
 // selectHook picks the path from HookNewClient: before any client goroutine, so
 // callbacks read w.path unlocked, and before kgo wraps and defaults the callbacks
 // in its config, after which they no longer tell who set them.
 type selectHook struct{ w *worker }
 
-func (h selectHook) OnNewClient(cl *kgo.Client) { h.w.path = h.w.selectPath(cl) }
+// OnNewClient selects once, for the client the worker creates. Client.Opts hands
+// this hook to any client built from it; those later calls change nothing.
+func (h selectHook) OnNewClient(cl *kgo.Client) {
+	if h.w.owner.CompareAndSwap(nil, cl) {
+		h.w.path = h.w.selectPath(cl)
+	}
+}
 
 // isOurs reports whether the callback option value f is the method ours.
 func isOurs(f any, ours partitionsFunc) bool {
@@ -47,6 +68,12 @@ func isOurs(f any, ours partitionsFunc) bool {
 // ineligible returns why cl cannot stream, or "" if it can. Anything it cannot
 // read counts against streaming.
 func (w *worker) ineligible(cl *kgo.Client) string {
+	// Another Run's hook means ClientOpts came from its Client.Opts, which carries
+	// its callbacks too. They look like ours below: the same methods, other worker.
+	hooks, ok := cl.OptValue(kgo.WithHooks).([]kgo.Hook)
+	if !ok || slices.ContainsFunc(hooks, func(h kgo.Hook) bool { s, ok := h.(selectHook); return ok && s.w != w }) {
+		return "ClientOpts replays another Run's client options"
+	}
 	switch {
 	case !isOurs(cl.OptValue(kgo.OnPartitionsAssigned), w.onAssigned):
 		return "ClientOpts sets kgo.OnPartitionsAssigned"
@@ -96,6 +123,13 @@ func (w *worker) selectPath(cl *kgo.Client) path {
 	}
 	p.grace = min(2*time.Second, p.drain/4)
 	return p
+}
+
+// streams reports whether a callback for cl may act: cl is the client the path
+// was selected on, and it streams without a budget error. The owner check comes
+// first: another client's callbacks must not even read w.path.
+func (w *worker) streams(cl *kgo.Client) bool {
+	return cl == w.owner.Load() && w.path.on && w.path.err == nil
 }
 
 // logPath reports, once per Run, what the selected path changes for the caller.

@@ -35,20 +35,30 @@ type Hooks struct {
 
 // WindowFullEvent describes a partition whose fetch was paused.
 type WindowFullEvent struct {
-	Topic     string
+	// Topic is the paused partition's topic.
+	Topic string
+	// Partition is the paused partition.
 	Partition int32
-	Limit     int // Config.PartitionWindow in effect
+	// Limit is the Config.PartitionWindow in effect.
+	Limit int
 }
 
 // DrainEvent describes how the partitions of one topic were drained.
 type DrainEvent struct {
-	Reason     string // "revoked", "lost" or "shutdown"
-	Topic      string
+	// Reason is "revoked", "lost" or "shutdown".
+	Reason string
+	// Topic is the drained topic.
+	Topic string
+	// Partitions are the drained partitions of Topic.
 	Partitions []int32
-	Drained    int // records settled while draining
-	Cancelled  int // records left unsettled; they are redelivered
-	Stuck      int // handlers or dead-letter produces abandoned past DrainTimeout
-	Took       time.Duration
+	// Drained counts the records settled while draining.
+	Drained int
+	// Cancelled counts the records left unsettled; they are redelivered.
+	Cancelled int
+	// Stuck counts the handlers or dead-letter produces abandoned past DrainTimeout.
+	Stuck int
+	// Took is how long the drain lasted.
+	Took time.Duration
 }
 
 // SettleEvent describes one settled record.

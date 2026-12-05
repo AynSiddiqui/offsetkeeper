@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
+	"github.com/twmb/franz-go/pkg/kversion"
 	"github.com/twmb/franz-go/pkg/sasl"
 	"github.com/twmb/franz-go/pkg/sasl/plain"
 
@@ -139,7 +141,7 @@ func TestStreamingEligibility(t *testing.T) {
 		"default":                 {nil, ""},
 		"cooperative sticky":      {[]kgo.Opt{kgo.Balancers(kgo.CooperativeStickyBalancer())}, ""},
 		"own context":             {[]kgo.Opt{kgo.WithContext(context.Background())}, ""},
-		"own hooks":               {[]kgo.Opt{kgo.WithHooks(struct{ kgo.HookNewClient }{noopHook{}})}, ""},
+		"own hooks":               {[]kgo.Opt{kgo.WithHooks(&countingHook{})}, ""},
 		"range":                   {[]kgo.Opt{kgo.Balancers(kgo.RangeBalancer())}, "range"},
 		"round robin":             {[]kgo.Opt{kgo.Balancers(kgo.RoundRobinBalancer())}, "roundrobin"},
 		"eager sticky":            {[]kgo.Opt{kgo.Balancers(kgo.StickyBalancer())}, "sticky"},
@@ -175,9 +177,110 @@ func TestStreamingEligibility(t *testing.T) {
 	})
 }
 
-type noopHook struct{}
+// countingHook is a caller's hook: kgo must keep calling it beside ours.
+type countingHook struct{ created, polls, closed atomic.Int64 }
 
-func (noopHook) OnNewClient(*kgo.Client) {}
+func (h *countingHook) OnNewClient(*kgo.Client)    { h.created.Add(1) }
+func (h *countingHook) OnClientClosed(*kgo.Client) { h.closed.Add(1) }
+
+// OnPollStart counts polls with a context: Close itself polls with a nil one.
+func (h *countingHook) OnPollStart(ctx context.Context) {
+	if ctx != nil {
+		h.polls.Add(1)
+	}
+}
+
+func TestCallerHooksKept(t *testing.T) {
+	var h countingHook
+	w := selected(t, streamConfig(testenv.Brokers(t), "t", testenv.Group(t), kgo.WithHooks(&h)))
+	if n := h.created.Load(); n != 1 || !w.path.on {
+		t.Errorf("caller OnNewClient ran %d times, path %+v; want once and streaming", n, w.path)
+	}
+}
+
+// Client.Opts replays our selection hook and callbacks into any client built
+// from it. That must neither change the first worker's choice nor let a second
+// Run stream on the first one's callbacks.
+func TestOptionsReplayKeepsFirstSelection(t *testing.T) {
+	brokers := testenv.Brokers(t)
+	first := selected(t, streamConfig(brokers, "t", testenv.Group(t)))
+	before := first.path
+	second := selected(t, streamConfig(brokers, "t", testenv.Group(t),
+		append(slices.Clone(first.cl.Opts()), kgo.Balancers(kgo.RangeBalancer()))...))
+	if second.path.on {
+		t.Errorf("second path = %+v, want the batch path", second.path)
+	}
+	if first.path != before {
+		t.Errorf("first path = %+v after the replay, want still %+v", first.path, before)
+	}
+}
+
+func TestOptionsReplayRejectsInheritedCallbacks(t *testing.T) {
+	brokers := testenv.Brokers(t)
+	first := selected(t, streamConfig(brokers, "t", testenv.Group(t)))
+	second := selected(t, streamConfig(brokers, "t", testenv.Group(t), slices.Clone(first.cl.Opts())...))
+	if second.path.on || !strings.Contains(second.path.why, "replays another Run") {
+		t.Errorf("second path = %+v, want the batch path: its callbacks are the first worker's", second.path)
+	}
+}
+
+func TestOptionsReplayRace(t *testing.T) {
+	first := selected(t, streamConfig(testenv.Brokers(t), "t", testenv.Group(t)))
+	opts := append(slices.Clone(first.cl.Opts()), kgo.Balancers(kgo.RangeBalancer()))
+	done := make(chan struct{})
+	go func() { defer close(done); first.logPath() }() // reads first.path
+	second, err := kgo.NewClient(opts...)
+	<-done
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.CloseAllowingRebalance()
+}
+
+// replayingHook builds a client from the options of the first one it sees, from
+// inside that client's NewClient.
+type replayingHook struct {
+	seen   atomic.Bool
+	nested *kgo.Client
+	err    error
+}
+
+func (h *replayingHook) OnNewClient(cl *kgo.Client) {
+	if h.seen.CompareAndSwap(false, true) {
+		h.nested, h.err = kgo.NewClient(append(slices.Clone(cl.Opts()), kgo.Balancers(kgo.RangeBalancer()))...)
+	}
+}
+
+func TestOptionsReplayFromCallerHook(t *testing.T) {
+	var h replayingHook
+	w := selected(t, streamConfig(testenv.Brokers(t), "t", testenv.Group(t), kgo.WithHooks(&h)))
+	if h.err != nil {
+		t.Fatal(h.err)
+	}
+	defer h.nested.CloseAllowingRebalance()
+	if !w.path.on || w.owner.Load() != w.cl {
+		t.Errorf("path %+v, bound to the nested client %v; want streaming on Run's own", w.path, w.owner.Load() == h.nested)
+	}
+}
+
+// A callback acts only for the client its path was selected on, and only while
+// streaming without a budget error.
+func TestCallbackGuard(t *testing.T) {
+	brokers := testenv.Brokers(t)
+	cfg := func(opts ...kgo.Opt) Config { return streamConfig(brokers, "t", testenv.Group(t), opts...) }
+	w, other := selected(t, cfg()), selected(t, cfg())
+	if !w.streams(w.cl) || w.streams(other.cl) {
+		t.Errorf("streams(own) = %v, streams(another client) = %v; want true, false", w.streams(w.cl), w.streams(other.cl))
+	}
+	over := cfg()
+	over.DrainTimeout = time.Hour
+	if e := selected(t, over); e.streams(e.cl) {
+		t.Error("streams with a budget error")
+	}
+	if e := selected(t, cfg(kgo.Balancers(kgo.RangeBalancer()))); e.streams(e.cl) {
+		t.Error("streams on the batch path")
+	}
+}
 
 func TestStreamingConfigValidation(t *testing.T) {
 	for name, tc := range map[string]struct {
@@ -285,7 +388,8 @@ func TestBudgetErrorPollsNothing(t *testing.T) {
 	topic, group := testenv.Topic(t, brokers, 1), testenv.Group(t)
 	testenv.Produce(t, brokers, records(topic, 3)...)
 	var handled atomic.Int64
-	cfg := streamConfig(brokers, topic, group)
+	var h countingHook
+	cfg := streamConfig(brokers, topic, group, kgo.WithHooks(&h))
 	cfg.DrainTimeout = 41 * time.Second
 	cfg.Handler = func(context.Context, *kgo.Record) error { handled.Add(1); return nil }
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -296,6 +400,9 @@ func TestBudgetErrorPollsNothing(t *testing.T) {
 	}
 	if n := handled.Load(); n != 0 {
 		t.Errorf("handler ran %d times, want 0", n)
+	}
+	if polls, closes := h.polls.Load(), h.closed.Load(); polls != 0 || closes != 1 {
+		t.Errorf("%d polls and %d closes, want 0 and 1", polls, closes)
 	}
 	if got := testenv.Committed(t, brokers, group, topic); len(got) != 0 {
 		t.Errorf("committed %v, want nothing", got)
@@ -547,10 +654,57 @@ func TestFallbackAssignWaitsForBatch(t *testing.T) {
 	testenv.Eventually(t, 30*time.Second, func() bool { return assigns() == before+1 }, "the assignment after the batch")
 }
 
+// admin returns a kadm client and a context for a few quick requests.
+func admin(t *testing.T, brokers []string) (*kadm.Client, context.Context) {
+	t.Helper()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cl.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	return kadm.NewClient(cl), ctx
+}
+
+// hasKIP848 reports whether every broker offers the KIP-848 protocol kgo uses.
+func hasKIP848(t *testing.T, brokers []string) bool {
+	t.Helper()
+	adm, ctx := admin(t, brokers)
+	all, err := adm.ApiVersions(ctx)
+	if err != nil {
+		t.Fatalf("ApiVersions: %v", err)
+	}
+	for _, b := range all {
+		if v, ok := b.KeyMaxVersion(int16(kmsg.ConsumerGroupHeartbeat)); !ok || v < 1 {
+			return false
+		}
+	}
+	return true
+}
+
+// groupType asks the broker which protocol a group with members uses.
+func groupType(t *testing.T, brokers []string, group string) string {
+	t.Helper()
+	adm, ctx := admin(t, brokers)
+	if g, err := adm.DescribeConsumerGroups(ctx, group); err == nil && g[group].Err == nil && len(g[group].Members) > 0 {
+		return "consumer"
+	}
+	g, err := adm.DescribeGroups(ctx, group)
+	if err == nil && g[group].Err == nil && len(g[group].Members) > 0 {
+		return "classic"
+	}
+	return fmt.Sprintf("none (classic describe: %v %v)", err, g[group].Err)
+}
+
 func TestIneligibleKeepsBatch(t *testing.T) {
-	for name, opt := range map[string]kgo.Opt{
-		"eager":   kgo.Balancers(kgo.RangeBalancer()),
-		"KIP-848": kgo.ServerSideBalancer(), // a broker without it falls back to classic and stays batch
+	for name, tc := range map[string]struct {
+		opts     []kgo.Opt
+		consumer bool // expect a KIP-848 group where the broker has the protocol
+	}{
+		"eager":                         {[]kgo.Opt{kgo.Balancers(kgo.RangeBalancer())}, false},
+		"KIP-848":                       {[]kgo.Opt{kgo.ServerSideBalancer()}, true},
+		"KIP-848 downgraded to classic": {[]kgo.Opt{kgo.ServerSideBalancer(), kgo.MaxVersions(kversion.V3_9_0())}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			brokers := testenv.Brokers(t)
@@ -558,7 +712,7 @@ func TestIneligibleKeepsBatch(t *testing.T) {
 			testenv.Produce(t, brokers, records(topic, 5)...)
 			var buf syncBuf
 			var handled atomic.Int64
-			cfg := streamConfig(brokers, topic, group, opt)
+			cfg := streamConfig(brokers, topic, group, tc.opts...)
 			cfg.Logger = slog.New(slog.NewTextHandler(&buf, nil))
 			cfg.Handler = func(context.Context, *kgo.Record) error { handled.Add(1); return nil }
 			cfg.PartitionWindow, cfg.DrainTimeout = 1, 10*time.Hour // both ignored
@@ -568,6 +722,15 @@ func TestIneligibleKeepsBatch(t *testing.T) {
 			testenv.Eventually(t, 60*time.Second, func() bool {
 				return testenv.Committed(t, brokers, group, topic)[0] == 5
 			}, "5 records committed")
+			want := "classic"
+			if tc.consumer && hasKIP848(t, brokers) {
+				want = "consumer"
+			}
+			got := groupType(t, brokers, group)
+			t.Logf("group type %q, broker has KIP-848: %v", got, hasKIP848(t, brokers))
+			if got != want {
+				t.Errorf("the broker lists a %q group, want %q", got, want)
+			}
 			if err := stop(); err != nil {
 				t.Fatalf("Run = %v", err)
 			}
