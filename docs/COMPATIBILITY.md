@@ -48,7 +48,7 @@ Streaming `ByKey` (unreleased) commits by topic id when `OffsetCommit` v10 is ne
 | Redpanda `v26.2.7` | v8 | the same test skips and reports v8 (local run) |
 | Apache Kafka `3.9.2` | **unknown** | Not measured |
 
-**Below v10, a commit sent before `Run` has confirmed that a topic was deleted and recreated can move the recreated topic's committed offset.** A consumer that then starts from that offset skips the new topic's records below it. Confirmation takes a fetch error and a metadata answer, so it is not immediate. Once it is confirmed, nothing more is committed for the topic until `Run` restarts. `kgo.MaxVersions` in `Config.ClientOpts` can lower the version on any broker, and a topic without an id is committed by name whatever the broker.
+**Below v10, a commit sent before `Run` has confirmed that a topic was deleted and recreated can move the recreated topic's committed offset.** A consumer that then starts from that offset skips the new topic's records below it. Confirmation takes a fetch error and a metadata answer, so it is not immediate. Once it is confirmed, `Run` starts no new commit for the topic until restarted; a commit by name that was already sent may still land. `kgo.MaxVersions` in `Config.ClientOpts` can lower the version on any broker, and a topic without an id is committed by name whatever the broker.
 
 ## How KIP-848 is verified
 

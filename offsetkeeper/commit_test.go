@@ -940,7 +940,7 @@ func TestLateCommitSuccessPopsNothing(t *testing.T) {
 	default:
 	}
 	release()
-	eventually(t, "the late reply", func() bool { l.w.mu.Lock(); defer l.w.mu.Unlock(); return l.w.inflight == 0 })
+	eventually(t, "the late reply", func() bool { return l.w.inflight.Load() == 0 })
 	if _, n := l.state(0); n != 1 || len(l.commits()) != 1 || l.committed(0) != 1 {
 		t.Fatalf("window %d, events %+v, committed %d; want the broker moved and nothing popped or reported", n, l.commits(), l.committed(0))
 	}

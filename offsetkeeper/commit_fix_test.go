@@ -5,7 +5,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -126,7 +129,7 @@ func TestOneRouteLateKicksOnce(t *testing.T) {
 		t.Error("the timely reply kicked the committer")
 	}
 	free()
-	eventually(t, "the late reply", func() bool { l.w.mu.Lock(); defer l.w.mu.Unlock(); return l.w.inflight == 0 })
+	eventually(t, "the late reply", func() bool { return l.w.inflight.Load() == 0 })
 	eventually(t, "its kick", drain)
 	if n := len(l.commits()); n != 2 {
 		t.Errorf("%d events after the late reply, want 2", n)
@@ -209,7 +212,6 @@ func TestTransientCommitErrors(t *testing.T) {
 		"connection closed":         {io.EOF, true},
 		"torn response":             {io.ErrUnexpectedEOF, true},
 		"refused dial":              {&net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}, true},
-		"unknown broker":            {errors.New("unknown broker"), true},
 		"no result":                 {missing, true},
 		"version below MinVersions": {errors.New("request key 8 version returned has max version 9 below the user defined min of 10"), false},
 		"anything else":             {errors.New("broker is too old"), false},
@@ -364,8 +366,8 @@ func TestCommitResultMatchedByTopicID(t *testing.T) {
 	l.w.mu.Unlock()
 	c.ControlKey(int16(kmsg.OffsetCommit), func(r kmsg.Request) (kmsg.Response, error, bool) {
 		req := r.(*kmsg.OffsetCommitRequest)
-		if len(req.Topics) != 2 {
-			t.Errorf("%d topics in the request, want both", len(req.Topics))
+		if len(req.Topics) != 2 || req.GetVersion() != 10 {
+			t.Errorf("%d topics at v%d, want both in one v10 request", len(req.Topics), req.GetVersion())
 		}
 		resp := respond(req, map[int32]int16{0: kerr.RebalanceInProgress.Code})
 		slices.SortFunc(resp.Topics, func(a, _ kmsg.OffsetCommitResponseTopic) int {
@@ -404,5 +406,134 @@ func TestRecreatedPartitionsStayPaused(t *testing.T) {
 	assign(w, 0, 1)
 	if !fetchPaused(w, 0) || !fetchPaused(w, 1) {
 		t.Errorf("paused %v and %v after the assignment, want both", fetchPaused(w, 0), fetchPaused(w, 1))
+	}
+}
+
+// kgo's permanent dial errors are terminal; any other failed dial is retried.
+func TestPermanentDialClassification(t *testing.T) {
+	dial := func(err error) error { return &net.OpError{Op: "dial", Err: err} }
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"no such host":     {dial(&net.DNSError{Err: "no such host", Name: "broker", IsNotFound: true}), false},
+		"EACCES":           {dial(syscall.EACCES), false},
+		"EPERM":            {dial(os.NewSyscallError("connect", syscall.EPERM)), false},
+		"refused":          {dial(os.NewSyscallError("connect", syscall.ECONNREFUSED)), true},
+		"unreachable":      {dial(syscall.ENETUNREACH), true},
+		"temporary DNS":    {dial(&net.DNSError{Err: "server misbehaving", Name: "broker", IsTemporary: true}), true},
+		"dial timeout":     {dial(os.ErrDeadlineExceeded), true},
+		"connection reset": {&net.OpError{Op: "read", Err: os.NewSyscallError("read", syscall.ECONNRESET)}, true},
+		"read timeout":     {&net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}, true},
+		"closed":           {net.ErrClosed, true},
+	} {
+		if got := transient(tc.err); got != tc.want {
+			t.Errorf("%s: transient(%v) = %v, want %v", name, tc.err, got, tc.want)
+		}
+	}
+}
+
+// An EOF on a connection's first read often means TLS or SASL is wrong: kgo
+// decides whether to retry it, and AlwaysRetryEOF changes that.
+func TestFirstReadEOFClassification(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, always := range []bool{false, true} {
+		opts := []kgo.Opt{kgo.SeedBrokers("localhost:9092"), kgo.RequestRetries(0), kgo.Dialer(func(context.Context, string, string) (net.Conn, error) {
+			return nil, io.EOF
+		})}
+		if always {
+			opts = append(opts, kgo.AlwaysRetryEOF())
+		}
+		cl, err := kgo.NewClient(opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cl.Close()
+		_, err = cl.Request(ctx, kmsg.NewPtrMetadataRequest())
+		var first *kgo.ErrFirstReadEOF
+		if !errors.As(err, &first) {
+			t.Fatalf("error %T %v, want a *kgo.ErrFirstReadEOF", err, err)
+		}
+		if got := transient(err); got != always {
+			t.Errorf("AlwaysRetryEOF %v: transient(%v) = %v", always, err, got)
+		}
+	}
+}
+
+// A coordinator the metadata does not list is a typed error kgo itself retries.
+func TestMissingCoordinatorUsesTypedRetry(t *testing.T) {
+	c := kfakeOnly(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(c.ListenAddrs()...), kgo.RequestRetries(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	c.ControlKey(int16(kmsg.FindCoordinator), func(r kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		req := r.(*kmsg.FindCoordinatorRequest)
+		resp := req.ResponseKind().(*kmsg.FindCoordinatorResponse)
+		resp.NodeID, resp.Host, resp.Port = 4242, "localhost", 1
+		for _, key := range req.CoordinatorKeys {
+			resp.Coordinators = append(resp.Coordinators, kmsg.FindCoordinatorResponseCoordinator{Key: key, NodeID: 4242, Host: "localhost", Port: 1})
+		}
+		return resp, nil, true
+	})
+	req := kmsg.NewPtrOffsetCommitRequest()
+	req.Group = testenv.Group(t)
+	if _, err = req.RequestWith(ctx, cl); err == nil || !transient(err) {
+		t.Fatalf("error %T %v, want a retried coordinator lookup failure", err, err)
+	}
+}
+
+// waitingForMu reports whether a goroutine in fn is blocked on a mutex.
+func waitingForMu(fn string) bool {
+	buf := make([]byte, 1<<20)
+	for _, stack := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		if strings.Contains(stack, fn) && strings.Contains(stack, "Mutex).Lock") {
+			return true
+		}
+	}
+	return false
+}
+
+// A reply that arrives before the cutoff counts even if state work holds mu past
+// it: nothing between its arrival and the waiter takes mu.
+func TestTimelyReplyBlockedByStateLock(t *testing.T) {
+	shortCommits(t, 750*time.Millisecond)
+	c, brokers, topic := faults(t, 1)
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{})
+	l.assigned(1)
+	l.produce(0, "a0")
+	l.settled(0, 1, 1)
+	select {
+	case <-l.w.kick: // the settle's
+	default:
+	}
+	release := hold(t, c)
+	background := make(chan struct{})
+	go func() { defer close(background); l.w.commitBackground() }()
+	defer func() { release(); <-background }()
+	eventually(t, "request written", func() bool { return l.sent.n.Load() == 1 })
+	w := l.w
+	w.mu.Lock()
+	unlock := sync.OnceFunc(w.mu.Unlock)
+	defer unlock()
+	deadline := w.launched.Add(commitTimeout)
+	release()
+	eventually(t, "the waiter holding the reply", func() bool { return waitingForMu("(*worker).apply") })
+	if !time.Now().Before(deadline) {
+		t.Fatal("test did not get the broker reply before the deadline")
+	}
+	<-time.After(time.Until(deadline) + 100*time.Millisecond) // mu is held across the cutoff
+	unlock()
+	<-background
+	if events := l.commits(); len(events) != 1 || events[0].Err != nil {
+		t.Errorf("timely reply got %+v, want successful confirmation", events)
+	}
+	if _, n := l.state(0); n != 0 || l.sent.n.Load() != 1 || len(w.kick) != 0 {
+		t.Errorf("window %d, %d requests, %d kicks; want popped, nothing resent, no kick", n, l.sent.n.Load(), len(w.kick))
 	}
 }

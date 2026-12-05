@@ -226,13 +226,13 @@ type worker struct {
 	drainEntry func()
 	wg         sync.WaitGroup // lanes, drain waits, the committer, its requests and topic checks
 
-	// Commits and topic identity; mu guards all but commitMu and kick. commitMu is
+	// Commits and topic identity; mu guards all but commitMu, kick and inflight. commitMu is
 	// held from a prefix snapshot until its result is applied, and taken before mu.
 	commitMu       sync.Mutex
 	ackMember      string          // member and generation of the last assignment:
 	ackGen         int32           // the only ones a commit may carry
 	kick           chan struct{}   // cap 1, never closed: there may be something to commit
-	inflight       int             // commit requests not yet answered
+	inflight       atomic.Int32    // commit requests not yet answered
 	callCtx        context.Context // of commit requests; cancelled only as Run exits
 	callCancel     context.CancelFunc
 	closing        bool            // a shutdown began

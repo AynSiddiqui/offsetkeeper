@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -123,13 +123,13 @@ func (w *worker) send(reqs [2]*kmsg.OffsetCommitRequest, until time.Time) <-chan
 		if req == nil {
 			continue
 		}
-		w.inflight++
+		w.inflight.Add(1)
 		w.wg.Go(func() {
 			resp, err := req.RequestWith(w.callCtx, w.cl)
 			at := time.Now()
-			w.mu.Lock()
-			w.inflight--
-			w.mu.Unlock()
+			// No lock between arrival and post, or a reply that arrived in time
+			// could miss the waiter's last look.
+			w.inflight.Add(-1)
 			out <- reply{route, resp, err, at}
 			// A late reply changes nothing else: it frees the committer. A timely
 			// one must not kick, or a failure is retried before commitRetry.
@@ -214,19 +214,25 @@ func ownershipMoved(err error) bool {
 
 // transient reports whether a background commit that failed with err is tried
 // again: a retriable broker error or one saying ownership moved, a response that
-// confirms nothing, or a request that did not get there and back. Anything else,
-// such as a protocol or configuration error, would fail the same way each time.
+// confirms nothing, a failed dial, or a request kgo too would retry. Anything
+// else, such as a protocol or configuration error, would fail the same way each
+// time.
 func transient(err error) bool {
 	var ke *kerr.Error
 	if errors.As(err, &ke) {
 		return ke.Retriable || ownershipMoved(err)
 	}
-	var ne net.Error // dial and I/O errors, and context expiry
-	return errors.As(err, &ne) || errors.Is(err, context.Canceled) || errors.Is(err, errNoResult) ||
-		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
-		kgo.IsRetryableBrokerErr(err) ||
-		// kgo does not export it: the coordinator is not in its metadata yet.
-		err.Error() == "unknown broker"
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
+		// A failed dial is an outage, except what kgo's unexported
+		// isPermanentDialErr calls permanent. IsRetryableBrokerErr is no guide:
+		// it leaves most dial errors to its callers.
+		var dns *net.DNSError
+		permanent := errors.As(err, &dns) && dns.IsNotFound || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM)
+		return !permanent
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, errNoResult) || kgo.IsRetryableBrokerErr(err)
 }
 
 func commitError(c claim) error {
@@ -278,7 +284,7 @@ func (w *worker) commitBackground() (again bool) {
 	var cs []claim
 	var out <-chan reply
 	until := time.Now().Add(commitTimeout)
-	if member, gen, ok := w.gate(false); ok && !w.closing && w.inflight == 0 {
+	if member, gen, ok := w.gate(false); ok && !w.closing && w.inflight.Load() == 0 {
 		cs = claimsOf(w.current())
 		out = w.send(w.requests(cs, member, gen), until)
 	}
