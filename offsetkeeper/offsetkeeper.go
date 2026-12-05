@@ -211,6 +211,48 @@ type worker struct {
 	warned bool                       // MaxConcurrency Warn logged; touched only by batch
 	path   path                       // ByKey path, selected while the client is created
 	owner  atomic.Pointer[kgo.Client] // the client path was selected on
+
+	// Streaming ByKey only; set by startStream. mu guards parts, draining,
+	// firstErr and every part, and is never held across a handler, produce or hook.
+	mu       sync.Mutex
+	parts    map[topicPart]*part              // the current era of each owned partition
+	draining map[topicPart]map[*part]struct{} // dead eras with records still waited for
+	ctx      context.Context                  // of the streaming Run
+	cancel   context.CancelFunc
+	firstErr error
+	wg       sync.WaitGroup // lanes and drain waits
+}
+
+type topicPart struct {
+	topic     string
+	partition int32
+}
+
+// byPartition groups a poll's records per partition, in offset order. We group
+// ourselves because EachPartition may visit one partition several times (split
+// fetches), which would run two goroutines on it at once and let a later chunk's
+// commit jump past an earlier chunk's failure.
+func byPartition(fetches kgo.Fetches) map[topicPart][]*kgo.Record {
+	byPart := map[topicPart][]*kgo.Record{}
+	fetches.EachRecord(func(r *kgo.Record) {
+		k := topicPart{r.Topic, r.Partition}
+		byPart[k] = append(byPart[k], r)
+	})
+	// kgo hands a partition's records out in offset order; sorting makes the
+	// order we commit by independent of that.
+	for _, recs := range byPart {
+		slices.SortFunc(recs, func(a, b *kgo.Record) int { return cmp.Compare(a.Offset, b.Offset) })
+	}
+	return byPart
+}
+
+// prefixLen counts the leading settled records of items.
+func prefixLen(items []*item) int {
+	k := 0
+	for k < len(items) && items[k].done {
+		k++
+	}
+	return k
 }
 
 // newWorker returns the worker for cfg, which withDefaults has validated.
@@ -298,9 +340,7 @@ func Run(ctx context.Context, cfg Config) error {
 		if fetches.IsClientClosed() || ctx.Err() != nil {
 			return nil
 		}
-		for _, fe := range fetches.Errors() {
-			cfg.Logger.Warn("offsetkeeper: fetch error", "topic", fe.Topic, "partition", fe.Partition, "err", fe.Err)
-		}
+		w.logFetchErrors(fetches)
 		if err := w.batch(ctx, fetches); err != nil {
 			return err
 		}
@@ -309,6 +349,12 @@ func Run(ctx context.Context, cfg Config) error {
 		cl.AllowRebalance()
 	}
 	return nil
+}
+
+func (w *worker) logFetchErrors(fetches kgo.Fetches) {
+	for _, fe := range fetches.Errors() {
+		w.cfg.Logger.Warn("offsetkeeper: fetch error", "topic", fe.Topic, "partition", fe.Partition, "err", fe.Err)
+	}
 }
 
 // newClient creates Run's client, selects w.path and sets w.cl. It is the only
@@ -349,19 +395,7 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 	bctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// Group by topic/partition ourselves: EachPartition may visit one partition
-	// several times (split fetches), which would run two goroutines on it at once
-	// and let a later chunk's commit jump past an earlier chunk's failure. One
-	// lane per key (or per partition) then holds by construction.
-	type topicPart struct {
-		topic     string
-		partition int32
-	}
-	byPart := map[topicPart][]*kgo.Record{}
-	fetches.EachRecord(func(r *kgo.Record) {
-		k := topicPart{r.Topic, r.Partition}
-		byPart[k] = append(byPart[k], r)
-	})
+	byPart := byPartition(fetches) // one lane per key (or per partition) holds by construction
 	if w.cfg.Ordering == ByKey && len(byPart) > w.cfg.MaxConcurrency && !w.warned {
 		w.warned = true
 		w.cfg.Logger.Warn("offsetkeeper: Config.MaxConcurrency is below the partitions of one poll; v0.2 runs one handler per partition", "max_concurrency", w.cfg.MaxConcurrency, "partitions", len(byPart))
@@ -372,9 +406,6 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 		parts []*partBatch
 	)
 	for _, recs := range byPart {
-		// kgo hands a partition's records out in offset order; sorting makes the
-		// order we commit by independent of that.
-		slices.SortFunc(recs, func(a, b *kgo.Record) int { return cmp.Compare(a.Offset, b.Offset) })
 		pb := &partBatch{items: make([]*item, len(recs))}
 		for i, r := range recs {
 			pb.items[i] = &item{rec: r, admitted: admitted}
@@ -394,8 +425,7 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 					// The record in hand is neither settled nor failed, and kgo
 					// will not redeliver the rest of the batch, so Run must stop
 					// or the next batch's commit would skip it.
-					r := res.cur.rec
-					res.err = fmt.Errorf("offsetkeeper: handler or hook for %s/%d offset %d did not return (runtime.Goexit)", r.Topic, r.Partition, r.Offset)
+					res.err = goexitError(res.cur.rec)
 					cancel()
 				}()
 				w.runLane(bctx, lane, res)
@@ -416,9 +446,7 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 		errs     []error
 	)
 	for i, pb := range parts {
-		for prefix[i] < len(pb.items) && pb.items[prefix[i]].done {
-			prefix[i]++
-		}
+		prefix[i] = prefixLen(pb.items)
 		if k := prefix[i]; k > 0 {
 			toCommit = append(toCommit, pb.items[k-1].rec)
 		}
@@ -506,12 +534,30 @@ func (w *worker) release() {
 	}
 }
 
+// goexitError says that handling r unwound without returning.
+func goexitError(r *kgo.Record) error {
+	return fmt.Errorf("offsetkeeper: handler or hook for %s/%d offset %d did not return (runtime.Goexit)", r.Topic, r.Partition, r.Offset)
+}
+
 // settle reports whether it.rec is settled: its handler returned nil, or its DLQ
 // record was acked; it then records the outcome in it. (false, nil) means ctx
 // ended first and the record stays unsettled; (false, err) means Run must stop.
 func (w *worker) settle(ctx context.Context, it *item) (bool, error) {
+	attempts, dead, ok, err := w.resolve(ctx, it)
+	if ok {
+		if dead {
+			w.logDeadLettered(it.rec, attempts)
+		}
+		w.finish(it, attempts, dead)
+	}
+	return ok, err
+}
+
+// resolve is settle without the settled bookkeeping and reports: it runs the
+// attempts and the DLQ produce, and leaves marking it to the caller.
+func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok bool, err error) {
 	r := it.rec
-	attempts, err := retryNotify(ctx, w.cfg.MaxAttempts, w.cfg.Backoff, func(ctx context.Context) error {
+	attempts, err = retryNotify(ctx, w.cfg.MaxAttempts, w.cfg.Backoff, func(ctx context.Context) error {
 		if err := w.acquire(ctx); err != nil {
 			return err
 		}
@@ -533,33 +579,39 @@ func (w *worker) settle(ctx context.Context, it *item) (bool, error) {
 		safeHook(w, "OnRetry", w.cfg.Hooks.OnRetry, RetryEvent{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Attempt: attempt, Err: err, Backoff: backoff})
 	})
 	if err == nil {
-		w.finish(it, attempts, false)
-		return true, nil
+		return attempts, false, true, nil
 	}
 	if ctx.Err() != nil {
 		// A handler error while ctx is cancelled is usually the handler giving up
 		// because of the cancel: not evidence the record is bad, so no DLQ.
-		return false, nil
+		return attempts, false, false, nil
 	}
 	herr := fmt.Errorf("offsetkeeper: %s/%d offset %d failed after %d attempt(s): %w", r.Topic, r.Partition, r.Offset, attempts, err)
 	if w.cfg.DLQTopic == "" {
-		return false, herr
+		return attempts, false, false, herr
 	}
 	if derr := w.deadLetter(ctx, r, attempts, err); derr != nil {
 		if ctx.Err() != nil {
-			return false, nil // produce was cut short by shutdown; r stays unsettled
+			return attempts, false, false, nil // produce was cut short by shutdown; r stays unsettled
 		}
-		return false, errors.Join(herr, derr)
+		return attempts, false, false, errors.Join(herr, derr)
 	}
-	// Without this line a MaxAttempts=1 failure is indistinguishable from a dropped record.
+	return attempts, true, true, nil
+}
+
+// Without this line a MaxAttempts=1 failure is indistinguishable from a dropped record.
+func (w *worker) logDeadLettered(r *kgo.Record, attempts int) {
 	w.cfg.Logger.Warn("offsetkeeper: dead-lettered", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "dlq_topic", w.cfg.DLQTopic, "attempts", attempts)
-	w.finish(it, attempts, true)
-	return true, nil
 }
 
 // finish marks it settled and fires OnSettled.
 func (w *worker) finish(it *item, attempts int, dead bool) {
 	it.done, it.settledAt = true, time.Now()
+	w.reportSettled(it, attempts, dead)
+}
+
+// reportSettled fires OnSettled for it, whose settledAt is set.
+func (w *worker) reportSettled(it *item, attempts int, dead bool) {
 	r := it.rec
 	safeHook(w, "OnSettled", w.cfg.Hooks.OnSettled, SettleEvent{
 		Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Attempts: attempts, DeadLettered: dead, LastErr: it.lastErr,

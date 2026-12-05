@@ -445,8 +445,9 @@ type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
-// kgo can run the assign callback before anything polls, so the path must be
-// selected by the time it is entered.
+// kgo can run the assign callback before anything polls, even inside
+// kgo.NewClient, so the path and the streaming state must exist when it is
+// entered.
 func TestAssignmentBeforeFirstPoll(t *testing.T) {
 	brokers := testenv.Brokers(t)
 	topic := testenv.Topic(t, brokers, 2)
@@ -455,27 +456,23 @@ func TestAssignmentBeforeFirstPoll(t *testing.T) {
 	// kgo logs this line on the goroutine that is about to call the callback.
 	watch := writerFunc(func(p []byte) (int, error) {
 		if bytes.Contains(p, []byte("entering OnPartitionsAssigned")) {
-			if cl := w.owner.Load(); cl == nil || !w.streams(cl) {
+			if cl := w.owner.Load(); cl == nil || !w.streams(cl) || w.parts == nil || w.draining == nil || w.ctx == nil {
 				unready.Add(1)
 			}
 			entered.Add(1)
 		}
 		return len(p), nil
 	})
-	cfg, err := streamConfig(brokers, topic, testenv.Group(t),
-		kgo.WithLogger(kgo.BasicLogger(watch, kgo.LogLevelDebug, nil))).withDefaults()
-	if err != nil {
-		t.Fatalf("withDefaults: %v", err)
-	}
-	w = newWorker(cfg, nil)
-	cl, err := w.newClient()
-	if err != nil {
-		t.Fatalf("newClient: %v", err)
-	}
-	t.Cleanup(cl.CloseAllowingRebalance)
-	testenv.Eventually(t, 30*time.Second, func() bool { return entered.Load() > 0 }, "an assignment without any poll")
-	if n := unready.Load(); n != 0 {
-		t.Errorf("%d assign callbacks entered before streaming was selected", n)
+	startEngine(t, streamConfig(brokers, topic, testenv.Group(t),
+		kgo.WithLogger(kgo.BasicLogger(watch, kgo.LogLevelDebug, nil))), nil, func(x *worker) { w = x })
+	testenv.Eventually(t, 30*time.Second, func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		a, b := w.parts[topicPart{topic, 0}], w.parts[topicPart{topic, 1}]
+		return a != nil && b != nil && a.ready && b.ready
+	}, "a ready part for each assigned partition without any poll")
+	if n := unready.Load(); n != 0 || entered.Load() == 0 {
+		t.Errorf("%d of %d assign callbacks entered before streaming was ready", n, entered.Load())
 	}
 }
 

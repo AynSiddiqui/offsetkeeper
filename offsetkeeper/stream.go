@@ -26,26 +26,6 @@ type path struct {
 
 type partitionsFunc = func(context.Context, *kgo.Client, map[string][]int32)
 
-// The group callbacks of a ByKey client, empty until streaming is wired up. They
-// can run inside kgo.NewClient, so they use their cl argument, never w.cl.
-func (w *worker) onAssigned(ctx context.Context, cl *kgo.Client, _ map[string][]int32) {
-	if w.asked(ctx) || !w.streams(cl) {
-		return
-	}
-}
-
-func (w *worker) onRevoked(ctx context.Context, cl *kgo.Client, _ map[string][]int32) {
-	if w.asked(ctx) || !w.streams(cl) {
-		return
-	}
-}
-
-func (w *worker) onLost(ctx context.Context, cl *kgo.Client, _ map[string][]int32) {
-	if w.asked(ctx) || !w.streams(cl) {
-		return
-	}
-}
-
 // selectHook picks the path from HookNewClient: before any client goroutine, so
 // callbacks read w.path unlocked, and before kgo wraps and defaults the callbacks
 // in its config, after which they no longer tell who set them.
