@@ -28,20 +28,20 @@ type partitionsFunc = func(context.Context, *kgo.Client, map[string][]int32)
 
 // The group callbacks of a ByKey client, empty until streaming is wired up. They
 // can run inside kgo.NewClient, so they use their cl argument, never w.cl.
-func (w *worker) onAssigned(_ context.Context, cl *kgo.Client, _ map[string][]int32) {
-	if !w.streams(cl) {
+func (w *worker) onAssigned(ctx context.Context, cl *kgo.Client, _ map[string][]int32) {
+	if w.asked(ctx) || !w.streams(cl) {
 		return
 	}
 }
 
-func (w *worker) onRevoked(_ context.Context, cl *kgo.Client, _ map[string][]int32) {
-	if !w.streams(cl) {
+func (w *worker) onRevoked(ctx context.Context, cl *kgo.Client, _ map[string][]int32) {
+	if w.asked(ctx) || !w.streams(cl) {
 		return
 	}
 }
 
-func (w *worker) onLost(_ context.Context, cl *kgo.Client, _ map[string][]int32) {
-	if !w.streams(cl) {
+func (w *worker) onLost(ctx context.Context, cl *kgo.Client, _ map[string][]int32) {
+	if w.asked(ctx) || !w.streams(cl) {
 		return
 	}
 }
@@ -59,27 +59,46 @@ func (h selectHook) OnNewClient(cl *kgo.Client) {
 	}
 }
 
-// isOurs reports whether the callback option value f is the method ours.
-func isOurs(f any, ours partitionsFunc) bool {
+// whose is the ctx key under which selection asks one of our callbacks for its
+// worker.
+type whose struct{}
+
+// asked answers that question; a callback asked it must do nothing else.
+func (w *worker) asked(ctx context.Context) bool {
+	to, ok := ctx.Value(whose{}).(**worker)
+	if ok {
+		*to = w
+	}
+	return ok
+}
+
+// isOurs reports whether the callback option value f of cl is w's method ours.
+func (w *worker) isOurs(cl *kgo.Client, f any, ours partitionsFunc) bool {
 	fn, ok := f.(partitionsFunc)
-	return ok && fn != nil && reflect.ValueOf(fn).Pointer() == reflect.ValueOf(ours).Pointer()
+	if !ok || fn == nil || reflect.ValueOf(fn).Pointer() != reflect.ValueOf(ours).Pointer() {
+		return false
+	}
+	// Method values of all workers share one code pointer, so ask whose it is.
+	// The match makes this a call into our own method, never into caller code.
+	var got *worker
+	fn(context.WithValue(cl.Context(), whose{}, &got), nil, nil)
+	return got == w
 }
 
 // ineligible returns why cl cannot stream, or "" if it can. Anything it cannot
 // read counts against streaming.
 func (w *worker) ineligible(cl *kgo.Client) string {
-	// Another Run's hook means ClientOpts came from its Client.Opts, which carries
-	// its callbacks too. They look like ours below: the same methods, other worker.
+	// Another Run's hook means ClientOpts came from its Client.Opts.
 	hooks, ok := cl.OptValue(kgo.WithHooks).([]kgo.Hook)
 	if !ok || slices.ContainsFunc(hooks, func(h kgo.Hook) bool { s, ok := h.(selectHook); return ok && s.w != w }) {
 		return "ClientOpts replays another Run's client options"
 	}
 	switch {
-	case !isOurs(cl.OptValue(kgo.OnPartitionsAssigned), w.onAssigned):
+	case !w.isOurs(cl, cl.OptValue(kgo.OnPartitionsAssigned), w.onAssigned):
 		return "ClientOpts sets kgo.OnPartitionsAssigned"
-	case !isOurs(cl.OptValue(kgo.OnPartitionsRevoked), w.onRevoked):
+	case !w.isOurs(cl, cl.OptValue(kgo.OnPartitionsRevoked), w.onRevoked):
 		return "ClientOpts sets kgo.OnPartitionsRevoked"
-	case !isOurs(cl.OptValue(kgo.OnPartitionsLost), w.onLost):
+	case !w.isOurs(cl, cl.OptValue(kgo.OnPartitionsLost), w.onLost):
 		return "ClientOpts sets kgo.OnPartitionsLost"
 	}
 	if server, ok := cl.OptValue(kgo.ServerSideBalancer).(bool); !ok || server {
@@ -118,6 +137,8 @@ func (w *worker) selectPath(cl *kgo.Client) path {
 	switch {
 	case p.drain == 0:
 		p.drain = max(time.Second, budget)
+	case p.drain > budget && budget <= 0:
+		p.err = fmt.Errorf("offsetkeeper: Config.DrainTimeout %s: with kgo.RebalanceTimeout %s (%s or less) only 0 (1s) is accepted", p.drain, rebalance, 2*commitTimeout)
 	case p.drain > budget:
 		p.err = fmt.Errorf("offsetkeeper: Config.DrainTimeout %s exceeds %s (kgo.RebalanceTimeout %s less two %s commits)", p.drain, budget, rebalance, commitTimeout)
 	}

@@ -125,16 +125,18 @@ type Config struct {
 	// this field and logs why once at Info. A custom balancer is trusted to report
 	// whether it is cooperative. kgo.ServerSideBalancer keeps the batch path even
 	// on a broker without KIP-848. A classic member of a group that other members
-	// moved to KIP-848 cannot be detected; how its commits are fenced there is
-	// unverified.
+	// moved to KIP-848 cannot be detected; fencing of its commits there is not
+	// promised (docs/CONTRACT.md).
 	PartitionWindow int
 	// DrainTimeout (streaming ByKey only) bounds how long a revoke or a shutdown
 	// waits for running handlers. 0 means kgo.RebalanceTimeout minus 20s (two 10s
 	// commits), at least 1s: 40s with kgo's default. Where ByKey streams, an
 	// explicit value above RebalanceTimeout minus 20s makes Run return an error
-	// without handling anything. If the 1s floor plus one commit reaches RebalanceTimeout, Run logs
-	// a Warn: the group may evict the member first. Negative, or nonzero with
-	// ByPartition, is rejected. Ignored like PartitionWindow on the batch path.
+	// without handling anything, so with a RebalanceTimeout of 20s or less only 0
+	// (1s) is accepted. If the 1s floor plus one commit reaches RebalanceTimeout,
+	// Run logs a Warn: the group may evict the member first. Negative, or nonzero
+	// with ByPartition, is rejected. Ignored like PartitionWindow on the batch
+	// path.
 	DrainTimeout time.Duration
 	// Hooks are optional observers; the zero value observes nothing.
 	Hooks Hooks

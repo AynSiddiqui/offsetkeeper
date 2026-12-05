@@ -1,6 +1,7 @@
 package offsetkeeper
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -263,6 +264,34 @@ func TestOptionsReplayFromCallerHook(t *testing.T) {
 	}
 }
 
+// The OnPartitions* options are public and can be replayed without our hook.
+// Another worker's method values share our code pointers, so selection has to
+// tell them apart by receiver.
+func TestSelectiveCallbackReplay(t *testing.T) {
+	brokers := testenv.Brokers(t)
+	cfg := func(opts ...kgo.Opt) Config { return streamConfig(brokers, "t", testenv.Group(t), opts...) }
+	first := selected(t, cfg())
+	for name, tc := range map[string]struct {
+		opts []kgo.Opt
+		want string
+	}{
+		"assigned":             {[]kgo.Opt{kgo.OnPartitionsAssigned(first.onAssigned)}, "kgo.OnPartitionsAssigned"},
+		"revoked":              {[]kgo.Opt{kgo.OnPartitionsRevoked(first.onRevoked)}, "kgo.OnPartitionsRevoked"},
+		"lost":                 {[]kgo.Opt{kgo.OnPartitionsLost(first.onLost)}, "kgo.OnPartitionsLost"},
+		"all three, from Opts": {slices.Clone(first.cl.Opts()[1:4]), "kgo.OnPartitionsAssigned"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := selected(t, cfg(tc.opts...))
+			if w.path.on || !strings.Contains(w.path.why, tc.want) {
+				t.Errorf("path = %+v, want batch: ClientOpts sets another worker's %s", w.path, tc.want)
+			}
+			if first.streams(w.cl) {
+				t.Error("the first worker accepts the second client")
+			}
+		})
+	}
+}
+
 // A callback acts only for the client its path was selected on, and only while
 // streaming without a budget error.
 func TestCallbackGuard(t *testing.T) {
@@ -328,10 +357,13 @@ func TestStreamingConfigValidation(t *testing.T) {
 			t.Errorf("err = %v, want one naming Config.DrainTimeout and its value", err)
 		}
 	})
-	t.Run("any explicit value above a negative budget", func(t *testing.T) {
-		w := selected(t, cfg(func(c *Config) { c.DrainTimeout = time.Nanosecond }, kgo.RebalanceTimeout(15*time.Second)))
-		if w.path.err == nil {
-			t.Error("err = nil, want a budget error: RebalanceTimeout 15s leaves no budget")
+	t.Run("any explicit value without a budget", func(t *testing.T) {
+		for _, r := range []time.Duration{15 * time.Second, 20 * time.Second} {
+			w := selected(t, cfg(func(c *Config) { c.DrainTimeout = time.Nanosecond }, kgo.RebalanceTimeout(r)))
+			const want = "(20s or less) only 0 (1s) is accepted"
+			if err := w.path.err; err == nil || !strings.Contains(err.Error(), "Config.DrainTimeout 1ns") || !strings.Contains(err.Error(), want) {
+				t.Errorf("RebalanceTimeout %s: err = %v, want one naming Config.DrainTimeout 1ns and saying %q", r, err, want)
+			}
 		}
 	})
 	t.Run("batch path ignores both", func(t *testing.T) {
@@ -409,20 +441,42 @@ func TestBudgetErrorPollsNothing(t *testing.T) {
 	}
 }
 
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
 // kgo can run the assign callback before anything polls, so the path must be
-// selected by then.
+// selected by the time it is entered.
 func TestAssignmentBeforeFirstPoll(t *testing.T) {
 	brokers := testenv.Brokers(t)
 	topic := testenv.Topic(t, brokers, 2)
-	var buf syncBuf
-	w := selected(t, streamConfig(brokers, topic, testenv.Group(t),
-		kgo.WithLogger(kgo.BasicLogger(&buf, kgo.LogLevelDebug, nil))))
-	if !w.path.on {
-		t.Fatalf("path = %+v right after the client was created, want streaming", w.path)
+	var w *worker // set before NewClient, so kgo's goroutines see it
+	var entered, unready atomic.Int64
+	// kgo logs this line on the goroutine that is about to call the callback.
+	watch := writerFunc(func(p []byte) (int, error) {
+		if bytes.Contains(p, []byte("entering OnPartitionsAssigned")) {
+			if cl := w.owner.Load(); cl == nil || !w.streams(cl) {
+				unready.Add(1)
+			}
+			entered.Add(1)
+		}
+		return len(p), nil
+	})
+	cfg, err := streamConfig(brokers, topic, testenv.Group(t),
+		kgo.WithLogger(kgo.BasicLogger(watch, kgo.LogLevelDebug, nil))).withDefaults()
+	if err != nil {
+		t.Fatalf("withDefaults: %v", err)
 	}
-	testenv.Eventually(t, 30*time.Second, func() bool {
-		return len(buf.lines("entering OnPartitionsAssigned", topic)) > 0
-	}, "an assignment without any poll")
+	w = newWorker(cfg, nil)
+	cl, err := w.newClient()
+	if err != nil {
+		t.Fatalf("newClient: %v", err)
+	}
+	t.Cleanup(cl.CloseAllowingRebalance)
+	testenv.Eventually(t, 30*time.Second, func() bool { return entered.Load() > 0 }, "an assignment without any poll")
+	if n := unready.Load(); n != 0 {
+		t.Errorf("%d assign callbacks entered before streaming was selected", n)
+	}
 }
 
 // callbackLog runs one member through join, a lost session, a rejoin and a leave,
