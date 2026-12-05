@@ -21,10 +21,14 @@ Run from this directory (the one-member symmetry warning in `BrokenChain.cfg` is
     TLA=~/.local/opt/tla   # holds jdk/ and tla2tools.jar
     $TLA/jdk/bin/java -XX:+UseParallelGC -Xmx5g -cp $TLA/tla2tools.jar tlc2.TLC \
       -workers auto -metadir "$(mktemp -d)" -config Streaming.cfg Streaming.tla
-**CI:** [`spec.yml`](../../.github/workflows/spec.yml) runs every row (and `BrokenChain` with `FALSE`) when this directory changes.
+**CI:** [`spec.yml`](../../.github/workflows/spec.yml) runs the short rows (and `BrokenChain` with `FALSE`) when this directory
+changes, and all rows, including `NoFIFO` and `Streaming`, on manual dispatch and weekly.
 **Local evidence (2026-12-04):** the three "violated" configs fail as listed; `BrokenChain` with `FALSE` passes (142,056 distinct
 states), as does a reduced Streaming (1 expiry, no crash or timeout; 15,306,237). Ack gate off passed on those reduced bounds only
-(an earlier run). **`NoFIFO.cfg` is unverified** (25.6M distinct states, no violation, not completed); **full `Streaming.cfg` was not run.**
+(an earlier run).
+**CI evidence (2026-12-04, [run 47320717252](https://github.com/AynSiddiqui/offsetkeeper/actions/runs/47320717252), `ubuntu-latest`):**
+every row as expected. `Streaming.cfg`: no error, 454,904,506 distinct states, depth 73, 2 h 24 min. `NoFIFO.cfg`: no error,
+129,855,925 distinct states, depth 73, 31 min 38 s.
 
 Tools: Temurin 21.0.13.1+2 x64, `OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz`, sha256 `bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e`;
 tla2tools.jar v1.7.4 (TLC 2.19), sha256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`.
