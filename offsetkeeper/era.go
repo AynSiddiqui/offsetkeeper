@@ -219,7 +219,9 @@ func (w *worker) teardown(p *part) {
 		w.draining[p.tp] = map[*part]struct{}{}
 	}
 	w.draining[p.tp][p] = struct{}{}
-	w.wg.Go(func() { w.awaitDrain(p) })
+	// Read here, not in the goroutine: the budget runs from the teardown.
+	deadline := time.Now().Add(w.path.drain)
+	w.wg.Go(func() { w.awaitDrain(p, deadline) })
 }
 
 // lose ends an era this member no longer owns: its results are dropped, its
@@ -235,10 +237,13 @@ func (w *worker) lose(p *part) {
 	p.window, p.held, p.lanes = nil, nil, nil
 }
 
-// awaitDrain waits for a dead era's running records for DrainTimeout from its
-// teardown, then abandons them.
-func (w *worker) awaitDrain(p *part) {
-	t := time.NewTimer(w.path.drain)
+// awaitDrain waits for a dead era's running records until deadline,
+// DrainTimeout after its teardown, then abandons them.
+func (w *worker) awaitDrain(p *part, deadline time.Time) {
+	if w.drainEntry != nil {
+		w.drainEntry()
+	}
+	t := time.NewTimer(time.Until(deadline))
 	defer t.Stop()
 	select {
 	case <-p.idle:

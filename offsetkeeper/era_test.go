@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"weak"
 
@@ -804,6 +805,30 @@ func TestLostAssignLostAssignOneStuck(t *testing.T) {
 		t.Error("the new era started before the stuck one was abandoned")
 	}
 	eventually(t, "one abandonment log with count=1", func() bool { return len(buf.lines("level=ERROR", "abandoned", "count=1")) == 1 })
+}
+
+// The drain budget runs from the teardown, however late the goroutine that
+// enforces it is scheduled.
+func TestDrainDeadlineFromTeardown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const d = time.Second
+		w := &worker{cfg: Config{Logger: quietLogger()}, path: path{drain: d}}
+		w.startStream(t.Context())
+		defer w.cancel()
+		w.drainEntry = func() { <-time.After(d) } // a whole budget late
+		p := &part{active: 1, idle: make(chan struct{}), abandon: make(chan struct{})}
+		p.ctx, p.cancel = context.WithCancel(w.ctx)
+		w.mu.Lock()
+		w.parts[p.tp] = p
+		w.lose(p)
+		w.mu.Unlock()
+		<-time.After(d + time.Millisecond)
+		synctest.Wait()
+		if !isClosed(p.abandon) {
+			t.Error("not abandoned DrainTimeout after the teardown")
+		}
+		w.wg.Wait()
+	})
 }
 
 func TestExpiryAbandonsBeforeNewEraStarts(t *testing.T) {

@@ -220,7 +220,10 @@ type worker struct {
 	ctx      context.Context                  // of the streaming Run
 	cancel   context.CancelFunc
 	firstErr error
-	wg       sync.WaitGroup // lanes and drain waits
+	// drainEntry is a test hook: it runs as a drain goroutine starts, standing
+	// for one the scheduler runs late. nil outside tests.
+	drainEntry func()
+	wg         sync.WaitGroup // lanes and drain waits
 }
 
 type topicPart struct {
