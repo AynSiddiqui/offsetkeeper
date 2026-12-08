@@ -6,12 +6,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ### Added
 
+- Streaming `ByKey`: a held key no longer blocks other keys or later polls, offsets are committed while records are handled, and a revoke or a shutdown drains for a bounded time. Contract guarantees 15 to 18.
 - `Config.PartitionWindow` and `Config.DrainTimeout` for streaming `ByKey`. Negative values, and nonzero values with `ByPartition`, are rejected. Where `ByKey` streams, a `DrainTimeout` above `kgo.RebalanceTimeout` minus 20s makes `Run` return an error before handling anything. Where it keeps the batch behaviour (an eager balancer, `kgo.ServerSideBalancer`, an `OnPartitions*` callback in `ClientOpts`, or options replayed from another `Run`'s client) both are ignored and `Run` logs why once.
 - `Hooks.OnWindowFull` and `Hooks.OnDrain`, with `WindowFullEvent` and `DrainEvent`, for streaming `ByKey`.
 
 ### Changed
 
-- `ByKey` without a `kgo.OnPartitionsAssigned` of yours: a new assignment now waits for the batch in hand.
+- **`ByKey` now streams** with the default client options (classic group protocol, cooperative balancers, no `OnPartitions*` callback in `ClientOpts`). Compared with v0.4:
+  - Commits happen while records are handled, not after each poll batch. A background commit that fails with a retriable or membership error is retried instead of stopping `Run`; `OnCommit` fires more often, off `Run`'s goroutine.
+  - A handler still running after `Config.DrainTimeout` (default `RebalanceTimeout` minus 20s) is abandoned at a revoke or shutdown; handler contexts are also cancelled when a partition is lost and shortly before a revoke's bound.
+  - Commits are raw `OffsetCommit` requests. A commit error that franz-go would not retry, such as a first-read EOF, stops `Run`.
+- `ByKey` on the batch path, without a `kgo.OnPartitionsAssigned` of yours: a new assignment now waits for the batch in hand.
 
 ## [v0.4.1] - 2026-12-04
 

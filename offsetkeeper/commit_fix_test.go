@@ -438,9 +438,13 @@ func TestPermanentDialClassification(t *testing.T) {
 func TestFirstReadEOFClassification(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	for _, always := range []bool{false, true} {
+	for _, tc := range []struct {
+		always bool
+		dial   error // what the caller's dialer returns
+	}{{false, io.EOF}, {true, io.EOF}, {false, &net.OpError{Op: "dial", Net: "tcp", Err: io.EOF}}, {true, &net.OpError{Op: "dial", Net: "tcp", Err: io.EOF}}} {
+		always := tc.always
 		opts := []kgo.Opt{kgo.SeedBrokers("localhost:9092"), kgo.RequestRetries(0), kgo.Dialer(func(context.Context, string, string) (net.Conn, error) {
-			return nil, io.EOF
+			return nil, tc.dial
 		})}
 		if always {
 			opts = append(opts, kgo.AlwaysRetryEOF())
@@ -456,7 +460,7 @@ func TestFirstReadEOFClassification(t *testing.T) {
 			t.Fatalf("error %T %v, want a *kgo.ErrFirstReadEOF", err, err)
 		}
 		if got := transient(err); got != always {
-			t.Errorf("AlwaysRetryEOF %v: transient(%v) = %v", always, err, got)
+			t.Errorf("AlwaysRetryEOF %v, dialer error %T: transient(%v) = %v", always, tc.dial, err, got)
 		}
 	}
 }

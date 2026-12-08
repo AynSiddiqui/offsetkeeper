@@ -26,7 +26,13 @@
 // offset order, so same-key order holds while this member owns the partition.
 // Lanes run in parallel (at most Config.MaxConcurrency handler calls at once),
 // and the commit is still the contiguous settled prefix of the partition.
-// Config.Hooks observes settlements, retries and commits.
+//
+// ByKey streams (see [ByKey] for when it cannot): there is no batch to wait
+// for. Run keeps polling, each partition holds at most Config.PartitionWindow
+// records that are not yet confirmed committed, and settled prefixes are
+// committed while records are handled. A revoke or a shutdown drains for at
+// most Config.DrainTimeout. Config.Hooks observes settlements, retries,
+// commits, full windows and drains.
 //
 // Example:
 //

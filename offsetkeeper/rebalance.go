@@ -3,24 +3,30 @@ package offsetkeeper
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 // The group callbacks of a ByKey client. They can run inside kgo.NewClient, so
 // they use their cl argument, never w.cl. Each does nothing off the streaming
-// path, or before startStream (Run does not call it yet).
+// path. While one runs, kgo lets no poll return.
 
 // onAssigned starts a new era for each partition and opens the commit gate for
 // this generation: kgo calls it after every join, also with nothing new. It
 // never waits: an era whose partition still has an older one running only queues
-// until that one is done.
+// until that one is done. A closing Run takes no new partition.
 func (w *worker) onAssigned(ctx context.Context, cl *kgo.Client, assigned map[string][]int32) {
 	if w.asked(ctx) || !w.streams(cl) || w.parts == nil {
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.closing {
+		return
+	}
 	w.resume(cl, assigned) // a pause outlives the era that set it
 	for topic, partitions := range assigned {
 		for _, n := range partitions {
@@ -30,7 +36,7 @@ func (w *worker) onAssigned(ctx context.Context, cl *kgo.Client, assigned map[st
 				continue
 			}
 			p := &part{tp: tp, lanes: map[laneKey]*lane{}, ready: len(w.draining[tp]) == 0,
-				idle: make(chan struct{}), abandon: make(chan struct{})}
+				ended: make(chan struct{}), idle: make(chan struct{}), abandon: make(chan struct{})}
 			p.ctx, p.cancel = context.WithCancel(w.ctx)
 			w.parts[tp] = p
 		}
@@ -39,14 +45,98 @@ func (w *worker) onAssigned(ctx context.Context, cl *kgo.Client, assigned map[st
 	w.wake()
 }
 
-// onRevoked ends the eras of the revoked partitions. Draining them and the final
-// commit are not built yet, so it only ever redelivers. The member is unchanged,
-// so the gate stays open for what it keeps.
+// onRevoked drains the revoked partitions, commits their settled prefixes and
+// lets them go, within DrainTimeout plus two commit waits. kgo rejoins only once
+// it returns, so no other member has them before that commit. A member id that
+// changed since the assignment means they were lost.
 func (w *worker) onRevoked(ctx context.Context, cl *kgo.Client, revoked map[string][]int32) {
-	if w.asked(ctx) || !w.streams(cl) || w.parts == nil {
+	// The empty revoke ends every group session.
+	if w.asked(ctx) || !w.streams(cl) || w.parts == nil || len(revoked) == 0 {
 		return
 	}
-	w.end(cl, revoked, false)
+	w.cbMu.Lock()
+	defer w.cbMu.Unlock()
+	start := time.Now()
+	member, _ := cl.GroupMetadata()
+	w.mu.Lock()
+	if member != w.ackMember {
+		w.mu.Unlock()
+		w.forfeit(cl, revoked, false) // the next assignment replaces the ack
+		return
+	}
+	deadline := start.Add(w.path.drain)
+	if w.closing && w.drainDeadline.Before(deadline) {
+		deadline = w.drainDeadline
+	}
+	parts := w.takeLocked(revoked)
+	w.mu.Unlock()
+	w.drain(parts, deadline)
+	if err := w.commitFinal(parts); err != nil {
+		w.finalFailed(err)
+	}
+	w.letGo(cl, parts, revoked)
+	w.reportDrain("revoked", parts, start)
+}
+
+// takeLocked tears down the current eras of partitions, to be drained and then
+// committed. Their held records are never admitted. mu is held.
+func (w *worker) takeLocked(partitions map[string][]int32) (parts []*part) {
+	for topic, ns := range partitions {
+		for _, n := range ns {
+			if p := w.parts[topicPart{topic, n}]; p != nil {
+				w.teardown(p)
+				p.held = nil
+				parts = append(parts, p)
+			}
+		}
+	}
+	return parts
+}
+
+// letGo releases the records of committed eras and lifts their pauses.
+func (w *worker) letGo(cl *kgo.Client, parts []*part, partitions map[string][]int32) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, p := range parts {
+		release(p)
+	}
+	w.resume(cl, partitions)
+}
+
+// drain waits for the dead eras parts until deadline. Their handler contexts are
+// cancelled a grace before it, and at it what still runs is abandoned.
+func (w *worker) drain(parts []*part, deadline time.Time) {
+	grace := time.NewTimer(time.Until(deadline.Add(-w.path.grace)))
+	defer grace.Stop()
+	last := time.NewTimer(time.Until(deadline))
+	defer last.Stop()
+	for _, p := range parts {
+		for !isClosed(p.idle) {
+			select {
+			case <-p.idle:
+			case <-grace.C:
+				for _, q := range parts {
+					q.cancel()
+				}
+			case <-last.C:
+				for _, q := range parts {
+					w.abandonEra(q)
+				}
+			}
+		}
+	}
+}
+
+// finalFailed records a final commit failure: it stops a Run, and one already
+// closing returns it after its first processing error.
+func (w *worker) finalFailed(err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closing {
+		w.finalErrs = append(w.finalErrs, err)
+	} else {
+		w.failLocked(err)
+	}
 }
 
 // onLost ends the eras of partitions this member no longer owns, committing
@@ -55,30 +145,41 @@ func (w *worker) onLost(ctx context.Context, cl *kgo.Client, lost map[string][]i
 	if w.asked(ctx) || !w.streams(cl) || w.parts == nil {
 		return
 	}
-	w.end(cl, lost, true)
+	w.forfeit(cl, lost, true)
 }
 
-// end tears down the eras of partitions without committing. A revoke waits for
-// the commit in hand first. A loss waits for nothing, so no record of a lost
-// partition starts after it: the commit in hand finds its eras gone.
-func (w *worker) end(cl *kgo.Client, partitions map[string][]int32, lost bool) {
-	if !lost {
-		w.commitMu.Lock()
-		defer w.commitMu.Unlock()
-	}
+// forfeit is a loss. It waits for nothing, so no record of a lost partition
+// starts after it: a commit in hand finds its eras gone. OnDrain reports it once
+// their running records have returned or been abandoned.
+func (w *worker) forfeit(cl *kgo.Client, partitions map[string][]int32, clearAck bool) {
+	start := time.Now()
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	var gone []*part
 	for topic, ns := range partitions {
 		for _, n := range ns {
 			if p := w.parts[topicPart{topic, n}]; p != nil {
 				w.lose(p)
+				gone = append(gone, p)
 			}
 		}
 	}
-	if lost {
+	if clearAck {
 		w.ackMember, w.ackGen = "", 0
 	}
 	w.resume(cl, partitions)
+	switch {
+	case len(gone) == 0:
+	case w.closing: // no goroutine may start now
+		w.lostParts = append(w.lostParts, gone...)
+	default:
+		w.wg.Go(func() {
+			for _, p := range gone {
+				<-p.idle
+			}
+			w.reportDrain("lost", gone, start)
+		})
+	}
 }
 
 // resume lets partitions be fetched again, except those of a recreated topic,
@@ -94,4 +195,25 @@ func (w *worker) resume(cl *kgo.Client, partitions map[string][]int32) {
 	}
 	cl.ResumeFetchPartitions(resumed)
 	cl.PauseFetchPartitions(paused)
+}
+
+// reportDrain fires OnDrain, once per topic, for the drained eras parts.
+func (w *worker) reportDrain(reason string, parts []*part, start time.Time) {
+	took := time.Since(start)
+	events := map[string]DrainEvent{}
+	w.mu.Lock()
+	for _, p := range parts {
+		e := events[p.tp.topic]
+		e.Reason, e.Topic, e.Took = reason, p.tp.topic, took
+		e.Partitions = append(e.Partitions, p.tp.partition)
+		e.Drained += p.drained
+		e.Cancelled += p.left
+		e.Stuck += p.stuck
+		events[p.tp.topic] = e
+	}
+	w.mu.Unlock()
+	for _, topic := range slices.Sorted(maps.Keys(events)) {
+		slices.Sort(events[topic].Partitions)
+		runHookWaited(w, "OnDrain", w.cfg.Hooks.OnDrain, events[topic])
+	}
 }

@@ -47,6 +47,21 @@ const (
 	ByPartition Ordering = iota
 	// ByKey handles records of one partition in parallel across keys, and one
 	// at a time in offset order within a key.
+	//
+	// ByKey streams: a held key blocks neither other keys nor later polls,
+	// offsets are committed while records are handled, and a revoke or a
+	// shutdown drains for at most Config.DrainTimeout (docs/CONTRACT.md,
+	// guarantees 15 to 18).
+	//
+	// It does not stream when ClientOpts sets an eager balancer,
+	// kgo.ServerSideBalancer, any of kgo.OnPartitionsAssigned,
+	// kgo.OnPartitionsRevoked and kgo.OnPartitionsLost, or options replayed from
+	// another Run's client. Records are then handled and committed one poll
+	// batch at a time, as with ByPartition, and Run logs why once at Info. A
+	// custom balancer is trusted to report whether it is cooperative.
+	// kgo.ServerSideBalancer keeps the batch path even on a broker without
+	// KIP-848. A classic member of a group that other members moved to KIP-848
+	// cannot be detected; fencing of its commits there is not promised.
 	ByKey
 )
 
@@ -64,8 +79,13 @@ const (
 // partition (at most MaxConcurrency calls at once), and sequentially, in offset
 // order, for one key. A record can be delivered more than once (a crash or
 // rebalance before its commit, a replay), so make the handler idempotent.
-// Handlers must honour ctx: on shutdown Run waits for in-flight handlers to
-// return without an internal drain timeout.
+//
+// Handlers must honour ctx. On the batch paths Run waits for in-flight handlers
+// to return, with no timeout of its own. Where ByKey streams, ctx is cancelled
+// at shutdown, when the partition is lost, and shortly before DrainTimeout ends
+// in a revoke. A handler still running when DrainTimeout ends is abandoned: Run
+// stops waiting for it and the record is redelivered, but the goroutine, the
+// record and its MaxConcurrency slot are held until it returns.
 type Handler func(ctx context.Context, r *kgo.Record) error
 
 // Config configures Run. Brokers, Group, Topics and Handler are required.
@@ -75,13 +95,16 @@ type Config struct {
 	Topics  []string // required
 	Handler Handler  // required
 	// MaxAttempts is the total attempts per record; 0 means 3; 1 means no retries.
-	// Retries run inside the poll batch: a batch is up to 500 records per poll,
-	// handled in order per partition, and the worst-case time of all its retries
-	// (the sum of the backoffs, per failing record) should stay under the group
-	// rebalance timeout (kgo default 60s). The timeout applies only while a
-	// rebalance is in progress: if one starts mid-batch and the batch outlives it,
-	// the group evicts this member and the batch's records are redelivered
-	// elsewhere. Without a rebalance a long batch is harmless; heartbeats continue.
+	// Where ByKey streams, a retrying record holds back only its own key and its
+	// partition's commit. On the batch paths (ByPartition, and ByKey where it
+	// does not stream) retries run inside the poll batch: a batch is up to 500
+	// records per poll, handled in order per partition, and the worst-case time of
+	// all its retries (the sum of the backoffs, per failing record) should stay
+	// under the group rebalance timeout (kgo default 60s). The timeout applies
+	// only while a rebalance is in progress: if one starts mid-batch and the batch
+	// outlives it, the group evicts this member and the batch's records are
+	// redelivered elsewhere. Without a rebalance a long batch is harmless;
+	// heartbeats continue.
 	// Example: MaxAttempts=5, Backoff=10s waits 10+20+30+30 = 90s for one record.
 	MaxAttempts int
 	// Backoff is the delay before the 2nd attempt, doubled each time, capped at
@@ -94,6 +117,12 @@ type Config struct {
 	Logger   *slog.Logger // nil means slog.Default()
 	// ClientOpts are extra kgo options (TLS, SASL, tuning). offsetkeeper appends
 	// its own group, commit and rebalance opts last, so those cannot be undone.
+	// Setting a partition callback or an eager balancer keeps ByKey on the batch
+	// path (see ByKey). Where ByKey streams, a commit that fails as franz-go
+	// would not retry stops Run: for example an EOF on a connection's first read,
+	// often a TLS or SASL misconfiguration (kgo.AlwaysRetryEOF retries it), or a
+	// dial that cannot succeed (no such host, permission denied). A refused or
+	// timed out connection is retried.
 	// Producer options are not protected: kgo.RequiredAcks(kgo.LeaderAck()) or
 	// kgo.NoAck(), and kgo.DisableIdempotentWrite, weaken the DLQ produce and void
 	// the guarantee that a dead letter is durable before its source is committed.
@@ -115,22 +144,17 @@ type Config struct {
 	// partitions than MaxConcurrency, Run logs a Warn once: v0.2 runs one handler
 	// per partition.
 	MaxConcurrency int
-	// PartitionWindow (streaming ByKey only) is the most records of one partition
-	// that may be queued, running, or settled and not yet confirmed committed; the
-	// partition's fetch is paused when it is full. 0 means 1000. Negative, or
-	// nonzero with ByPartition, is rejected.
-	//
-	// ByKey streams unless ClientOpts sets an eager balancer,
-	// kgo.ServerSideBalancer, any of the three OnPartitions* callbacks, or options
-	// replayed from another Run's client. Then it keeps the batch path, ignores
-	// this field and logs why once at Info. A custom balancer is trusted to report
-	// whether it is cooperative. kgo.ServerSideBalancer keeps the batch path even
-	// on a broker without KIP-848. A classic member of a group that other members
-	// moved to KIP-848 cannot be detected; fencing of its commits there is not
-	// promised (docs/CONTRACT.md).
+	// PartitionWindow (streaming ByKey only, see ByKey) is the most records of
+	// one partition that may be queued, running, or settled and not yet confirmed
+	// committed; the partition's fetch is paused when it is full. It bounds how
+	// many started records a crash redelivers. It counts records, not bytes: a
+	// held record keeps its whole fetch batch in memory. 0 means 1000. Negative,
+	// or nonzero with ByPartition, is rejected. Ignored on the batch path.
 	PartitionWindow int
 	// DrainTimeout (streaming ByKey only) bounds how long a revoke or a shutdown
-	// waits for running handlers. 0 means kgo.RebalanceTimeout minus 20s (two 10s
+	// waits for running handlers and dead-letter produces, and how long a
+	// partition assigned again to this member waits for those of the ownership it
+	// lost. 0 means kgo.RebalanceTimeout minus 20s (two 10s
 	// commits), at least 1s: 40s with kgo's default. Where ByKey streams, an
 	// explicit value above RebalanceTimeout minus 20s makes Run return an error
 	// without handling anything, so with a RebalanceTimeout of 20s or less only 0
@@ -224,7 +248,16 @@ type worker struct {
 	// drainEntry is a test hook: it runs as a drain goroutine starts, standing
 	// for one the scheduler runs late. nil outside tests.
 	drainEntry func()
-	wg         sync.WaitGroup // lanes, drain waits, the committer, its requests and topic checks
+	// published is a test hook: it runs once a record's outcome is published and
+	// mu is free, standing for a lane that is slow from there. nil outside tests.
+	published func()
+	wg        sync.WaitGroup // lanes, drain waits, the committer, its requests and topic checks
+
+	// cbMu is held for a revoke callback, and by shutdown while it drains and
+	// commits, so that each waits for the other; its hooks run under it.
+	cbMu      sync.Mutex
+	lostParts []*part // lost while closing: shutdown reports them
+	finalErrs []error // of final commits while closing
 
 	// Commits and topic identity; mu guards all but commitMu, kick and inflight. commitMu is
 	// held from a prefix snapshot until its result is applied, and taken before mu.
@@ -287,6 +320,10 @@ func newWorker(cfg Config, cl *kgo.Client) *worker {
 	return w
 }
 
+// errEraEnded stops a record whose partition's era ended before it started. It is
+// Permanent, so no retry follows.
+var errEraEnded = Permanent(errors.New("offsetkeeper: the partition was revoked or lost before the record started"))
+
 // item is one record's outcome in a batch. Only its lane's goroutine writes it,
 // and batch reads it after wg.Wait.
 type item struct {
@@ -295,6 +332,7 @@ type item struct {
 	lastErr           error
 	admitted, started time.Time // poll returned; first attempt started
 	settledAt         time.Time
+	ended             <-chan struct{} // streaming: closed once the first attempt may not start
 }
 
 // laneResult is one lane's outcome for a batch. Each lane goroutine writes only
@@ -311,12 +349,23 @@ type partBatch struct {
 }
 
 // Run consumes until ctx is cancelled (returns nil) or a record cannot be settled
-// (returns the error). If the final commit fails, that error is returned even
-// after a cancel. On shutdown, Run waits for in-flight handlers to return before
+// (returns the error). If a final commit fails, that error is returned even
+// after a cancel. It creates and closes its own kgo.Client and validates cfg
+// first. A deleted topic is logged as a fetch error and Run keeps running.
+//
+// Where ByKey streams (see ByKey), a shutdown starts no new record, cancels the
+// handler contexts, drains every partition under one DrainTimeout, commits the
+// settled prefixes and leaves the group. Run returns within DrainTimeout plus
+// 25s, plus up to 2s for kgo's close, provided Config.Hooks return. A final
+// commit refused because the group moved on is only logged.
+//
+// On the batch paths, shutdown waits for in-flight handlers to return before
 // committing (there is no drain timeout; handlers must honour ctx). With an
-// unreachable broker it returns about 17s after the cancel, not counting handler
+// unreachable broker Run returns about 17s after the cancel, not counting handler
 // time or ClientOpts OnPartitionsRevoked/Lost callbacks, which are unbounded
-// like handlers. While a group join or sync is in flight (for example in a slow
+// like handlers.
+//
+// On either path, while a group join or sync is in flight (for example in a slow
 // rebalance), Run also waits for it: an unanswered join takes about 70s (10s
 // RequestTimeoutOverhead + 60s RebalanceTimeout). An unanswered join is retried
 // until SessionTimeout (45s by default) has passed, so lowering RebalanceTimeout
@@ -324,16 +373,19 @@ type partBatch struct {
 // [kgo.RequestTimeoutOverhead], [kgo.RebalanceTimeout] and [kgo.SessionTimeout]
 // together through ClientOpts. A join followed by an unanswered sync takes up to
 // about 130s with the defaults (derived from kgo's source, not tested), and no
-// upper bound is promised then. An already sent,
-// unanswered DLQ produce is waited for too (docs/CONTRACT.md guarantee 6). A
-// deleted topic is logged as a fetch error and Run keeps running. It creates and
-// closes its own kgo.Client and validates cfg first.
+// upper bound is promised then. On the batch paths an already sent, unanswered
+// DLQ produce is waited for too (docs/CONTRACT.md guarantee 6).
 func Run(ctx context.Context, cfg Config) error {
 	cfg, err := cfg.withDefaults()
 	if err != nil {
 		return err
 	}
 	w := newWorker(cfg, nil)
+	if cfg.Ordering == ByKey {
+		// Before the client: kgo can call onAssigned inside NewClient.
+		w.startStream(ctx)
+		defer w.stopStream()
+	}
 	cl, err := w.newClient()
 	if err != nil {
 		return fmt.Errorf("offsetkeeper: create client: %w", err)
@@ -355,6 +407,9 @@ func Run(ctx context.Context, cfg Config) error {
 		return w.path.err
 	}
 	w.logPath()
+	if w.path.on {
+		return w.runStream()
+	}
 	// Checking ctx first means a Run that starts cancelled never polls.
 	for ctx.Err() == nil {
 		fetches := cl.PollRecords(ctx, maxPollRecords)
@@ -535,6 +590,12 @@ func (w *worker) runLane(ctx context.Context, items []*item, res *laneResult) {
 // acquire takes a MaxConcurrency slot, or returns ctx.Err() if ctx ends first.
 // Only the handler call holds a slot, never a backoff wait or a DLQ produce.
 func (w *worker) acquire(ctx context.Context) error {
+	return w.acquireUnless(ctx, nil)
+}
+
+// acquireUnless is acquire that also gives up, with errEraEnded, once ended is
+// closed. A nil ended never is.
+func (w *worker) acquireUnless(ctx context.Context, ended <-chan struct{}) error {
 	if w.sem == nil {
 		return nil
 	}
@@ -542,13 +603,19 @@ func (w *worker) acquire(ctx context.Context) error {
 	case w.sem <- struct{}{}:
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-ended:
+		return errEraEnded
 	}
-	// select picks at random when both are ready; a cancelled run must not start a handler.
-	if err := ctx.Err(); err != nil {
+	// select picks at random when both are ready; a cancelled run, or an ended
+	// era, must not start a handler.
+	err := ctx.Err()
+	if err == nil && isClosed(ended) {
+		err = errEraEnded
+	}
+	if err != nil {
 		<-w.sem
-		return err
 	}
-	return nil
+	return err
 }
 
 func (w *worker) release() {
@@ -581,7 +648,11 @@ func (w *worker) settle(ctx context.Context, it *item) (bool, error) {
 func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok bool, err error) {
 	r := it.rec
 	attempts, err = retryNotify(ctx, w.cfg.MaxAttempts, w.cfg.Backoff, func(ctx context.Context) error {
-		if err := w.acquire(ctx); err != nil {
+		ended := it.ended
+		if !it.started.IsZero() {
+			ended = nil // a record already started keeps its retries while its era drains
+		}
+		if err := w.acquireUnless(ctx, ended); err != nil {
 			return err
 		}
 		// handle frees the slot on return, so the logs below run without one: a
@@ -603,6 +674,9 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 	})
 	if err == nil {
 		return attempts, false, true, nil
+	}
+	if errors.Is(err, errEraEnded) {
+		return 0, false, false, nil
 	}
 	if ctx.Err() != nil {
 		// A handler error while ctx is cancelled is usually the handler giving up

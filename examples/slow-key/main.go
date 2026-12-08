@@ -136,5 +136,5 @@ func main() {
 		fmt.Printf("%-11s %5.2fs  %4.0f msg/s  other-key records done in first %s: %d  %s offsets %v in order: %t\n",
 			m.name, r.elapsed.Seconds(), records/r.elapsed.Seconds(), hot, r.early, hotKey, r.hotOffsets, r.hotInOrder())
 	}
-	fmt.Println("ByKey still waits for the whole poll batch: the second batch starts only after hot-0 finishes the first.")
+	fmt.Println("ByKey streams: no other key waits for hot-0, whose own records still run one at a time.")
 }

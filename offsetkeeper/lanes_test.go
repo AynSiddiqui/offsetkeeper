@@ -604,7 +604,15 @@ func TestHooksSettledRetryCommit(t *testing.T) {
 }
 
 // A failed commit still fires OnCommit, with the error. Needs fault injection: kfake only.
+// The batch path (a caller callback keeps it) commits the batch once; streaming
+// commits as records settle, so only the errors are fixed.
 func TestCommitHookReportsError(t *testing.T) {
+	for name, batch := range map[string]bool{"batch": true, "streaming": false} {
+		t.Run(name, func(t *testing.T) { commitHookReportsError(t, batch) })
+	}
+}
+
+func commitHookReportsError(t *testing.T, batch bool) {
 	if os.Getenv("OFFSETKEEPER_BROKERS") != "" {
 		t.Skip("injects an OffsetCommit failure with kfake's ControlKey; a real broker cannot be told to fail")
 	}
@@ -617,7 +625,7 @@ func TestCommitHookReportsError(t *testing.T) {
 		resp := req.ResponseKind().(*kmsg.OffsetCommitResponse)
 		for _, rt := range req.(*kmsg.OffsetCommitRequest).Topics {
 			st := kmsg.NewOffsetCommitResponseTopic()
-			st.Topic = rt.Topic
+			st.Topic, st.TopicID = rt.Topic, rt.TopicID // v10 names a topic by id only
 			for _, rp := range rt.Partitions {
 				sp := kmsg.NewOffsetCommitResponseTopicPartition()
 				sp.Partition = rp.Partition
@@ -631,13 +639,19 @@ func TestCommitHookReportsError(t *testing.T) {
 	var hl hookLog
 	cfg := byKey(e, func(context.Context, *kgo.Record) error { return nil })
 	cfg.Hooks = hl.hooks()
+	if batch {
+		cfg.ClientOpts = append(cfg.ClientOpts, kgo.OnPartitionsRevoked(func(context.Context, *kgo.Client, map[string][]int32) {}))
+	}
 	if err := harness.Start(t, ctx, cfg).Wait(t, harness.WaitFor); !errors.Is(err, kerr.OffsetMetadataTooLarge) {
 		t.Fatalf("Run returned %v, want the commit error", err)
 	}
 	hl.mu.Lock()
 	defer hl.mu.Unlock()
-	if len(hl.commits) != 1 || !errors.Is(hl.commits[0].Err, kerr.OffsetMetadataTooLarge) || hl.commits[0].Offset != 3 {
-		t.Errorf("OnCommit events = %+v, want one at Offset 3 carrying the commit error", hl.commits)
+	if batch && (len(hl.commits) != 1 || hl.commits[0].Offset != 3) {
+		t.Errorf("OnCommit events = %+v, want one at Offset 3", hl.commits)
+	}
+	if len(hl.commits) == 0 || slices.ContainsFunc(hl.commits, func(e offsetkeeper.CommitEvent) bool { return !errors.Is(e.Err, kerr.OffsetMetadataTooLarge) }) {
+		t.Errorf("OnCommit events = %+v, want each carrying the commit error", hl.commits)
 	}
 }
 

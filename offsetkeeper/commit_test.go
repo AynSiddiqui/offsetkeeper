@@ -414,7 +414,7 @@ func TestForcedZeroIDTakeover(t *testing.T) {
 			brokers := testenv.Brokers(t)
 			topic, group := testenv.Topic(t, brokers, 2), testenv.Group(t)
 			ga := newGated()
-			a := consume(t, brokers, topic, group, liveOpts{zeroIDs: zero, g: ga})
+			a := consume(t, brokers, topic, group, liveOpts{zeroIDs: zero, g: ga, mut: func(c *Config) { c.DrainTimeout = 200 * time.Millisecond }})
 			a.assigned(2)
 			a.produce(0, "a0", "a1")
 			a.produce(1, "b0", "b1")
@@ -422,11 +422,11 @@ func TestForcedZeroIDTakeover(t *testing.T) {
 			a.settled(0, 2, 2)
 			a.settled(1, 2, 2)
 			a.w.commitBackground()
-			a.produce(0, "a2") // stays unsettled on a
-			a.produce(1, "b2")
+			a.produce(0, "a2", "a3") // a3 and b3 stay unsettled on a
+			a.produce(1, "b2", "b3")
 			ga.release("a2", "b2")
-			a.settled(0, 1, 1)
-			a.settled(1, 1, 1)
+			a.settled(0, 1, 2)
+			a.settled(1, 1, 2)
 			stale := a.snapshot() // would commit 3 on both
 
 			var mu sync.Mutex
@@ -452,8 +452,8 @@ func TestForcedZeroIDTakeover(t *testing.T) {
 				}
 				return len(first) == 1
 			})
-			if mu.Lock(); first[moved] != 2 {
-				t.Errorf("b started partition %d at %d, want the committed 2", moved, first[moved])
+			if mu.Lock(); first[moved] != 3 {
+				t.Errorf("b started partition %d at %d, want 3, which a's revoke committed", moved, first[moved])
 			}
 			mu.Unlock()
 			b.settled(moved, 1, 1)
@@ -461,8 +461,8 @@ func TestForcedZeroIDTakeover(t *testing.T) {
 			if _, err := a.land(stale); err == nil {
 				t.Error("the old member's snapshot was accepted after the takeover")
 			}
-			if got := b.committed(moved); got != 3 {
-				t.Errorf("committed %d on the moved partition, want 3", got)
+			if got := b.committed(moved); got != 4 {
+				t.Errorf("committed %d on the moved partition, want 4", got)
 			}
 		})
 	}
@@ -771,6 +771,7 @@ func TestLateCompletionAfterRevokeDropped(t *testing.T) {
 	var settled atomic.Int64
 	l := consume(t, brokers, testenv.Topic(t, brokers, 2), testenv.Group(t), liveOpts{g: g, mut: func(c *Config) {
 		c.Hooks.OnSettled = func(SettleEvent) { settled.Add(1) }
+		c.DrainTimeout = 200 * time.Millisecond // a0 is abandoned
 	}})
 	l.assigned(2)
 	l.produce(0, "a0")
@@ -795,7 +796,7 @@ func TestNoRewindAfterRevoke(t *testing.T) {
 	brokers := testenv.Brokers(t)
 	topic, group := testenv.Topic(t, brokers, 2), testenv.Group(t)
 	ga := newGated()
-	a := consume(t, brokers, topic, group, liveOpts{g: ga})
+	a := consume(t, brokers, topic, group, liveOpts{g: ga, mut: func(c *Config) { c.DrainTimeout = 300 * time.Millisecond }})
 	a.w.wg.Go(a.w.commitLoop)
 	a.assigned(2)
 	a.produce(0, "a0", "b0")
@@ -1295,17 +1296,16 @@ func TestStreamingCrashChild(t *testing.T) {
 		t.Skip("helper process of TestCrashReplayWithinWindow")
 	}
 	f := strings.Split(env, "|")
-	w := startEngine(t, crashConfig(strings.Split(f[0], " "), f[1], f[2], func(ctx context.Context, r *kgo.Record) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
+	defer cancel()
+	err := Run(ctx, crashConfig(strings.Split(f[0], " "), f[1], f[2], func(ctx context.Context, r *kgo.Record) error {
 		fmt.Printf("started %d\n", r.Offset)
 		if r.Offset == crashGap {
 			<-ctx.Done()
 		}
 		return ctx.Err()
-	}), nil)
-	w.wg.Go(w.commitLoop)
-	go func() { <-time.After(50 * time.Second); w.cancel() }()
-	w.pollStream()
-	t.Fatal("not killed")
+	}))
+	t.Fatalf("not killed: Run = %v", err)
 }
 
 // A SIGKILL with the window full behind a gap: the restart begins at the
@@ -1360,14 +1360,12 @@ func TestCrashReplayWithinWindow(t *testing.T) {
 	}
 
 	again := map[int64]bool{}
-	w := startEngine(t, crashConfig(brokers, topic, group, func(_ context.Context, r *kgo.Record) error {
+	run(t, crashConfig(brokers, topic, group, func(_ context.Context, r *kgo.Record) error {
 		mu.Lock()
 		defer mu.Unlock()
 		again[r.Offset] = true
 		return nil
-	}), nil)
-	w.wg.Go(w.commitLoop)
-	poll(t, w)
+	}))
 	testenv.Eventually(t, 40*time.Second, func() bool { return committed() == crashStreamRecs }, "the restart to finish the log")
 	mu.Lock()
 	defer mu.Unlock()

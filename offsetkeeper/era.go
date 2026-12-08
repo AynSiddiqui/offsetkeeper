@@ -45,8 +45,13 @@ type part struct {
 	sealed bool // lost, or its final commit was read: later results are dropped
 	active int  // records a lane is waiting for
 
+	ended   chan struct{} // closed by teardown: no record starts after it
 	idle    chan struct{} // closed once a dead era is no longer waited for
 	abandon chan struct{} // closed when DrainTimeout gives up on its records
+
+	// For OnDrain: the records unsettled at the teardown, those of them settled
+	// since, and the ones abandoned.
+	left, drained, stuck int
 }
 
 func isClosed(c <-chan struct{}) bool {
@@ -113,8 +118,13 @@ func (w *worker) pollStream() {
 func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	now := time.Now()
 	ids, mixed := partitionIDs(fetches)
+	byPart := byPartition(fetches)
 	var changed []topicPart
 	defer func() { // after the unlock below
+		if len(byPart) > w.cfg.MaxConcurrency && !w.warned {
+			w.warned = true
+			w.cfg.Logger.Warn("offsetkeeper: Config.MaxConcurrency is below the partitions of one poll", "max_concurrency", w.cfg.MaxConcurrency, "partitions", len(byPart))
+		}
 		for _, tp := range changed {
 			w.cfg.Logger.Warn("offsetkeeper: fetched another topic id; the partition is not consumed until it is assigned again",
 				"topic", tp.topic, "partition", tp.partition)
@@ -122,7 +132,7 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	}()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for tp, recs := range byPartition(fetches) {
+	for tp, recs := range byPart {
 		if w.recreated[tp.topic] {
 			continue // buffered before the topic was stopped
 		}
@@ -234,6 +244,13 @@ func (w *worker) popCommitted(p *part, k int) {
 func (w *worker) teardown(p *part) {
 	delete(w.parts, p.tp)
 	p.dead = true
+	close(p.ended)
+	p.left = len(p.window) + len(p.held)
+	for _, it := range p.window {
+		if it.done {
+			p.left--
+		}
+	}
 	if p.active == 0 {
 		close(p.idle)
 		p.cancel()
@@ -243,6 +260,9 @@ func (w *worker) teardown(p *part) {
 		w.draining[p.tp] = map[*part]struct{}{}
 	}
 	w.draining[p.tp][p] = struct{}{}
+	if w.closing {
+		return // shutdown waits for it, under its one deadline
+	}
 	// Read here, not in the goroutine: the budget runs from the teardown.
 	deadline := time.Now().Add(w.path.drain)
 	w.wg.Go(func() { w.awaitDrain(p, deadline) })
@@ -255,6 +275,11 @@ func (w *worker) lose(p *part) {
 	w.teardown(p)
 	p.sealed = true
 	p.cancel()
+	release(p)
+}
+
+// release frees a dead era's queued, held and settled records. mu is held.
+func release(p *part) {
 	for _, l := range p.lanes {
 		l.q = nil
 	}
@@ -271,15 +296,21 @@ func (w *worker) awaitDrain(p *part, deadline time.Time) {
 	defer t.Stop()
 	select {
 	case <-p.idle:
-		return
 	case <-t.C:
+		w.abandonEra(p)
 	}
+}
+
+// abandonEra stops waiting for the records a dead era still runs. It alone closes
+// p.abandon, and does nothing for an era already left.
+func (w *worker) abandonEra(p *part) {
 	w.mu.Lock()
 	if isClosed(p.idle) {
 		w.mu.Unlock()
 		return
 	}
-	stuck := p.active
+	p.stuck = p.active
+	stuck := p.stuck
 	close(p.abandon) // before leave: the next era starts only after it
 	w.leave(p)
 	w.mu.Unlock()
@@ -354,7 +385,7 @@ type outcome struct {
 // still takes results. It reports whether the lane may go on.
 func (w *worker) runRecord(p *part, it *item) bool {
 	// The child works on a copy: a late or abandoned one never touches the ledger.
-	own := &item{rec: it.rec, admitted: it.admitted}
+	own := &item{rec: it.rec, admitted: it.admitted, ended: p.ended}
 	res := make(chan outcome, 1)
 	go w.settleChild(p, own, res)
 	var o outcome
@@ -373,20 +404,29 @@ func (w *worker) runRecord(p *part, it *item) bool {
 	w.mu.Lock()
 	p.active--
 	takes := !p.sealed && !isClosed(p.abandon)
-	if takes && o.ok {
+	switch {
+	case !takes:
+	case o.goexit: // before leave below: no later era starts after a fatal outcome
+		w.failLocked(goexitError(own.rec))
+	case o.err != nil:
+		w.failLocked(o.err)
+	case o.ok:
 		it.done, it.settledAt, it.lastErr = true, own.settledAt, own.lastErr
+		if p.dead {
+			p.drained++
+			p.left--
+		}
 	}
 	if p.dead && p.active == 0 {
 		w.leave(p)
 	}
 	w.mu.Unlock()
+	if w.published != nil {
+		w.published()
+	}
 	switch {
 	case !takes:
 		w.logLate(own, o)
-	case o.goexit:
-		w.fail(goexitError(own.rec))
-	case o.err != nil:
-		w.fail(o.err)
 	case o.ok:
 		if o.dead {
 			w.logDeadLettered(own.rec, o.attempts)

@@ -817,7 +817,7 @@ func TestDrainDeadlineFromTeardown(t *testing.T) {
 		w.startStream(t.Context())
 		defer w.cancel()
 		w.drainEntry = func() { <-time.After(d) } // a whole budget late
-		p := &part{active: 1, idle: make(chan struct{}), abandon: make(chan struct{})}
+		p := &part{active: 1, ended: make(chan struct{}), idle: make(chan struct{}), abandon: make(chan struct{})}
 		p.ctx, p.cancel = context.WithCancel(w.ctx)
 		w.mu.Lock()
 		w.parts[p.tp] = p

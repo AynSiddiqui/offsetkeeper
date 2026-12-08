@@ -1,0 +1,66 @@
+package offsetkeeper
+
+import (
+	"errors"
+	"maps"
+	"slices"
+	"time"
+)
+
+// runStream is a streaming Run between the creation of its client and its leave
+// of the group.
+func (w *worker) runStream() error {
+	w.wg.Go(w.commitLoop)
+	// A poll waits, whatever its ctx, while a rebalance callback runs, so the
+	// shutdown deadlines are set here as soon as the ctx ends.
+	w.wg.Go(func() {
+		<-w.ctx.Done()
+		w.beginClose()
+	})
+	w.pollStream()
+	return w.shutdown()
+}
+
+// shutdown ends a streaming Run: nothing more starts, every era drains under one
+// deadline, the settled prefixes are committed once and the Run's goroutines
+// stop. It runs on Run's goroutine, after the last poll. It returns the first
+// processing error joined with the final commit errors.
+func (w *worker) shutdown() error {
+	start := time.Now()
+	deadline := w.beginClose()
+	w.cl.AllowRebalance() // a rebalance may now run beside the drain
+	w.cancel()            // and with it the handlers' contexts
+	// A revoke in progress ends by the same deadlines. One that comes later waits
+	// until what is drained here is committed, so the group cannot hand those
+	// partitions on before that.
+	w.cbMu.Lock()
+	w.mu.Lock()
+	owned := map[string][]int32{}
+	for tp := range w.parts {
+		owned[tp.topic] = append(owned[tp.topic], tp.partition)
+	}
+	parts := w.takeLocked(owned)
+	all := slices.Clone(parts)
+	for _, set := range w.draining {
+		all = slices.AppendSeq(all, maps.Keys(set))
+	}
+	lost := w.lostParts // all of them: no part is left to lose
+	w.mu.Unlock()
+	w.drain(all, deadline)
+	err := w.commitFinal(parts)
+	w.letGo(w.cl, parts, owned)
+	w.cbMu.Unlock()
+	w.reportDrain("shutdown", parts, start)
+	w.reportDrain("lost", lost, start)
+	w.callCancel() // before the wait: an unanswered commit must not hold it
+	w.wg.Wait()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return errors.Join(append(append([]error{w.firstErr}, w.finalErrs...), err)...)
+}
+
+// stopStream cancels the contexts of startStream, on every way out of Run.
+func (w *worker) stopStream() {
+	w.cancel()
+	w.callCancel()
+}

@@ -222,6 +222,12 @@ func transient(err error) bool {
 	if errors.As(err, &ke) {
 		return ke.Retriable || ownershipMoved(err)
 	}
+	// A first-read EOF first: it may wrap a dial error, and kgo's policy for it
+	// (kgo.AlwaysRetryEOF) decides, not the dial rule below.
+	var first *kgo.ErrFirstReadEOF
+	if errors.As(err, &first) {
+		return kgo.IsRetryableBrokerErr(err)
+	}
 	var op *net.OpError
 	if errors.As(err, &op) && op.Op == "dial" {
 		// A failed dial is an outage, except what kgo's unexported
@@ -372,6 +378,12 @@ func (w *worker) commitFinal(parts []*part) error {
 	for _, p := range parts {
 		p.sealed = true
 	}
+	if len(cs) == 0 {
+		// Not even gate: a revoke can run before w.cl is set, but not with a claim.
+		w.mu.Unlock()
+		w.commitMu.Unlock()
+		return nil
+	}
 	member, gen, ok := w.gate(true)
 	late := !time.Now().Before(until)
 	var out <-chan reply
@@ -379,16 +391,13 @@ func (w *worker) commitFinal(parts []*part) error {
 		out = w.send(w.requests(cs, member, gen), until)
 	}
 	w.mu.Unlock()
-	if len(cs) == 0 || !ok || late {
+	if !ok || late {
 		w.commitMu.Unlock()
-		switch {
-		case len(cs) == 0:
-		case !ok:
+		if !ok {
 			w.cfg.Logger.Warn("offsetkeeper: final commit not sent, the group membership moved; records will be handled again", "partitions", len(cs))
-		default:
-			return errors.New("offsetkeeper: commit: no time left before the shutdown deadline")
+			return nil
 		}
-		return nil
+		return errors.New("offsetkeeper: commit: no time left before the shutdown deadline")
 	}
 	w.apply(cs, out, until)
 	w.commitMu.Unlock()
