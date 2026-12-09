@@ -2,6 +2,7 @@ package offsetkeeper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -388,6 +389,7 @@ type outcome struct {
 	attempts         int
 	dead, ok, goexit bool
 	err              error
+	late             error // why an unsettled record failed when cancellation kept it from stopping Run
 }
 
 // runRecord settles it in a child goroutine and publishes the result if its era
@@ -465,6 +467,9 @@ func (w *worker) settleChild(p *part, own *item, res chan<- outcome) {
 		}
 	}()
 	o.attempts, o.dead, o.ok, o.err = w.resolve(p.ctx, own)
+	if !o.ok && o.err == nil && !isCancel(own.lastErr) {
+		o.late = own.lastErr
+	}
 	own.settledAt = time.Now()
 	returned = true
 }
@@ -476,8 +481,16 @@ func (w *worker) logLate(it *item, o outcome) {
 	if o.goexit {
 		err = goexitError(it.rec)
 	}
+	if err == nil {
+		err = o.late
+	}
 	if err != nil {
 		w.cfg.Logger.Error("offsetkeeper: failure after the partition was lost or the handler abandoned",
 			"topic", it.rec.Topic, "partition", it.rec.Partition, "offset", it.rec.Offset, "err", err)
 	}
+}
+
+// isCancel reports whether err is just a context ending.
+func isCancel(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }

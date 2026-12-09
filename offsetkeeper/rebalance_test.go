@@ -672,6 +672,28 @@ func TestRevokeErrorWhileClosingIsReturned(t *testing.T) {
 
 // A loss reaches the eras a shutdown or a revoke has taken and not yet
 // committed, running or idle: nothing of them settles or is reported twice.
+// Once a revoke or a shutdown has committed its eras, the worker no longer holds
+// them.
+func TestTakenReleasedAfterHandoff(t *testing.T) {
+	for name, end := range map[string]func(*worker){
+		"shutdown": func(w *worker) { _ = w.shutdown() },
+		"revoke":   func(w *worker) { revoke(w, 0, 1) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := engine(t, nil, nil)
+			assign(w, 0, 1)
+			feed(w, 0, 0, "a0")
+			eventually(t, "a0 settled", func() bool { return prefix(w, 0) == 1 })
+			end(w)
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if len(w.taken) != 0 {
+				t.Errorf("%d eras still held after %s, want 0", len(w.taken), name)
+			}
+		})
+	}
+}
+
 func TestLossReachesTakenEras(t *testing.T) {
 	for name, end := range map[string]func(*worker){
 		"shutdown": func(w *worker) { _ = w.shutdown() },

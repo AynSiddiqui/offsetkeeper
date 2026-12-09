@@ -94,10 +94,13 @@ func (w *worker) takeLocked(partitions map[string][]int32) (parts []*part) {
 	return parts
 }
 
-// letGo lifts the pauses of committed eras.
+// letGo lifts the pauses of committed eras. They are all sealed now, so a loss
+// has nothing left to reach in w.taken, and keeping it would pin them until the
+// next revoke.
 func (w *worker) letGo(cl *kgo.Client, partitions map[string][]int32) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.taken = nil
 	w.resume(cl, partitions)
 }
 

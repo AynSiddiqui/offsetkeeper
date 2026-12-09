@@ -60,7 +60,8 @@ cluster, Apache Kafka and Redpanda.
    error if committing fails). Unsettled records are redelivered later. A
    handler that fails only because of the cancel is not dead-lettered.
    If the broker is unreachable, `Run` still returns: the final commit is
-   bounded at 10s and the group leave at 5s, then kgo's close adds up to 2s,
+   bounded at 10s and the group leave at 5s (a static member skips it), then
+   kgo's close adds up to 2s,
    so about 17s after the cancel (handlers excluded; they are not bounded, and
    neither are `OnPartitionsRevoked`/`Lost` callbacks set through `ClientOpts`).
    While a group join or sync is in flight (the first join, or a rebalance),
@@ -133,7 +134,10 @@ cluster, Apache Kafka and Redpanda.
     `TestStreamingMaxConcurrencyWarn` (internal).
 11. **Failure isolation.** With `ByKey`, a key that is retrying or dead-lettering
     blocks only its own lane. The commit never passes its unsettled record, and
-    its lane continues after the DLQ ack.
+    its lane continues after the DLQ ack. Other keys of the partition go on while
+    its window has room (guarantee 15) and a handler slot is free (guarantee 10):
+    a stalled key holds its window entries and, with a window or `MaxConcurrency`
+    of one, can keep another key from starting.
     Proof: `TestFailingKeyIsolated`, `TestKeyedDLQConfirmedBeforeCommit`.
 12. **Prefix commit.** With `ByKey`, the commit is offset plus one of the last
     record of the contiguous settled prefix of the records received, per
@@ -151,6 +155,8 @@ cluster, Apache Kafka and Redpanda.
     handler was abandoned or its partition lost is logged and does not stop
     `Run`; the record is redelivered. Proof: `TestStreamingDLQFailureDrains`,
     `TestStreamingGoexitDrains`, `TestGoexitAfterAbandonDoesNotStopRun`,
+    `TestLateHandlerErrorLogged`, `TestLateSuccessNotLogged`,
+    `TestLateDLQErrorLogged` (kfake only),
     `TestFatalOutcomeStartsNoSuccessor` (internal).
 14. **Hooks.** Each hook in `Config.Hooks` may be nil and fires once per event.
     A hook that panics is recovered and logged at `Error`; `Run` carries on. A
@@ -175,7 +181,10 @@ cluster, Apache Kafka and Redpanda.
     loss or shutdown that takes partitions of it, with the reason
     (`DrainReasonRevoked`, `DrainReasonLost` or `DrainReasonShutdown`), the
     partitions and the drained, cancelled and stuck counts; a partition lost
-    while a revoke or a shutdown drains it is reported once, as lost. Where `ByKey` streams,
+    while a revoke or a shutdown drains it, before its final commit is sent, is
+    reported once, as lost; a loss after that leaves the revoke's or shutdown's
+    reason. A record settled while draining and then lost is in neither `Drained`
+    nor `Cancelled`, but is redelivered. Where `ByKey` streams,
     `runtime.Goexit` in any hook stops `Run` with an error, except in a hook run
     for an abandoned handler, which is only logged. A slow hook delays the
     goroutine that waits for it (a slow background `OnCommit` only the next
@@ -225,8 +234,10 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     handlers or dead-letter produces per such loss remain until they return.
     `Run` stops waiting for them after `DrainTimeout` and logs their number at
     `Error`. The bounds count records, not bytes: franz-go decodes a fetch batch
-    into one block, so a single retained record keeps its whole batch in memory
-    (at worst `PartitionWindow` batches per partition).
+    into one block, so a single retained record keeps its whole batch in memory:
+    at worst `PartitionWindow` batches per partition for the admitted ledger,
+    plus the batches of the separately held poll (up to 500 records, so up to 500
+    batches, per paused partition).
     Proof: `TestWindowBound`, `TestWindowResumesAfterCommit`,
     `TestResumeAfterRevokeWhilePaused`, `TestHeldBoundManyPartitions`,
     `TestDeadEraDropsQueued`, `TestRepeatedLossStuckDLQRetention`,
@@ -243,7 +254,7 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     `Run` with a `commit:` error. A lost partition (`OnPartitionsLost`, or a
     changed member id) is not committed, no record of it starts after the loss,
     and its late results are ignored, also when a revoke or a shutdown is already
-    draining it. If the derived `DrainTimeout` plus 10s
+    draining it, before its final commit is sent. If the derived `DrainTimeout` plus 10s
     reaches `RebalanceTimeout`, `Run` logs a `Warn`: the group may evict the
     member first.
     Proof: `TestEmptyRevokeIsNoop`, `TestRevokeDrainsLanes`,
@@ -253,6 +264,7 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     `TestChangedMemberRevokeCleansPart`, `TestUnknownMemberOwnedCallsLost`,
     `TestLossStopsLaneWhileCommitHeld`, `TestDrainTimeoutDerived`,
     `TestRevokeCommitErrorStopsRun`, `TestLossReachesTakenEras`,
+    `TestTakenReleasedAfterHandoff`,
     `TestBrokerLossDuringShutdown` (kfake only).
 
 17. **Ownership and commits.** Every commit carries the member id and generation
@@ -316,7 +328,9 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     partitions drain together under one `DrainTimeout`; handlers and dead-letter
     produces still running then are abandoned. No background commit starts after
     the stop, and all final commits share one deadline (`DrainTimeout` plus 20s).
-    The settled prefixes are committed and the group is left. `Run` returns
+    The settled prefixes are committed and the group is left, best effort: a
+    dynamic member sends `LeaveGroup`; a static member (`kgo.InstanceID`) skips it
+    and stays until its session expires. `Run` returns
     within `DrainTimeout` plus 25s (two 10s commit waits and the 5s leave), plus
     up to 2s for kgo's close; a join or sync in flight is waited for as in
     guarantee 6. A final commit refused because ownership moved (illegal
@@ -357,8 +371,9 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
 - **A bounded wait on a DLQ produce the broker never answers.** The 30s DLQ
   timeout turns a produce that fails with a broker error into a `Run` error.
   If the request was already sent and no response ever arrives, kgo cannot
-  fail the record safely (idempotent produce), so `Run` waits until kgo fails
-  it, for example when the connection drops.
+  fail the record safely (idempotent produce), so on the batch paths `Run` waits
+  until kgo fails it, for example when the connection drops. Streaming abandons
+  it at the drain deadline (guarantees 16 and 18).
 - **A drain timeout on shutdown for handlers that ignore `ctx`** (batch paths
   only; streaming has guarantee 18). `Run` waits
   for in-flight partition handlers to return (`wg.Wait`) before committing

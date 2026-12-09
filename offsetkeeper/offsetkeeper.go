@@ -48,8 +48,9 @@ const (
 	// ByKey handles records of one partition in parallel across keys, and one
 	// at a time in offset order within a key.
 	//
-	// ByKey streams: a held key blocks neither other keys nor later polls,
-	// offsets are committed while records are handled, and a revoke or a
+	// ByKey streams: a held key blocks no other key that finds room in the
+	// partition's PartitionWindow and a free MaxConcurrency slot, and no later
+	// poll, offsets are committed while records are handled, and a revoke or a
 	// shutdown drains for at most Config.DrainTimeout (docs/CONTRACT.md,
 	// guarantees 15 to 18).
 	//
@@ -96,7 +97,8 @@ type Config struct {
 	Handler Handler  // required
 	// MaxAttempts is the total attempts per record; 0 means 3; 1 means no retries.
 	// Where ByKey streams, a retrying record holds back only its own key and its
-	// partition's commit. On the batch paths (ByPartition, and ByKey where it
+	// partition's commit; other keys go on while the partition's PartitionWindow
+	// has room and a MaxConcurrency slot is free. On the batch paths (ByPartition, and ByKey where it
 	// does not stream) retries run inside the poll batch: a batch is up to 500
 	// records per poll, handled in order per partition, and the worst-case time of
 	// all its retries (the sum of the backoffs, per failing record) should stay
@@ -148,7 +150,8 @@ type Config struct {
 	// one partition that may be queued, running, or settled and not yet confirmed
 	// committed; the partition's fetch is paused when it is full. It bounds how
 	// many started records a crash redelivers. It counts records, not bytes: a
-	// held record keeps its whole fetch batch in memory. 0 means 1000. Negative,
+	// held record keeps its whole fetch batch in memory (at worst one batch per
+	// record of the window, plus the separately held poll). 0 means 1000. Negative,
 	// or nonzero with ByPartition, is rejected. Ignored on the batch path.
 	PartitionWindow int
 	// DrainTimeout (streaming ByKey only) bounds how long a revoke or a shutdown
@@ -356,9 +359,12 @@ type partBatch struct {
 //
 // Where ByKey streams (see ByKey), a shutdown starts no new record, cancels the
 // handler contexts, drains every partition under one DrainTimeout, commits the
-// settled prefixes and leaves the group. Run returns within DrainTimeout plus
-// 25s, plus up to 2s for kgo's close, provided Config.Hooks return. A final
-// commit refused because the group moved on is only logged.
+// settled prefixes and leaves the group. The leave is best effort: a dynamic
+// member sends LeaveGroup; a static member (kgo.InstanceID) skips it and stays
+// until its session expires. Run returns within DrainTimeout plus 25s, plus up
+// to 2s for kgo's close, provided Config.Hooks return. A final commit refused
+// because the group moved on is only logged. A dead-letter produce still
+// unanswered at the drain deadline is abandoned.
 //
 // On the batch paths, shutdown waits for in-flight handlers to return before
 // committing (there is no drain timeout; handlers must honour ctx). With an
@@ -681,7 +687,8 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 	}
 	if ctx.Err() != nil {
 		// A handler error while ctx is cancelled is usually the handler giving up
-		// because of the cancel: not evidence the record is bad, so no DLQ.
+		// because of the cancel: not evidence the record is bad, so no DLQ. it.lastErr
+		// keeps it; settleChild passes on a failure that is not the cancel itself.
 		return attempts, false, false, nil
 	}
 	herr := fmt.Errorf("offsetkeeper: %s/%d offset %d failed after %d attempt(s): %w", r.Topic, r.Partition, r.Offset, attempts, err)
@@ -690,7 +697,10 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 	}
 	if derr := w.deadLetter(ctx, r, attempts, err); derr != nil {
 		if ctx.Err() != nil {
-			return attempts, false, false, nil // produce was cut short by shutdown; r stays unsettled
+			if !isCancel(derr) {
+				it.lastErr = errors.Join(err, derr) // r stays unsettled; logLate may report why
+			}
+			return attempts, false, false, nil // produce was cut short by shutdown
 		}
 		return attempts, false, false, errors.Join(herr, derr)
 	}

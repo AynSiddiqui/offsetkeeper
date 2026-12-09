@@ -15,6 +15,7 @@ import (
 	"time"
 	"weak"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -980,6 +981,113 @@ func TestGoexitAfterAbandonDoesNotStopRun(t *testing.T) {
 				t.Errorf("failure %v, ctx %v: a dead era's Goexit must not stop Run", w.failure(), w.ctx.Err())
 			}
 		})
+	}
+}
+
+// An ordinary handler error that arrives after loss or abandonment is logged too
+// (guarantee 13): the record is redelivered and Run goes on. A handler that gives
+// up with the cancellation is not news.
+func TestLateHandlerErrorLogged(t *testing.T) {
+	for name, abandon := range map[string]bool{"lost": false, "abandoned": true} {
+		t.Run(name, func(t *testing.T) {
+			g := newGated()
+			g.then["a-old"] = func() error { return errors.New("storage rejected invoice") }
+			g.then["b-old"] = func() error { return context.Canceled }
+			var buf syncBuf
+			w := engine(t, g, func(c *Config) {
+				if abandon {
+					short(c)
+				}
+				logTo(&buf)(c)
+			})
+			assign(w, 0)
+			feed(w, 0, 0, "a-old", "b-old")
+			g.await(t, "a-old", "b-old")
+			old := current(w, 0)
+			lose(w, 0)
+			if abandon {
+				eventually(t, "the abandonment", func() bool { return isClosed(old.abandon) })
+			}
+			g.release("a-old", "b-old")
+			eventually(t, "the Error log", func() bool {
+				return len(buf.lines("level=ERROR", "storage rejected invoice", "offset=0")) == 1
+			})
+			w.wg.Wait()
+			if n := len(buf.lines("level=ERROR", "offset=1")); n != 0 || w.failure() != nil || w.ctx.Err() != nil {
+				t.Errorf("%d logs for the cancelled handler, failure %v, ctx %v; want none and Run going", n, w.failure(), w.ctx.Err())
+			}
+		})
+	}
+}
+
+// An earlier failed attempt is not a late failure when the record then settles.
+func TestLateSuccessNotLogged(t *testing.T) {
+	var calls atomic.Int32
+	gate := make(chan struct{})
+	var buf syncBuf
+	w := engine(t, nil, func(c *Config) {
+		c.MaxAttempts, c.Backoff = 2, time.Millisecond
+		c.Handler = func(context.Context, *kgo.Record) error {
+			if calls.Add(1) == 1 {
+				return errors.New("first try")
+			}
+			<-gate
+			return nil
+		}
+		logTo(&buf)(c)
+	})
+	assign(w, 0)
+	feed(w, 0, 0, "a0")
+	eventually(t, "the second attempt", func() bool { return calls.Load() == 2 })
+	lose(w, 0)
+	close(gate)
+	w.wg.Wait()
+	if n := len(buf.lines("level=ERROR")); n != 0 {
+		t.Errorf("%d Error logs for a record that settled, want none", n)
+	}
+}
+
+// A dead-letter produce that fails for its own reason after the loss is logged.
+func TestLateDLQErrorLogged(t *testing.T) {
+	c := kfakeOnly(t, kfake.SeedTopics(1, "dlq"))
+	release := make(chan struct{})
+	var sent atomic.Bool
+	c.ControlKey(int16(kmsg.Produce), func(r kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		sent.Store(true)
+		c.SleepControl(func() { <-release })
+		resp := r.(*kmsg.ProduceRequest).ResponseKind().(*kmsg.ProduceResponse)
+		for _, rt := range r.(*kmsg.ProduceRequest).Topics {
+			st := kmsg.NewProduceResponseTopic()
+			st.Topic, st.TopicID = rt.Topic, rt.TopicID
+			for _, rp := range rt.Partitions {
+				sp := kmsg.NewProduceResponseTopicPartition()
+				sp.Partition = rp.Partition
+				sp.ErrorCode = kerr.TopicAuthorizationFailed.Code
+				st.Partitions = append(st.Partitions, sp)
+			}
+			resp.Topics = append(resp.Topics, st)
+		}
+		return resp, nil, true
+	})
+	var buf syncBuf
+	cfg := streamConfig(c.ListenAddrs(), "absent", "g")
+	cfg.MaxAttempts, cfg.DLQTopic = 1, "dlq"
+	cfg.Handler = func(context.Context, *kgo.Record) error { return errors.New("boom") }
+	logTo(&buf)(&cfg)
+	w := startEngine(t, cfg, nil)
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(free) // before startEngine's cleanup (LIFO)
+	assign(w, 0)
+	feed(w, 0, 0, "a0")
+	eventually(t, "the dead letter at the broker", sent.Load)
+	lose(w, 0)
+	free()
+	eventually(t, "the Error log", func() bool { return len(buf.lines("level=ERROR", "offset=0", "dead-letter")) == 1 })
+	w.wg.Wait()
+	if w.failure() != nil || w.ctx.Err() != nil {
+		t.Errorf("failure %v, ctx %v: a dead era's DLQ error must not stop Run", w.failure(), w.ctx.Err())
 	}
 }
 

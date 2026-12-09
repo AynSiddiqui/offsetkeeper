@@ -63,8 +63,9 @@ const (
 // DrainEvent describes how the partitions of one topic were drained.
 type DrainEvent struct {
 	// Reason is DrainReasonRevoked, DrainReasonLost or DrainReasonShutdown. A
-	// partition lost while a revoke or a shutdown drains it is reported once, as
-	// lost.
+	// partition lost while a revoke or a shutdown drains it, before its final
+	// commit is sent, is reported once, as lost; a loss after that leaves the
+	// reason of the revoke or shutdown.
 	Reason string
 	// Topic is the drained topic.
 	Topic string
@@ -72,7 +73,9 @@ type DrainEvent struct {
 	Partitions []int32
 	// Drained counts the records settled while draining; those it counts beyond
 	// an unsettled one are not committed and are redelivered as well. It is 0 for
-	// a loss, whose late results are dropped.
+	// a loss, whose late results are dropped. A record that settled while
+	// draining and was then lost with its partition is in neither Drained nor
+	// Cancelled, but is redelivered.
 	Drained int
 	// Cancelled counts the records left unsettled, those never started and those
 	// counted in Stuck included; they are redelivered.
