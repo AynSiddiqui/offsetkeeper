@@ -156,8 +156,14 @@ cluster, Apache Kafka and Redpanda.
     A hook that panics is recovered and logged at `Error`; `Run` carries on. A
     hook must return normally: `runtime.Goexit` stops `Run` as in a handler (from
     `OnCommit` on the batch paths the goroutine that called `Run` exits). No hook
-    starts after `Run` returns, and none runs while `Run` holds a lock that
-    handling or committing a record takes. `OnSettled` runs on lane goroutines
+    starts after `Run` returns. `Run` releases the locks that handling and
+    committing a record take before it calls a hook. Where `ByKey` streams one
+    barrier stays: a revoke and a shutdown take turns, a revoke's `OnCommit` and
+    `OnDrain` and a shutdown's `OnCommit` run inside that turn, and franz-go lets
+    no poll return and does not rejoin until the revoke callback returns. A hook
+    must not wait for the `Run` that fired it, nor close, or leave the group
+    with, a client of that `Run` that your code captured (for example through a
+    `kgo` hook): either can deadlock. `OnSettled` runs on lane goroutines
     and fires only for a settlement `Run` accepted. `OnRetry` fires only when
     another attempt is scheduled, never for a `Permanent` error and not once the
     cancel is seen. `OnCommit` fires once per partition per commit attempt, after
@@ -166,13 +172,17 @@ cluster, Apache Kafka and Redpanda.
     `Run`'s goroutine. Where `ByKey` streams the committing goroutine waits for
     it, and a late reply fires nothing; `OnWindowFull` fires once each time a
     partition's fetch is paused; `OnDrain` fires once per topic for each revoke,
-    loss or shutdown that takes partitions of it, with the reason, the partitions
-    and the drained, cancelled and stuck counts. Where `ByKey` streams,
+    loss or shutdown that takes partitions of it, with the reason
+    (`DrainReasonRevoked`, `DrainReasonLost` or `DrainReasonShutdown`), the
+    partitions and the drained, cancelled and stuck counts; a partition lost
+    while a revoke or a shutdown drains it is reported once, as lost. Where `ByKey` streams,
     `runtime.Goexit` in any hook stops `Run` with an error, except in a hook run
     for an abandoned handler, which is only logged. A slow hook delays the
     goroutine that waits for it (a slow background `OnCommit` only the next
-    background commit); it must not block, and the time bounds of guarantees 16
-    and 18 assume hooks return. `OnWindowFull` and `OnDrain` never fire on the
+    background commit); it must not block. Time spent in hooks is outside the
+    time bounds of guarantees 16 and 18, which assume hooks return promptly: a
+    slow hook of a revoke can also leave a shutdown no time for its final commit.
+    `OnWindowFull` and `OnDrain` never fire on the
     batch paths.
     Proof: `TestHooksSettledRetryCommit`, `TestHookPanicDoesNotStopRun`,
     `TestNoHookAfterRun`, `TestSafeHookSkipsAfterClosed` (internal),
@@ -181,7 +191,7 @@ cluster, Apache Kafka and Redpanda.
     (kfake only), `TestStreamingHookLifecycle`, `TestWindowFullHookOncePerPause`,
     `TestDrainHookReasons`, `TestSlowCommitHookDoesNotDelayRevoke`,
     `TestRevokeHookGoexitReleasesPollGate`,
-    `TestLostWithoutReassignmentReportsDrain`.
+    `TestLostWithoutReassignmentReportsDrain`, `TestLossReachesTakenEras`.
 
 ### Streaming
 
@@ -205,10 +215,13 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     partition's fetch is paused; it resumes once the records held beyond the
     window have entered it and at most half of it is in use. Beyond the window
     `Run` holds at most one poll (500 records) per paused partition; franz-go's
-    own fetch buffers are separate. After a crash, at most `PartitionWindow`
+    own fetch buffers are separate. franz-go drops a paused partition's buffered
+    fetch and fetches it again after the resume, which costs memory and fetch
+    traffic. After a crash, at most `PartitionWindow`
     previously started records per partition are handled again; guarantee 17
     names the exception. When a partition is revoked or lost, its queued, held
-    and settled records are released; up to `PartitionWindow` unfinished
+    and settled records are released (for a revoke, before it waits for the reply
+    to its final commit); up to `PartitionWindow` unfinished
     handlers or dead-letter produces per such loss remain until they return.
     `Run` stops waiting for them after `DrainTimeout` and logs their number at
     `Error`. The bounds count records, not bytes: franz-go decodes a fetch batch
@@ -217,7 +230,8 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     Proof: `TestWindowBound`, `TestWindowResumesAfterCommit`,
     `TestResumeAfterRevokeWhilePaused`, `TestHeldBoundManyPartitions`,
     `TestDeadEraDropsQueued`, `TestRepeatedLossStuckDLQRetention`,
-    `TestCrashRedeliversBeyondPrefix`, `TestCrashReplayWithinWindow`.
+    `TestCrashRedeliversBeyondPrefix`, `TestCrashReplayWithinWindow`,
+    `TestFinalCommitReleasesRecordsBeforeReply` (kfake only).
 
 16. **Revoke.** A revoke stops starting records of the revoked partitions, waits
     up to `DrainTimeout` (default `RebalanceTimeout` minus 20s, at least 1s),
@@ -228,7 +242,8 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     refuses because ownership moved is logged; any other failure of it stops
     `Run` with a `commit:` error. A lost partition (`OnPartitionsLost`, or a
     changed member id) is not committed, no record of it starts after the loss,
-    and its late results are ignored. If the derived `DrainTimeout` plus 10s
+    and its late results are ignored, also when a revoke or a shutdown is already
+    draining it. If the derived `DrainTimeout` plus 10s
     reaches `RebalanceTimeout`, `Run` logs a `Warn`: the group may evict the
     member first.
     Proof: `TestEmptyRevokeIsNoop`, `TestRevokeDrainsLanes`,
@@ -237,7 +252,8 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     `TestRevokeDrainKeepsRetrying`, `TestRevokeDrainBlocksPoll`,
     `TestChangedMemberRevokeCleansPart`, `TestUnknownMemberOwnedCallsLost`,
     `TestLossStopsLaneWhileCommitHeld`, `TestDrainTimeoutDerived`,
-    `TestRevokeCommitErrorStopsRun`.
+    `TestRevokeCommitErrorStopsRun`, `TestLossReachesTakenEras`,
+    `TestBrokerLossDuringShutdown` (kfake only).
 
 17. **Ownership and commits.** Every commit carries the member id and generation
     under which its prefix was read, never an empty member, and the broker
@@ -317,7 +333,7 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     `TestAssignWhileClosingCreatesNoParts`,
     `TestStreamingBlackholeShutdownBound`, `TestShutdownReturnsFinalCommitError`,
     `TestFinalCommitFencingLoggedOnly`, `TestShutdownShortDrainWithActiveCommit`,
-    `TestShutdownNeverReportsClientClosed`.
+    `TestShutdownNeverReportsClientClosed`, `TestNoBackgroundCommitAfterCancel`.
 
 ## Not promised
 

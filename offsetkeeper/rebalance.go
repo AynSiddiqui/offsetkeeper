@@ -74,8 +74,8 @@ func (w *worker) onRevoked(ctx context.Context, cl *kgo.Client, revoked map[stri
 	if err := w.commitFinal(parts); err != nil {
 		w.finalFailed(err)
 	}
-	w.letGo(cl, parts, revoked)
-	w.reportDrain("revoked", parts, start)
+	w.letGo(cl, revoked)
+	w.reportDrain(DrainReasonRevoked, parts, start)
 }
 
 // takeLocked tears down the current eras of partitions, to be drained and then
@@ -90,16 +90,14 @@ func (w *worker) takeLocked(partitions map[string][]int32) (parts []*part) {
 			}
 		}
 	}
+	w.taken = parts
 	return parts
 }
 
-// letGo releases the records of committed eras and lifts their pauses.
-func (w *worker) letGo(cl *kgo.Client, parts []*part, partitions map[string][]int32) {
+// letGo lifts the pauses of committed eras.
+func (w *worker) letGo(cl *kgo.Client, partitions map[string][]int32) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for _, p := range parts {
-		release(p)
-	}
 	w.resume(cl, partitions)
 }
 
@@ -149,8 +147,9 @@ func (w *worker) onLost(ctx context.Context, cl *kgo.Client, lost map[string][]i
 }
 
 // forfeit is a loss. It waits for nothing, so no record of a lost partition
-// starts after it: a commit in hand finds its eras gone. OnDrain reports it once
-// their running records have returned or been abandoned.
+// starts after it: a commit in hand finds its eras gone. It also takes the eras a
+// revoke or a shutdown is still draining. OnDrain reports them all once their
+// running records have returned or been abandoned.
 func (w *worker) forfeit(cl *kgo.Client, partitions map[string][]int32, clearAck bool) {
 	start := time.Now()
 	w.mu.Lock()
@@ -162,6 +161,13 @@ func (w *worker) forfeit(cl *kgo.Client, partitions map[string][]int32, clearAck
 				w.lose(p)
 				gone = append(gone, p)
 			}
+		}
+	}
+	for _, p := range w.taken {
+		if !p.sealed && slices.Contains(partitions[p.tp.topic], p.tp.partition) {
+			drop(p)
+			p.drained = 0 // a loss drains nothing
+			gone = append(gone, p)
 		}
 	}
 	if clearAck {
@@ -177,7 +183,7 @@ func (w *worker) forfeit(cl *kgo.Client, partitions map[string][]int32, clearAck
 			for _, p := range gone {
 				<-p.idle
 			}
-			w.reportDrain("lost", gone, start)
+			w.reportDrain(DrainReasonLost, gone, start)
 		})
 	}
 }
@@ -197,12 +203,16 @@ func (w *worker) resume(cl *kgo.Client, partitions map[string][]int32) {
 	cl.PauseFetchPartitions(paused)
 }
 
-// reportDrain fires OnDrain, once per topic, for the drained eras parts.
+// reportDrain fires OnDrain, once per topic, for the drained eras parts. A lost
+// one is reported only as lost.
 func (w *worker) reportDrain(reason string, parts []*part, start time.Time) {
 	took := time.Since(start)
 	events := map[string]DrainEvent{}
 	w.mu.Lock()
 	for _, p := range parts {
+		if p.lost && reason != DrainReasonLost {
+			continue
+		}
 		e := events[p.tp.topic]
 		e.Reason, e.Topic, e.Took = reason, p.tp.topic, took
 		e.Partitions = append(e.Partitions, p.tp.partition)

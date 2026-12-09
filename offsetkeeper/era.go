@@ -43,6 +43,7 @@ type part struct {
 	ready  bool // no older era of the partition still runs: lanes may start
 	dead   bool // torn down: nothing more starts
 	sealed bool // lost, or its final commit was read: later results are dropped
+	lost   bool // OnDrain reports it as lost
 	active int  // records a lane is waiting for
 
 	ended   chan struct{} // closed by teardown: no record starts after it
@@ -52,6 +53,8 @@ type part struct {
 	// For OnDrain: the records unsettled at the teardown, those of them settled
 	// since, and the ones abandoned.
 	left, drained, stuck int
+	// uncommitted is len(window) at the teardown, kept when the records are not.
+	uncommitted int
 }
 
 func isClosed(c <-chan struct{}) bool {
@@ -245,6 +248,7 @@ func (w *worker) teardown(p *part) {
 	delete(w.parts, p.tp)
 	p.dead = true
 	close(p.ended)
+	p.uncommitted = len(p.window)
 	p.left = len(p.window) + len(p.held)
 	for _, it := range p.window {
 		if it.done {
@@ -268,12 +272,17 @@ func (w *worker) teardown(p *part) {
 	w.wg.Go(func() { w.awaitDrain(p, deadline) })
 }
 
-// lose ends an era this member no longer owns: its results are dropped, its
-// handlers cancelled and its queued, held and settled records released. mu is
-// held.
+// lose ends an era this member no longer owns. mu is held.
 func (w *worker) lose(p *part) {
 	w.teardown(p)
-	p.sealed = true
+	drop(p)
+}
+
+// drop takes a dead era out of any commit: its later results are dropped, its
+// handlers cancelled and its queued, held and settled records released. mu is
+// held.
+func drop(p *part) {
+	p.sealed, p.lost = true, true
 	p.cancel()
 	release(p)
 }

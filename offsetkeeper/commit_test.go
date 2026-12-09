@@ -920,6 +920,25 @@ func TestNoSecondCommitWhileFirstOutstanding(t *testing.T) {
 	eventually(t, "the next commit", func() bool { l.w.commitBackground(); return l.committed(0) == 2 })
 }
 
+// An attempt that gets its turn after the cancel, before the shutdown is
+// published, sends nothing.
+func TestNoBackgroundCommitAfterCancel(t *testing.T) {
+	brokers := testenv.Brokers(t)
+	l := consume(t, brokers, testenv.Topic(t, brokers, 1), testenv.Group(t), liveOpts{})
+	l.assigned(1)
+	l.produce(0, "a0")
+	l.settled(0, 1, 1)
+	l.w.commitMu.Lock()
+	done := background(func() { l.w.commitBackground() })
+	eventually(t, "the attempt parked on commitMu", func() bool { return goroutinesIn("(*worker).commitBackground(") == 1 })
+	l.w.cancel()
+	l.w.commitMu.Unlock()
+	ends(t, done, "the attempt")
+	if n := l.sent.n.Load(); n != 0 {
+		t.Errorf("%d commit requests after the cancel, want none", n)
+	}
+}
+
 func TestFinalCommitDuringOutstandingBackground(t *testing.T) {
 	l, release := pending(t)
 	done := make(chan error, 1)

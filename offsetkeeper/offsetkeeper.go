@@ -257,6 +257,7 @@ type worker struct {
 	// commits, so that each waits for the other; its hooks run under it.
 	cbMu      sync.Mutex
 	lostParts []*part // lost while closing: shutdown reports them
+	taken     []*part // by the last revoke or shutdown; a loss reaches the uncommitted ones
 	finalErrs []error // of final commits while closing
 
 	// Commits and topic identity; mu guards all but commitMu, kick and inflight. commitMu is

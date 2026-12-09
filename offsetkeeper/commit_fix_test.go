@@ -302,17 +302,20 @@ func TestCommitFloorAfterLockWait(t *testing.T) {
 	}
 }
 
-// InFlight is what the window holds once the outcome is applied.
+// InFlight is what the window holds once the outcome is applied, and for a final
+// commit what it held at the teardown, less what was committed.
 func TestCommitEventReportsRetainedWindow(t *testing.T) {
 	for name, tc := range map[string]struct {
 		code     int16
 		produce  []string
 		window   int
 		inFlight int
+		final    bool
 	}{
-		"failed":                    {kerr.RebalanceInProgress.Code, []string{"a0"}, 1, 1},
-		"succeeded and refilled":    {0, []string{"a0", "a1", "a2"}, 2, 2},
-		"succeeded, nothing beyond": {0, []string{"a0"}, 1, 0},
+		"failed":                    {kerr.RebalanceInProgress.Code, []string{"a0"}, 1, 1, false},
+		"failed final":              {kerr.RebalanceInProgress.Code, []string{"a0"}, 1, 1, true},
+		"succeeded and refilled":    {0, []string{"a0", "a1", "a2"}, 2, 2, false},
+		"succeeded, nothing beyond": {0, []string{"a0"}, 1, 0, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, brokers, topic := faults(t, 1)
@@ -326,7 +329,16 @@ func TestCommitEventReportsRetainedWindow(t *testing.T) {
 			if tc.code != 0 {
 				answer(c, 1, tc.code)
 			}
-			l.w.commitBackground()
+			if tc.final {
+				l.w.mu.Lock()
+				parts := l.w.takeLocked(map[string][]int32{topic: {0}})
+				l.w.mu.Unlock()
+				if err := l.w.commitFinal(parts); err != nil {
+					t.Errorf("commitFinal = %v", err)
+				}
+			} else {
+				l.w.commitBackground()
+			}
 			if e := l.commits(); len(e) != 1 || (e[0].Err == nil) != (tc.code == 0) || e[0].InFlight != tc.inFlight {
 				t.Errorf("events %+v, want InFlight %d", e, tc.inFlight)
 			}

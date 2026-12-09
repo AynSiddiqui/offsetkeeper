@@ -44,14 +44,16 @@ func (w *worker) shutdown() error {
 	for _, set := range w.draining {
 		all = slices.AppendSeq(all, maps.Keys(set))
 	}
-	lost := w.lostParts // all of them: no part is left to lose
 	w.mu.Unlock()
 	w.drain(all, deadline)
 	err := w.commitFinal(parts)
-	w.letGo(w.cl, parts, owned)
+	w.letGo(w.cl, owned)
+	w.mu.Lock()
+	lost := w.lostParts // all of them: no era is left to lose
+	w.mu.Unlock()
 	w.cbMu.Unlock()
-	w.reportDrain("shutdown", parts, start)
-	w.reportDrain("lost", lost, start)
+	w.reportDrain(DrainReasonShutdown, parts, start)
+	w.reportDrain(DrainReasonLost, lost, start)
 	w.callCancel() // before the wait: an unanswered commit must not hold it
 	w.wg.Wait()
 	w.mu.Lock()

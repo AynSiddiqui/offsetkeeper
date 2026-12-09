@@ -178,10 +178,14 @@ wait:
 		if current && c.ev.Err == nil {
 			w.popCommitted(c.p, c.ev.Records)
 		}
-		// What the window holds now. Nothing pops a detached era's.
+		// What the window holds now. Nothing pops a detached era's, and its
+		// records may be released already.
 		c.ev.InFlight = len(c.p.window)
-		if !current && c.ev.Err == nil {
-			c.ev.InFlight = max(0, c.ev.InFlight-c.ev.Records)
+		if !current {
+			c.ev.InFlight = c.p.uncommitted
+			if c.ev.Err == nil {
+				c.ev.InFlight -= c.ev.Records
+			}
 		}
 	}
 }
@@ -280,8 +284,8 @@ func (w *worker) commitLoop() {
 	}
 }
 
-// commitBackground makes one background attempt, unless the Run is closing, an
-// earlier request is still outstanding or the gate is shut. It reports whether a
+// commitBackground makes one background attempt, unless the Run is cancelled or
+// closing, an earlier request is still outstanding or the gate is shut. It reports whether a
 // settled prefix is left.
 func (w *worker) commitBackground() (again bool) {
 	w.commitMu.Lock()
@@ -290,7 +294,7 @@ func (w *worker) commitBackground() (again bool) {
 	var cs []claim
 	var out <-chan reply
 	until := time.Now().Add(commitTimeout)
-	if member, gen, ok := w.gate(false); ok && !w.closing && w.inflight.Load() == 0 {
+	if member, gen, ok := w.gate(false); ok && !w.closing && w.ctx.Err() == nil && w.inflight.Load() == 0 {
 		cs = claimsOf(w.current())
 		out = w.send(w.requests(cs, member, gen), until)
 	}
@@ -361,8 +365,8 @@ func (w *worker) beginClose() time.Time {
 }
 
 // commitFinal commits the settled prefixes of parts for a revoke or a shutdown,
-// whether or not a background request is still outstanding, and drops their
-// later results. A refusal because ownership moved is only logged: the records
+// whether or not a background request is still outstanding, drops their later
+// results and releases their records before it waits. A refusal because ownership moved is only logged: the records
 // are handled again. It returns any other failure.
 func (w *worker) commitFinal(parts []*part) error {
 	w.commitMu.Lock()
@@ -377,6 +381,9 @@ func (w *worker) commitFinal(parts []*part) error {
 	cs = slices.DeleteFunc(cs, func(c claim) bool { return w.recreated[c.p.tp.topic] })
 	for _, p := range parts {
 		p.sealed = true
+		if p.dead { // a current era still admits
+			release(p) // the claims hold all the wait needs
+		}
 	}
 	if len(cs) == 0 {
 		// Not even gate: a revoke can run before w.cl is set, but not with a claim.

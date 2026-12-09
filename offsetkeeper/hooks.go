@@ -9,8 +9,13 @@ import (
 // Hooks are optional observers of a Run; nil fields are skipped and the zero
 // value observes nothing. Hooks is a value struct with no state of its own; its
 // callbacks must be safe for concurrent use and must not block: the work that
-// fires one waits for it (a lane, a commit, the poll or a rebalance), and where
-// ByKey streams the time bounds of a revoke and a shutdown assume hooks return.
+// fires one waits for it (a lane, a commit, the poll or a rebalance). The locks
+// that handling and committing a record take are released first, but where ByKey
+// streams a revoke and a shutdown take turns, and a revoke's OnCommit and OnDrain
+// and a shutdown's OnCommit run inside that turn. Time spent in hooks is outside
+// the time bounds of a revoke and a shutdown. A hook must not wait for the Run
+// that fired it, nor close, or leave the group with, a client of that Run that
+// your code captured: either can deadlock.
 // A panic in a hook is recovered and logged at Error. A hook must return
 // normally: runtime.Goexit in a hook (t.FailNow, t.Skip) stops Run as it does
 // in a handler (on the batch paths, from OnCommit the goroutine that called Run
@@ -48,16 +53,26 @@ type WindowFullEvent struct {
 	Limit int
 }
 
+// The values of [DrainEvent.Reason].
+const (
+	DrainReasonRevoked  = "revoked"
+	DrainReasonLost     = "lost"
+	DrainReasonShutdown = "shutdown"
+)
+
 // DrainEvent describes how the partitions of one topic were drained.
 type DrainEvent struct {
-	// Reason is "revoked", "lost" or "shutdown".
+	// Reason is DrainReasonRevoked, DrainReasonLost or DrainReasonShutdown. A
+	// partition lost while a revoke or a shutdown drains it is reported once, as
+	// lost.
 	Reason string
 	// Topic is the drained topic.
 	Topic string
 	// Partitions are the drained partitions of Topic.
 	Partitions []int32
-	// Drained counts the records settled while draining. It is 0 for a loss,
-	// whose late results are dropped.
+	// Drained counts the records settled while draining; those it counts beyond
+	// an unsettled one are not committed and are redelivered as well. It is 0 for
+	// a loss, whose late results are dropped.
 	Drained int
 	// Cancelled counts the records left unsettled, those never started and those
 	// counted in Stuck included; they are redelivered.

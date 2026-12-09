@@ -669,3 +669,159 @@ func TestRevokeErrorWhileClosingIsReturned(t *testing.T) {
 		t.Errorf("shutdown = %v, want the processing error then the commit error", err)
 	}
 }
+
+// A loss reaches the eras a shutdown or a revoke has taken and not yet
+// committed, running or idle: nothing of them settles or is reported twice.
+func TestLossReachesTakenEras(t *testing.T) {
+	for name, end := range map[string]func(*worker){
+		"shutdown": func(w *worker) { _ = w.shutdown() },
+		"revoke":   func(w *worker) { revoke(w, 0, 1, 2) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newGated()
+			var d drains
+			var settled atomic.Int64
+			w := engine(t, g, all(d.hook, drainFor(5*time.Second), func(c *Config) {
+				c.Hooks.OnSettled = func(SettleEvent) { settled.Add(1) }
+			}))
+			assign(w, 0, 1, 2)
+			feed(w, 0, 0, "a0", "b0") // b0 settles while draining, before the loss
+			feed(w, 1, 0, "c0")       // idle at the loss
+			feed(w, 2, 0, "d0")       // kept
+			g.release("c0")
+			g.await(t, "a0", "b0", "d0")
+			eventually(t, "c0 settled", func() bool { return settled.Load() == 1 })
+			a := current(w, 0)
+			done := background(func() { end(w) })
+			eventually(t, "the teardown", func() bool { return current(w, 0) == nil })
+			g.release("b0")
+			eventually(t, "b0 settled", func() bool { return settled.Load() == 2 })
+			lose(w, 0, 1)
+			w.mu.Lock()
+			if !a.sealed || a.window != nil || a.lanes != nil {
+				t.Errorf("lost era: sealed %t, window %d, lanes %d; want sealed and released", a.sealed, len(a.window), len(a.lanes))
+			}
+			w.mu.Unlock()
+			if a.ctx.Err() == nil {
+				t.Error("the lost era's handlers were not cancelled")
+			}
+			g.release("a0", "d0")
+			ends(t, done, name)
+			if n := settled.Load(); n != 3 { // c0, b0 before the loss and the kept d0
+				t.Errorf("OnSettled ran %d times, want 3: none for a0 after the loss", n)
+			}
+			reason := map[string]string{"shutdown": DrainReasonShutdown, "revoke": DrainReasonRevoked}[name]
+			kept := drainOf(reason, "t", []int32{2}, 1, 0, 0)
+			lost := drainOf("lost", "t", []int32{0, 1}, 0, 1, 0)
+			eventually(t, "both drain events", func() bool { return len(d.all()) >= 2 })
+			got := d.all()
+			slices.Sort(got)
+			want := []string{kept, lost}
+			slices.Sort(want)
+			if !slices.Equal(got, want) {
+				t.Errorf("OnDrain = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+type manageErrors chan error
+
+func (h manageErrors) OnGroupManageError(err error) {
+	select {
+	case h <- err:
+	default:
+	}
+}
+
+// The same with a broker's UNKNOWN_MEMBER_ID while a shutdown drains: the lost
+// era gets no OnSettled and no final commit.
+func TestBrokerLossDuringShutdown(t *testing.T) {
+	c, brokers, topic := faults(t, 1)
+	g := newGated()
+	var armed atomic.Bool
+	var settled atomic.Int64
+	var d drains
+	events := make(manageErrors, 1)
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{
+		g: g, opts: []kgo.Opt{kgo.WithHooks(events)},
+		mut: all(d.hook, drainFor(3*time.Second), func(c *Config) {
+			c.Hooks.OnSettled = func(SettleEvent) { settled.Add(1) }
+		}),
+	})
+	l.assigned(1)
+	l.produce(0, "a0", "b0")
+	g.await(t, "a0", "b0")
+	g.release("a0")
+	l.settled(0, 1, 2) // a prefix a final commit would send
+	c.ControlKey(int16(kmsg.Heartbeat), func(req kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		if !armed.CompareAndSwap(true, false) {
+			return nil, nil, false
+		}
+		resp := req.ResponseKind().(*kmsg.HeartbeatResponse)
+		resp.ErrorCode = kerr.UnknownMemberID.Code
+		return resp, nil, true
+	})
+	l.w.cancel()
+	// As in Run: a poll still running would keep the rebalance, and so the loss, blocked.
+	eventually(t, "the poller to end", func() bool { return goroutinesIn("(*worker).pollStream(") == 0 })
+	done := background(func() { _ = l.w.shutdown() })
+	defer func() { g.release("b0"); ends(t, done, "shutdown") }()
+	eventually(t, "the teardown", func() bool { return len(l.parts()) == 0 })
+	armed.Store(true)
+	select {
+	case err := <-events:
+		if !errors.Is(err, kerr.UnknownMemberID) {
+			t.Fatalf("group error %v, want UNKNOWN_MEMBER_ID", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no loss while the handler ran")
+	}
+	g.release("b0")
+	ends(t, done, "shutdown")
+	if n, sent := settled.Load(), l.sent.n.Load(); n != 1 || sent != 0 {
+		t.Errorf("%d OnSettled and %d commits, want a0's only and none", n, sent)
+	}
+	d.want(t, drainOf("lost", topic, []int32{0}, 0, 1, 0))
+}
+
+// Once the final prefix is frozen the era keeps counts, not records: the queued
+// one and the one settled behind a gap are released while the reply is awaited.
+func TestFinalCommitReleasesRecordsBeforeReply(t *testing.T) {
+	c, brokers, topic := faults(t, 1)
+	g := newGated()
+	var d drains
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{g: g, mut: all(d.hook, drainFor(300*time.Millisecond))})
+	l.assigned(1)
+	l.produce(0, "a0", "b0", "b1", "c0")
+	g.release("a0", "c0")
+	g.await(t, "b0") // never released: abandoned, so the gap stays
+	l.settled(0, 1, 4)
+	eventually(t, "c0 settled behind b0", func() bool {
+		l.w.mu.Lock()
+		defer l.w.mu.Unlock()
+		return l.w.parts[topicPart{topic, 0}].window[3].done
+	})
+	p := l.parts()[0]
+	l.w.mu.Lock()
+	b := p.lanes[laneKey{key: "b"}]
+	l.w.mu.Unlock()
+	release := hold(t, c)
+	done := background(func() { l.w.onRevoked(context.Background(), l.w.cl, map[string][]int32{topic: {0}}) })
+	defer func() { release(); ends(t, done, "revoke") }()
+	eventually(t, "the final commit written", func() bool { return l.sent.n.Load() == 1 })
+	l.w.mu.Lock()
+	if p.window != nil || p.held != nil || p.lanes != nil || b.q != nil {
+		t.Errorf("awaiting the reply: window %d, held %d, lanes %d, queued %d; want all released", len(p.window), len(p.held), len(p.lanes), len(b.q))
+	}
+	l.w.mu.Unlock()
+	// Too late for this era: its commit is on the wire, so it stays revoked.
+	l.w.onLost(context.Background(), l.w.cl, map[string][]int32{topic: {0}})
+	release()
+	ends(t, done, "revoke")
+	if e := l.commits(); len(e) != 1 || e[0].Err != nil || e[0].Records != 1 || e[0].InFlight != 3 {
+		t.Errorf("OnCommit %+v, want 1 record and 3 in flight", e)
+	}
+	d.want(t, drainOf("revoked", topic, []int32{0}, 0, 2, 1))
+}
