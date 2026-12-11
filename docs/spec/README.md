@@ -1,4 +1,4 @@
-# Streaming ByKey (v0.5, not yet implemented): bounded TLC model
+# Streaming ByKey (v0.5): bounded TLC model
 **Modelled:** group generation, member id, assignment and checkpoint; classic cooperative rebalance (join, sync, callbacks);
 a per-partition ledger of at most W; key lanes; the set of draining eras; prefix commit with ack gate and fence; commits
 applied, rejected, reply lost or late; revoke drain, abandon, Lost, expiry, crash, takeover; shutdown (drain, commit, leave).
