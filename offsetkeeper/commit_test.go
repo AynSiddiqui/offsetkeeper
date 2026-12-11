@@ -577,7 +577,8 @@ func TestRecreatedTopicStaysStopped(t *testing.T) {
 	brokers := testenv.Brokers(t)
 	topic := testenv.Topic(t, brokers, 1)
 	g := newGated()
-	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{g: g, opts: []kgo.Opt{kgo.KeepRetryableFetchErrors()}})
+	// A fetch session can reach the new log at the old offset; that reset stops Run (guarantee 19) before the id is confirmed.
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{g: g, opts: []kgo.Opt{kgo.KeepRetryableFetchErrors(), kgo.DisableFetchSessions(), kgo.FetchMaxWait(100 * time.Millisecond)}})
 	l.assigned(1)
 	l.produce(0, "a0", "a1")
 	g.release("a0")
