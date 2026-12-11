@@ -4,6 +4,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ## [Unreleased]
 
+## [v0.5.0] - 2026-12-11
+
+Pre-1.0 behaviour change: no exported identifier was removed or changed, but `Run` can now stop with an error where v0.4 continued (a log reset, an `OffsetCommit` cap below v1), and `ByKey` streams by default, which changes when commits happen, when and where `OnCommit` runs, and how a revoke or a shutdown ends a handler. See *Changed*.
+
 ### Added
 
 - Streaming `ByKey`: a held key no longer blocks other keys or later polls, offsets are committed while records are handled, and a revoke or a shutdown drains for a bounded time. Contract guarantees 15 to 18.
@@ -13,7 +17,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ### Changed
 
-- **A start error for `OffsetCommit` below v1.** `Run` now returns an error before it handles anything, on every path, if `kgo.MaxVersions` in `ClientOpts` caps `OffsetCommit` below v1 or omits it, or if your `kgo.MinVersions` replaces offsetkeeper's `OffsetCommit` v1 minimum without one (add `OffsetCommit` v1). v0 carries no member or generation, so a former owner's commit could not be fenced. Kafka 4.x removed `OffsetCommit` v0 and v1, so no current broker is affected. A broker that offers only v0 gets no commit and `Run` stops with a version error. A stricter `kgo.MinVersions` is kept.
+- **A start error for `OffsetCommit` below v1.** `Run` now returns an error before it handles anything, on every path, if `kgo.MaxVersions` in `ClientOpts` caps `OffsetCommit` below v1 or omits it, or if your `kgo.MinVersions` replaces offsetkeeper's `OffsetCommit` v1 minimum without one (add `OffsetCommit` v1). v0 carries no member or generation, so a former owner's commit could not be fenced. Apache Kafka 4.x removed `OffsetCommit` v0 and v1. A broker that offers only v0 gets no commit and `Run` stops with a version error. A stricter `kgo.MinVersions` is kept.
 - **`Run` stops on a log reset instead of continuing.** A backward reset reported by kgo (`*kgo.ErrDataLoss`) stops `Run` with an error that wraps it, even when `ctx` was just cancelled. Backward means `ResetTo` below `ConsumedTo` on the batch paths (the poll's records are not handled), and `ResetTo` below the larger of `ConsumedTo` and the next offset after the last record received where `ByKey` streams, also for a partition no longer owned (compared with `ConsumedTo` only). Where `ByKey` streams, any such report for a partition with uncommitted records, and any record whose offset does not rise above the last one received, stop `Run` too; that partition is sealed and nothing more of it commits. The error joins the first processing error with every reset. Reconcile the group's committed offsets before restarting. A commit that landed before kgo noticed the reset is not undone. Contract guarantee 19.
 - **`ByKey` now streams** with the default client options (classic group protocol, cooperative balancers, no `OnPartitions*` callback in `ClientOpts`). Compared with v0.4:
   - Commits happen while records are handled, not after each poll batch. A background commit that fails with a retriable or membership error is retried instead of stopping `Run`; `OnCommit` fires more often, off `Run`'s goroutine.
@@ -105,7 +109,8 @@ First release.
 - `offsetkeeper dlq list` (streams rows, escapes free text) and `offsetkeeper dlq replay` (one record, or every record not yet replayed), with `-tls` and a 15s connection check.
 - `CONTRACT.md`, with a named test for every guarantee. Contract and edge-case suites run on kfake, Apache Kafka and Redpanda.
 
-[Unreleased]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.5.0...HEAD
+[v0.5.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.4.1...v0.5.0
 [v0.4.1]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.4.0...v0.4.1
 [v0.4.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.3.0...v0.4.0
 [v0.3.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.2.2...v0.3.0
