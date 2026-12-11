@@ -8,7 +8,7 @@ Exact compatibility matrix for `offsetkeeper` across broker and version, group p
 - **documented** — Stated in repository documentation or code comments without a dedicated CI tuple.
 - **unknown** — Not tested here; no support claim is made.
 
-In v0.3.0, `Ordering: ByKey` is **batch-scoped** (a poll batch settles and commits before the next poll).
+`Ordering: ByKey` **streams** (unreleased) with the classic group protocol and cooperative balancers; otherwise, and up to v0.4, it is **batch-scoped** (a poll batch settles and commits before the next poll). See [`CONTRACT.md`](CONTRACT.md#streaming).
 
 ## Matrix
 
@@ -16,27 +16,39 @@ In v0.3.0, `Ordering: ByKey` is **batch-scoped** (a poll batch settles and commi
 |---|---|---|---|---|---|
 | `kfake` (`franz-go/pkg/kfake` in `go.mod`) | `classic` | `ByPartition` | `1.26.x` | **tested** | `ci.yml` job `test` (`go: 1.26.x`) |
 | `kfake` (`franz-go/pkg/kfake` in `go.mod`) | `classic` | `ByPartition` | `1.27.x` | **tested** | `ci.yml` job `test` (`go: 1.27.x`) |
-| `kfake` (`franz-go/pkg/kfake` in `go.mod`) | `classic` | `ByKey` (batch) | `1.26.x` | **tested** | `ci.yml` job `test` (`go: 1.26.x`) |
-| `kfake` (`franz-go/pkg/kfake` in `go.mod`) | `classic` | `ByKey` (batch) | `1.27.x` | **tested** | `ci.yml` job `test` (`go: 1.27.x`) |
+| `kfake` (`franz-go/pkg/kfake` in `go.mod`) | `classic` | `ByKey` (streaming, and the batch fallback) | `1.26.x` | **unknown** | Streaming not yet run on `1.26.x`; `ci.yml` job `test` (`go: 1.26.x`) covers it once merged |
+| `kfake` (`franz-go/pkg/kfake` in `go.mod`) | `classic` | `ByKey` (streaming, and the batch fallback) | `1.27.x` | **tested** | Local race run (`go1.27.4`); `ci.yml` job `test` once merged |
 | `kfake` (`franz-go/pkg/kfake` in `go.mod`) | `KIP-848` | `ByPartition` | `1.27.x` | **tested** | Local `OFFSETKEEPER_GROUP_PROTOCOL=consumer` run of `TestConsumerProtocolProbe/ByPartition` (`go1.27.4`); not a CI job |
 | `kfake` (`franz-go/pkg/kfake` in `go.mod`) | `KIP-848` | `ByKey` (batch) | `1.27.x` | **tested** | Local `OFFSETKEEPER_GROUP_PROTOCOL=consumer` run of `TestConsumerProtocolProbe/ByKey` (`go1.27.4`); not a CI job |
 | `kfake` (`franz-go/pkg/kfake` in `go.mod`) | `KIP-848` | `ByPartition`, `ByKey` | `1.26.x` | **unknown** | Not run |
 | Apache Kafka `4.4.0` (`apache/kafka:4.4.0`) | `classic` | `ByPartition` | `1.27.x` | **tested** | `ci.yml` job `kafka` |
-| Apache Kafka `4.4.0` (`apache/kafka:4.4.0`) | `classic` | `ByKey` (batch) | `1.27.x` | **tested** | `ci.yml` job `kafka` |
+| Apache Kafka `4.4.0` (`apache/kafka:4.4.0`) | `classic` | `ByKey` (streaming, and the batch fallback) | `1.27.x` | **tested** | Local race run (`go1.27.4`); `ci.yml` job `kafka` once merged |
 | Apache Kafka `4.4.0` (`apache/kafka:4.4.0`) | `KIP-848` | `ByPartition` | `1.27.x` | **tested** | `ci.yml` job `kafka-kip848` (`OFFSETKEEPER_GROUP_PROTOCOL=consumer`: full suite + `TestConsumerProtocolProbe/ByPartition`, verified locally on `go1.27.4`; v0.3.0 probe) |
 | Apache Kafka `4.4.0` (`apache/kafka:4.4.0`) | `KIP-848` | `ByKey` (batch) | `1.27.x` | **tested** | `ci.yml` job `kafka-kip848` (`OFFSETKEEPER_GROUP_PROTOCOL=consumer`: full suite + `TestConsumerProtocolProbe/ByKey`, verified locally on `go1.27.4`; v0.3.0 probe) |
 | Apache Kafka `4.4.0` (`apache/kafka:4.4.0`) | `classic`, `KIP-848` | `ByPartition`, `ByKey` | `1.26.x` | **unknown** | Real-broker CI jobs run `Go 1.27.x` only |
 | Apache Kafka `3.9.2` (`apache/kafka:3.9.2`) | `classic` | `ByPartition` | `1.27.x` | **tested** | `ci.yml` job `kafka-3-9` (verified locally on `go1.27.4`) |
-| Apache Kafka `3.9.2` (`apache/kafka:3.9.2`) | `classic` | `ByKey` (batch) | `1.27.x` | **tested** | `ci.yml` job `kafka-3-9` (verified locally on `go1.27.4`) |
+| Apache Kafka `3.9.2` (`apache/kafka:3.9.2`) | `classic` | `ByKey` (streaming, and the batch fallback) | `1.27.x` | **tested** | Local race run (`go1.27.4`); `ci.yml` job `kafka-3-9` once merged |
 | Apache Kafka `3.9.2` (`apache/kafka:3.9.2`) | `classic` | `ByPartition`, `ByKey` | `1.26.x` | **unknown** | Real-broker CI jobs run `Go 1.27.x` only |
 | Apache Kafka `3.9.2` (`apache/kafka:3.9.2`) | `KIP-848` | `ByPartition`, `ByKey` | `1.26.x`, `1.27.x` | **unknown** | Not tested (KIP-848 is preview-only in 3.9.x and disabled by default) |
 | Redpanda `v26.2.7` (`redpandadata/redpanda:v26.2.7`) | `classic` | `ByPartition` | `1.27.x` | **tested** | `ci.yml` job `redpanda` |
-| Redpanda `v26.2.7` (`redpandadata/redpanda:v26.2.7`) | `classic` | `ByKey` (batch) | `1.27.x` | **tested** | `ci.yml` job `redpanda` |
+| Redpanda `v26.2.7` (`redpandadata/redpanda:v26.2.7`) | `classic` | `ByKey` (streaming, and the batch fallback) | `1.27.x` | **tested** | Local race run (`go1.27.4`); `ci.yml` job `redpanda` once merged |
 | Redpanda `v26.2.7` (`redpandadata/redpanda:v26.2.7`) | `classic` | `ByPartition`, `ByKey` | `1.26.x` | **unknown** | Real-broker CI jobs run `Go 1.27.x` only |
 | Redpanda `v26.2.7` (`redpandadata/redpanda:v26.2.7`) | `KIP-848` | `ByPartition`, `ByKey` | `1.26.x`, `1.27.x` | **unknown** | Not tested |
-| Other Kafka / wire-compatible brokers | `classic` | `ByPartition`, `ByKey` (batch) | `1.26.0+` | **documented** | `README.md` and `go.mod` (`franz-go v1.22.4`, `go 1.26.0`); other broker versions are not tested here |
+| Other Kafka / wire-compatible brokers | `classic` | `ByPartition`, `ByKey` | `1.26.0+` | **documented** | `README.md` and `go.mod` (`franz-go v1.22.4`, `go 1.26.0`); other broker versions are not tested here |
 | Broker lacking KIP-848 | `KIP-848` (`kgo.ServerSideBalancer()`) | `ByPartition`, `ByKey` (batch) | `1.26.0+` | **documented** | [`internal/testenv/testenv.go`](../internal/testenv/testenv.go): `franz-go` falls back to classic without an error when the broker lacks KIP-848; untested |
-| Any broker | `classic`, `KIP-848` | `ByKey` (streaming) | `1.26.0+` | **not implemented** | `README.md` / [`docs/CONTRACT.md`](CONTRACT.md): streaming `ByKey` is not implemented in v0.3.0 |
+| Any broker | `KIP-848` | `ByKey` (streaming) | `1.26.0+` | **not implemented** | `ByKey` keeps the batch path under `kgo.ServerSideBalancer()` ([`CONTRACT.md`](CONTRACT.md#streaming)) |
+
+## Negotiated `OffsetCommit` version and recreated topics
+
+Streaming `ByKey` (unreleased) commits by topic id when `OffsetCommit` v10 is negotiated, and by topic name below that.
+
+| Broker + version | Negotiated `OffsetCommit` | Evidence |
+|---|---|---|
+| Apache Kafka `4.4.0` | v10 | `TestCommitDoesNotCrossTopicRecreation` passes (local run) |
+| Redpanda `v26.2.7` | v8 | the same test skips and reports v8 (local run) |
+| Apache Kafka `3.9.2` | v9 | the same test skips and reports v9 (local run) |
+
+**Below v10, a commit sent before `Run` has confirmed that a topic was deleted and recreated can move the recreated topic's committed offset.** A consumer that then starts from that offset skips the new topic's records below it. Confirmation takes a fetch error and a metadata answer, so it is not immediate. Once it is confirmed, `Run` starts no new commit for the topic until restarted; a commit by name that was already sent may still land. `kgo.MaxVersions` in `Config.ClientOpts` can lower the version on any broker, and a topic without an id is committed by name whatever the broker.
 
 ## How KIP-848 is verified
 

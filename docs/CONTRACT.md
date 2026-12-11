@@ -41,6 +41,9 @@ cluster, Apache Kafka and Redpanda.
    Proof: `TestNoCommitPastFailedRecord`, `TestHandlerReturnOwnsSettlement`,
    `TestErrorExitCommitsOtherPartitions`, `TestBatchErrorCommitsOtherPartitions` (internal),
    `TestCommitErrorStopsRun` (kfake only), `TestHandlerCannotMoveCommit`.
+   Where `ByKey` streams (see "Streaming"), commits do not wait for a poll batch:
+   guarantee 17 replaces "after each poll batch" and "A commit error makes `Run`
+   return it"; the prefix rules stand.
 5. **Rebalance.** A rebalance waits until the current batch is settled and
    committed. If a rebalance begins while a batch is in flight, the consumer
    is evicted only if the remaining batch work exceeds the rebalance timeout.
@@ -50,13 +53,15 @@ cluster, Apache Kafka and Redpanda.
    cluster, `Run` returns a `commit: context deadline exceeded` error and the
    batch is redelivered.
    Proof: `TestRebalanceDuringHandler`, `TestCommitDuringSlowRebalance` (kfake only).
+   Where `ByKey` streams, guarantee 16 replaces this one.
 6. **Shutdown.** On context cancel, cancellation is observed between records:
    no new records or retries are started. Records whose handler already returned
    nil or settled via DLQ are committed, then `Run` returns nil (or any commit
    error if committing fails). Unsettled records are redelivered later. A
    handler that fails only because of the cancel is not dead-lettered.
    If the broker is unreachable, `Run` still returns: the final commit is
-   bounded at 10s and the group leave at 5s, then kgo's close adds up to 2s,
+   bounded at 10s and the group leave at 5s (a static member skips it), then
+   kgo's close adds up to 2s,
    so about 17s after the cancel (handlers excluded; they are not bounded, and
    neither are `OnPartitionsRevoked`/`Lost` callbacks set through `ClientOpts`).
    While a group join or sync is in flight (the first join, or a rebalance),
@@ -73,7 +78,9 @@ cluster, Apache Kafka and Redpanda.
    `TestNoRecordHandledAfterCancel`, `TestRetryBackoffStopsOnShutdown`,
    `TestRun_BrokerBlackholeBoundedShutdown`, `TestRunLeavesGroupOnShutdown`,
    `TestShutdownDuringDLQProduce`, `TestShutdownWaitsForUnansweredJoin` (kfake
-   only).
+   only). Where `ByKey` streams, guarantee 18 replaces the time bound and the
+   commit rules of this one; the cancel rules and the join and sync exclusion
+   stand.
 7. **DLQ record.** Same key, value and headers as the source, plus
    `offsetkeeper.source.topic`, `offsetkeeper.source.partition`,
    `offsetkeeper.source.offset`, `offsetkeeper.error` (capped at 4 KiB) and
@@ -107,6 +114,13 @@ cluster, Apache Kafka and Redpanda.
    dead-lettering; records of different keys run in parallel. A nil key is one
    serial lane per partition; an empty non-nil key is a key of its own.
    Proof: `TestKeyOrder`, `TestKeylessSerialLane`, `TestEmptyKeyArrivesNonNil`.
+   Where `ByKey` streams, this also holds across ownership eras on one member:
+   after a revoke or a loss, records of a reassigned partition start only when
+   the earlier handlers and dead-letter produces have returned, or
+   `DrainTimeout` has passed since that loss; past it they are abandoned and may
+   overlap. It does not hold across members while two own the partition. Proof:
+   `TestNewEraWaitsForOldEra`, `TestRevokeOfWaitingEraKeepsChain`,
+   `TestLostOfWaitingEraKeepsChain`, `TestLostAssignLostAssignOneStuck`.
 10. **Concurrency bound.** With `ByKey`, at most `MaxConcurrency` Handler calls
     run at once in the whole `Run`. Only the Handler call holds a slot: a record
     waiting out a retry backoff, the failure log lines and a DLQ produce hold
@@ -115,37 +129,301 @@ cluster, Apache Kafka and Redpanda.
     Proof: `TestMaxConcurrencyBound`, `TestDLQHoldsNoSlotAndWaitsForAck`,
     `TestBackoffDoesNotHoldSlot`, `TestSlotNotHeldWhileLogging`,
     `TestSemaphoreOnlyForByKey`, `TestMaxConcurrencyWarn`, `TestNoSlotAfterCancel`
-    (internal).
+    (internal). Where `ByKey` streams, an abandoned handler keeps its slot until
+    it returns. Proof: `TestAbandonedHandlerKeepsSlot`,
+    `TestStreamingMaxConcurrencyWarn` (internal).
 11. **Failure isolation.** With `ByKey`, a key that is retrying or dead-lettering
     blocks only its own lane. The commit never passes its unsettled record, and
-    its lane continues after the DLQ ack.
+    its lane continues after the DLQ ack. Other keys of the partition go on while
+    its window has room (guarantee 15) and a handler slot is free (guarantee 10):
+    a stalled key holds its window entries and, with a window or `MaxConcurrency`
+    of one, can keep another key from starting.
     Proof: `TestFailingKeyIsolated`, `TestKeyedDLQConfirmedBeforeCommit`.
 12. **Prefix commit.** With `ByKey`, the commit is offset plus one of the last
     record of the contiguous settled prefix of the records received, per
     partition; offset gaps (compaction, transaction markers) do not matter.
     Records settled beyond a gap are handled again after a crash or restart.
     Proof: `TestKeyCommitContiguousPrefix`, `TestCrashRedeliversBeyondPrefix`,
-    `TestPrefixSkipsOffsetGaps` (internal).
+    `TestPrefixSkipsOffsetGaps` (internal). Where `ByKey` streams, the records
+    received are those of the current ownership of the partition.
 13. **Errors.** With `ByKey`, a record that cannot be settled (no `DLQTopic`, DLQ
     produce failed, `runtime.Goexit`) stops `Run`: the other lanes are cancelled,
     every partition's settled prefix is committed first, and `Run` returns the
     error naming topic, partition and offset.
-    Proof: `TestKeyFailureNoDLQStopsRun`, `TestKeyGoexitStopsRun`.
-14. **Hooks.** Each hook in `Config.Hooks` fires once per event and may be nil.
-    `OnSettled` and `OnRetry` run on the lane goroutines, `OnCommit` on `Run`'s
-    goroutine after the commit returns. `OnRetry` fires only when another attempt
-    is scheduled, never for a `Permanent` error and not once the cancel is seen.
+    Proof: `TestKeyFailureNoDLQStopsRun`, `TestKeyGoexitStopsRun`. Where `ByKey`
+    streams, the stop drains as in guarantee 18. A failure reported after its
+    handler was abandoned or its partition lost is logged and does not stop
+    `Run`; the record is redelivered. Proof: `TestStreamingDLQFailureDrains`,
+    `TestStreamingGoexitDrains`, `TestGoexitAfterAbandonDoesNotStopRun`,
+    `TestLateHandlerErrorLogged`, `TestLateSuccessNotLogged`,
+    `TestLateDLQErrorLogged` (kfake only),
+    `TestFatalOutcomeStartsNoSuccessor` (internal).
+14. **Hooks.** Each hook in `Config.Hooks` may be nil and fires once per event.
     A hook that panics is recovered and logged at `Error`; `Run` carries on. A
-    hook must return normally: `runtime.Goexit` in `OnSettled` or `OnRetry` stops
-    `Run` as in a handler; in `OnCommit` the goroutine that called `Run` exits
-    (the commit has already returned). No hook starts after `Run` returns.
-    `CommitEvent` numbers describe the attempted prefix; check `Err` before
-    reading them as committed. Hooks apply to both orderings.
+    hook must return normally: `runtime.Goexit` stops `Run` as in a handler (from
+    `OnCommit` on the batch paths the goroutine that called `Run` exits). No hook
+    starts after `Run` returns. `Run` releases the locks that handling and
+    committing a record take before it calls a hook. Where `ByKey` streams one
+    barrier stays: a revoke and a shutdown take turns, a revoke's `OnCommit` and
+    `OnDrain` and a shutdown's `OnCommit` run inside that turn, and franz-go lets
+    no poll return and does not rejoin until the revoke callback returns. A hook
+    must not wait for the `Run` that fired it, nor close, or leave the group
+    with, a client of that `Run` that your code captured (for example through a
+    `kgo` hook): either can deadlock. `OnSettled` runs on lane goroutines
+    and fires only for a settlement `Run` accepted. `OnRetry` fires only when
+    another attempt is scheduled, never for a `Permanent` error and not once the
+    cancel is seen. `OnCommit` fires once per partition per commit attempt, after
+    the commit returns or its local wait expires, never for zero records; check
+    `Err` before reading its numbers as committed. On the batch paths it runs on
+    `Run`'s goroutine. Where `ByKey` streams the committing goroutine waits for
+    it, and a late reply fires nothing; `OnWindowFull` fires once each time a
+    partition's fetch is paused; `OnDrain` fires once per topic for each revoke,
+    loss or shutdown that takes partitions of it, with the reason
+    (`DrainReasonRevoked`, `DrainReasonLost` or `DrainReasonShutdown`), the
+    partitions and the drained, cancelled and stuck counts; a partition lost
+    while a revoke or a shutdown drains it, before its final commit is sent, is
+    reported once, as lost; a loss after that leaves the revoke's or shutdown's
+    reason. A record settled while draining and then lost is in neither `Drained`
+    nor `Cancelled`, but is redelivered. Where `ByKey` streams,
+    `runtime.Goexit` in any hook stops `Run` with an error, except in a hook run
+    for an abandoned handler, which is only logged. A slow hook delays the
+    goroutine that waits for it (a slow background `OnCommit` only the next
+    background commit); it must not block. Time spent in hooks is outside the
+    time bounds of guarantees 16 and 18, which assume hooks return promptly: a
+    slow hook of a revoke can also leave a shutdown no time for its final commit.
+    `OnWindowFull` and `OnDrain` never fire on the
+    batch paths.
     Proof: `TestHooksSettledRetryCommit`, `TestHookPanicDoesNotStopRun`,
     `TestNoHookAfterRun`, `TestSafeHookSkipsAfterClosed` (internal),
     `TestNoRetryEventWithoutRetry` (internal), `TestCommitEventMetrics`
-    (internal), `TestSettleEventDurations` (internal),
-    `TestCommitHookReportsError` (kfake only).
+    (internal), `TestSettleEventDurations` (internal), `TestCommitHookReportsError`
+    (kfake only), `TestStreamingHookLifecycle`, `TestWindowFullHookOncePerPause`,
+    `TestDrainHookReasons`, `TestSlowCommitHookDoesNotDelayRevoke`,
+    `TestRevokeHookGoexitReleasesPollGate`,
+    `TestLostWithoutReassignmentReportsDrain`, `TestLossReachesTakenEras`.
+
+### Streaming
+
+`Ordering: ByKey` streams when the client uses the classic group protocol, every
+balancer is cooperative (the default), `ClientOpts` sets none of
+`OnPartitionsAssigned`, `OnPartitionsRevoked` and `OnPartitionsLost`, and its
+options were not replayed from another `Run`'s client. Otherwise (an eager
+balancer, `kgo.ServerSideBalancer`, a callback of yours) `ByKey` keeps the batch
+behaviour of guarantees 4 to 6, `Run` logs why once, and guarantees 15 to 18 do
+not apply. `Run` never replaces your callbacks. In that batch fallback, if you
+set no `OnPartitionsAssigned`, newly assigned partitions wait for the current
+batch. A custom balancer is trusted to report whether it is cooperative.
+A `kgo.MaxVersions` that caps `OffsetCommit` below v1 is no fallback: `Run`
+returns an error (guarantee 20).
+Proof: `TestStreamingEligibility`, `TestIneligibleKeepsBatch`,
+`TestBudgetErrorPollsNothing`, `TestAssignmentBeforeFirstPoll`,
+`TestBetaContextKeyStillHonoured`, `TestCallerPartitionCallbacksKeepBatch`,
+`TestSelectionKeepsSASLOpen`, `TestFallbackAssignWaitsForBatch`. The tests of
+guarantees 15 to 18 that inject broker faults run on kfake only.
+
+15. **Window.** At most `PartitionWindow` records (default 1000) of a partition
+    are queued, running or settled and not yet confirmed committed. A full
+    partition's fetch is paused; it resumes once the records held beyond the
+    window have entered it and at most half of it is in use. Beyond the window
+    `Run` holds at most one poll (500 records) per paused partition; franz-go's
+    own fetch buffers are separate. franz-go drops a paused partition's buffered
+    fetch and fetches it again after the resume, which costs memory and fetch
+    traffic. After a crash, at most `PartitionWindow`
+    previously started records per partition are handled again; guarantee 17
+    names the exception. When a partition is revoked or lost, its queued, held
+    and settled records are released (for a revoke, before it waits for the reply
+    to its final commit); up to `PartitionWindow` unfinished
+    handlers or dead-letter produces per such loss remain until they return.
+    `Run` stops waiting for them after `DrainTimeout` and logs their number at
+    `Error`. The bounds count records, not bytes: franz-go decodes a fetch batch
+    into one block, so a single retained record keeps its whole batch in memory:
+    at worst `PartitionWindow` batches per partition for the admitted ledger,
+    plus the batches of the separately held poll (up to 500 records, so up to 500
+    batches, per paused partition).
+    Proof: `TestWindowBound`, `TestWindowResumesAfterCommit`,
+    `TestResumeAfterRevokeWhilePaused`, `TestHeldBoundManyPartitions`,
+    `TestDeadEraDropsQueued`, `TestRepeatedLossStuckDLQRetention`,
+    `TestCrashRedeliversBeyondPrefix`, `TestCrashReplayWithinWindow`,
+    `TestFinalCommitReleasesRecordsBeforeReply` (kfake only).
+
+16. **Revoke.** A revoke stops starting records of the revoked partitions, waits
+    up to `DrainTimeout` (default `RebalanceTimeout` minus 20s, at least 1s),
+    cancels handler contexts shortly before that bound, abandons what is left,
+    and commits the settled prefix if the member is unchanged. A record already
+    started keeps its retries until the cancel. It returns within `DrainTimeout`
+    plus 20s. No partition is polled meanwhile. A revoke commit the broker
+    refuses because ownership moved is logged; any other failure of it stops
+    `Run` with a `commit:` error. A lost partition (`OnPartitionsLost`, or a
+    changed member id) is not committed, no record of it starts after the loss,
+    and its late results are ignored, also when a revoke or a shutdown is already
+    draining it, before its final commit is sent. If the derived `DrainTimeout` plus 10s
+    reaches `RebalanceTimeout`, `Run` logs a `Warn`: the group may evict the
+    member first.
+    Proof: `TestEmptyRevokeIsNoop`, `TestRevokeDrainsLanes`,
+    `TestRevokeCommitsPrefix`, `TestRevokeCancelsBeforeAbandon`,
+    `TestRevokeAbandonsStuck`, `TestRevokedChildDoesNotHandle`,
+    `TestRevokeDrainKeepsRetrying`, `TestRevokeDrainBlocksPoll`,
+    `TestChangedMemberRevokeCleansPart`, `TestUnknownMemberOwnedCallsLost`,
+    `TestLossStopsLaneWhileCommitHeld`, `TestDrainTimeoutDerived`,
+    `TestRevokeCommitErrorStopsRun`, `TestLossReachesTakenEras`,
+    `TestTakenReleasedAfterHandoff`,
+    `TestBrokerLossDuringShutdown` (kfake only).
+
+17. **Ownership and commits.** Every commit carries the member id and generation
+    under which its prefix was read, never an empty member, and the broker
+    rejects it once either is stale. The broker does not check partition
+    ownership itself: `Run` sends only for partitions it still owns under a
+    generation whose revocations it has processed. Commits are sent while records
+    are being handled; background commits start at most every 100ms (client
+    retries inside one commit are not spaced by this). One background commit may
+    be two concurrent requests, one for topics with an id and one for topics
+    without. A commit is bounded at 10s; one that times out may or may not have
+    been applied and advances nothing in `Run`.
+    A background commit is retried when it fails because of membership, a
+    rebalance, a timeout, a retriable broker error, a refused or timed out
+    connection or one that dropped, or when the response omits a partition
+    (logged once per topic). Any other error (for example authorization, or a
+    protocol or configuration error) stops `Run`. As franz-go treats them, that
+    includes an EOF on a connection's first read (often a TLS or SASL
+    misconfiguration; `kgo.AlwaysRetryEOF` in `ClientOpts` retries it) and a
+    dial that cannot succeed (no such host, permission denied).
+    No new background commit is sent while an earlier request is still
+    outstanding; the final commit of a revoke or shutdown does not wait for it.
+    Exception to ordering: any attempt that was sent and not answered, including
+    one the client retried inside a commit that then succeeded, may reach the
+    broker after a newer commit of the same member and generation; the committed
+    offset then moves **back**. Records are then handled again, possibly more
+    than `PartitionWindow` of them; none is skipped, and a former owner still
+    cannot rewind a new one.
+    A fetched topic id that differs from a partition's stops that partition until
+    it is assigned again. `UNKNOWN_TOPIC_ID` alone may be transient and stops
+    nothing. If fresh metadata shows a different id for a consumed topic, it was
+    deleted and recreated: `Run` stops fetching and handling it until restarted
+    and starts no new commit for it. A commit sent at negotiated `OffsetCommit`
+    v10 carries the old id and cannot move the new topic's offset. A commit sent
+    by name (v9 or lower negotiated, by the broker or your `MaxVersions`, or a
+    topic without an id) can, if it was sent before the recreation was confirmed.
+    [COMPATIBILITY.md](COMPATIBILITY.md) lists the negotiated version per tested
+    broker.
+    Proof: `TestStaleSnapshotCommitFenced`, `TestAckGateSuspendsCommit`,
+    `TestLostCommitsNothing`, `TestNoRewindAfterRevoke`,
+    `TestCommitSkipsEmptyMember`, `TestCommitTimeoutPopsNothing`,
+    `TestNoSecondCommitWhileFirstOutstanding`,
+    `TestFinalCommitDuringOutstandingBackground`,
+    `TestLateCommitSuccessPopsNothing`, `TestLateBufferedReplyNeverPops`,
+    `TestTimelyReplyBlockedByStateLock`, `TestLateOwnCommitReplaysButNeverSkips`,
+    `TestRetriedCommitEarlierAttemptLandsLate`,
+    `TestPartialCommitResponsePopsOnlyConfirmed`,
+    `TestCommitResultMatchedByTopicID`, `TestZeroTopicIDCommitsByName`,
+    `TestMixedIdentityCommitsSeparately`, `TestForcedZeroIDTakeover`,
+    `TestStreamingStaticMembershipFenced`, `TestCommitErrorRearms`,
+    `TestCommitFatalErrorStopsRun`, `TestTransientCommitErrors`,
+    `TestPermanentDialClassification`, `TestFirstReadEOFClassification`,
+    `TestMissingResultWarnsOnce`, `TestCommitDoesNotCrossTopicRecreation`,
+    `TestTransientUnknownTopicIDRecovers`, `TestRecreatedTopicStaysStopped`,
+    `TestFinalSkipsRecreatedDetachedEra`,
+    `TestChangedTopicIDTearsDownOnePartition`,
+    `TestConflictingTopicIDsAdmitNeither`, `TestZeroIDAdoptsOnlyOnEmptyLedger`.
+
+18. **Streaming shutdown.** On context cancel, or when a record cannot be
+    settled, no new record starts, handler contexts are cancelled, and all
+    partitions drain together under one `DrainTimeout`; handlers and dead-letter
+    produces still running then are abandoned. No background commit starts after
+    the stop, and all final commits share one deadline (`DrainTimeout` plus 20s).
+    The settled prefixes are committed and the group is left, best effort: a
+    dynamic member sends `LeaveGroup`; a static member (`kgo.InstanceID`) skips it
+    and stays until its session expires. `Run` returns
+    within `DrainTimeout` plus 25s (two 10s commit waits and the 5s leave), plus
+    up to 2s for kgo's close; a join or sync in flight is waited for as in
+    guarantee 6. A final commit refused because ownership moved (illegal
+    generation, unknown member, fenced instance, rebalance in progress, or
+    membership already gone) is logged only; the records are handled again. Any
+    other final commit failure is returned as `commit: …`, joined after the first
+    processing error.
+    Proof: `TestStreamingPrefixProgress`, `TestShutdownDrainsLanes`,
+    `TestShutdownBoundedWithStuckHandler`,
+    `TestShutdownBoundedWithStuckDLQ` (kfake only),
+    `TestShutdownDuringRevokeNoRewind`, `TestRevokeDuringShutdownWaitsForIt`,
+    `TestShutdownDuringRevokeBounded`, `TestShutdownDrainParallelBound`,
+    `TestLeaveTimeRevokeIsNoop`, `TestShutdownWaitsDrainingEras`,
+    `TestAssignWhileClosingCreatesNoParts`,
+    `TestStreamingBlackholeShutdownBound`, `TestShutdownReturnsFinalCommitError`,
+    `TestFinalCommitFencingLoggedOnly`, `TestShutdownShortDrainWithActiveCommit`,
+    `TestShutdownNeverReportsClientClosed`, `TestNoBackgroundCommitAfterCancel`.
+
+19. **Log reset.** When kgo reports that the log was truncated or diverged
+    (`*kgo.ErrDataLoss`, the notice), the records at or below its cursor may
+    have been replaced, so a commit past them would skip them. A backward reset
+    delivered by a poll always stops `Run`, a poll that a cancel ended included:
+    `Run` then returns an error, not nil. Backward means `ResetTo` below
+    `ConsumedTo` on the batch paths, and `ResetTo` below
+    `max(next, ConsumedTo)` where `ByKey` streams, `next` being one past the
+    last record the partition received, held records included. A topic stopped
+    as recreated is not covered (guarantee 17).
+
+    Where `ByKey` streams, a poll is checked as soon as it returns, and the lock
+    that check takes is where the ledger is sampled and the cutoff for new
+    commits. First, a notice seals its partition if the partition then has
+    uncommitted records (whatever `ResetTo`: even `ResetTo == ConsumedTo` can
+    leave replaced records below the cursor), or if the reset is backward. A
+    notice with nothing uncommitted and a reset to the cursor or beyond is only
+    logged. A notice with `ResetTo` below `ConsumedTo` for a partition this
+    member no longer owns stops `Run` too: a commit made while it did may sit
+    past replaced records. Then any record with an offset below the next one
+    expected seals the partition (a
+    duplicate, or a reversal within or across polls; an equal offset is the
+    ordinary next record and forward gaps are legal). A partition whose topic id
+    changed is torn down instead (guarantee 17).
+
+    A sealed partition gets no further background or final commit and that
+    poll's records of it are dropped. Its running handlers finish or are
+    abandoned as in guarantee 18 and their outcomes are dropped; other
+    partitions are committed as usual. A loss of it before its final commit is
+    read is reported by `OnDrain` as lost; the read, under the state lock, is
+    the cutoff even when it sends no request. On the batch paths nothing of the
+    poll is handled or committed.
+
+    `Run`'s error joins the first processing error, if any, with every distinct
+    reset failure of the poll: each names its partition and offsets and wraps its
+    `*kgo.ErrDataLoss` when there is one (`errors.Is` and `errors.As` reach it),
+    and each fatal one is logged once at Error. Notices are distinct unless the same
+    notice pointer is delivered again. Before you restart `Run`, reconcile the
+    group's committed offsets with the log: `Run` does not truncate its own
+    ledger or move the checkpoint.
+    Proof: `TestFetchResetSealsEra`, `TestBackwardResetEmptyLedgerFails`,
+    `TestResetBelowReceivedFails`, `TestUnownedBackwardResetFails`,
+    `TestOverlapWithNoticeWrapsIt`, `TestFetchCoordinatesMustIncrease`,
+    `TestFreshEraWithTopicIDChecksOffsets`,
+    `TestOtherTopicIDBelowNextTearsDown`, `TestCancelledPollNotAdmitted`,
+    `TestDataLossNothingUncommittedContinues`, `TestResetJoinsEarlierFailure`,
+    `TestEveryResetNamed`, `TestForwardNoticeInCancelledPollLogged`,
+    `TestNoticeLoggedOnce`, `TestDistinctNoticesBothKept`, `TestAppendDistinct`,
+    `TestLossOfResetSealedEraReportsLost`,
+    `TestLossAfterFinalCommitOfResetSealedEra`, `TestResetErrBackwardOnly`,
+    `TestBatchResetErrNamesEvery`, and on kfake only:
+    `TestFreshEraBackwardResetFails`, `TestFetchResetKeepsOtherPartitions`,
+    `TestFetchResetWire`, `TestFetchResetWhileCommitOutstanding`,
+    `TestResetNoticeSealsBeforeLogging`, `TestResetInCancelledPoll`,
+    `TestBatchResetStopsRun`, `TestBatchResetInCancelledPoll`,
+    `TestBatchWarnOnlyNoticeLogged`,
+    `TestNoticeAtCursorWithNewRecordContinues`, `TestReplayWithNoticeWrapsIt`,
+    `TestCommittedReplayWithNoticeFails`.
+
+20. **Commit version.** Every offset commit is sent at `OffsetCommit` v1 or
+    above, which carries the member id and generation, so the broker can refuse
+    a former owner's commit. `Run` sets `kgo.MinVersions` with `OffsetCommit` at
+    v1 before your `ClientOpts`, and on every path returns an error at start,
+    before it handles anything or writes a commit, if the effective
+    `kgo.MaxVersions` caps `OffsetCommit` below v1 or omits it, or if your
+    `kgo.MinVersions` replaces that minimum without `OffsetCommit` at v1 or above
+    (add it; a stricter minimum is kept). A broker that offers `OffsetCommit`
+    only at v0 gets no write: the commit fails with a version error that stops
+    `Run`, and a streaming commit answered at v0 is not retried. Kafka 4.x
+    removed `OffsetCommit` v0 and v1 (KIP-896), so a cap below v1 is rejected,
+    not worked around.
+    Proof: `TestOffsetCommitV0CapRejected`, `TestOffsetCommitMinVersions` (the
+    rows where `Run` starts are kfake only), `TestOffsetCommitBrokerFloor`
+    (kfake only), `TestVerdictRejectsV0Response`.
 
 ## Not promised
 
@@ -155,7 +433,7 @@ cluster, Apache Kafka and Redpanda.
   is the contiguous prefix, so with `ByKey` a restart handles those records again.
 - **Protection when `ClientOpts` weaken acks** (for example `kgo.RequiredAcks`
   below all, or disabling idempotence). Such options void guarantees 3, 7 and 8.
-- **Handler batches longer than the rebalance timeout.** A poll batch, retries
+- **Handler batches longer than the rebalance timeout** (batch paths only). A poll batch, retries
   included, must finish within the group rebalance timeout (kgo default 60s)
   once a rebalance starts, or the group may evict the consumer and redeliver
   the batch. Heartbeats continue in the background while processing, so a long
@@ -169,15 +447,17 @@ cluster, Apache Kafka and Redpanda.
 - **A bounded wait on a DLQ produce the broker never answers.** The 30s DLQ
   timeout turns a produce that fails with a broker error into a `Run` error.
   If the request was already sent and no response ever arrives, kgo cannot
-  fail the record safely (idempotent produce), so `Run` waits until kgo fails
-  it, for example when the connection drops.
-- **A drain timeout on shutdown for handlers that ignore `ctx`.** `Run` waits
+  fail the record safely (idempotent produce), so on the batch paths `Run` waits
+  until kgo fails it, for example when the connection drops. Streaming abandons
+  it at the drain deadline (guarantees 16 and 18).
+- **A drain timeout on shutdown for handlers that ignore `ctx`** (batch paths
+  only; streaming has guarantee 18). `Run` waits
   for in-flight partition handlers to return (`wg.Wait`) before committing
   settled offsets and returning; there is no internal drain timeout. Handlers
   must honour `ctx.Done()`.
-- **A commit that outwaits a rebalance.** With the default cooperative
-  balancer, a batch committed while the member's rejoin is in flight waits for
-  the join and sync. Past 10s, `Run` returns `commit: context deadline
+- **A commit that outwaits a rebalance.** In the batch paths, with the default
+  cooperative balancer, a batch committed while the member's rejoin is in flight
+  waits for the join and sync. Past 10s, `Run` returns `commit: context deadline
   exceeded`, even on a healthy cluster; the batch is redelivered (guarantee 5).
   Supervise `Run` and restart it.
 - **Termination on topic deletion.** If a consumed topic is deleted while
@@ -187,3 +467,27 @@ cluster, Apache Kafka and Redpanda.
   (franz-go default batch limit ~1,000,012 bytes) need
   `kgo.ProducerBatchMaxBytes` in `Config.ClientOpts` for the DLQ write;
   otherwise the produce fails with `ErrMessageTooLarge` and `Run` halts.
+- **At most `PartitionWindow` replay after an ambiguous commit attempt**
+  (including one retried by the client). See guarantee 17.
+- **A recreated topic's offsets when `OffsetCommit` is negotiated at v9 or
+  lower** (an older broker or your `MaxVersions`), or for a topic with no id.
+  Commits go by topic name there, so one dispatched before `Run` confirms the
+  recreation can move the new topic's committed offset. The client cannot
+  prevent this.
+- **Freeing memory held by handlers that ignore `ctx`.** An abandoned handler
+  keeps its record until it returns, and repeated losses add up.
+- **Order across members while two own a partition.** During a session expiry
+  the same key may run on two members.
+- **Request order across broker connections.** A commit-order guarantee does not
+  extend across a lost connection or a coordinator move; Redpanda's ordering is
+  unverified.
+- **Noticing a log reset before a commit lands.** kgo can detect the loss when
+  it validates an offset (`ListOffsets` or `OffsetForLeaderEpoch`), before it
+  fetches any replacement, but `Run` learns of it only when a poll returns the
+  notice. Until then a commit of records handled from the old log can land, on
+  every path, and a request already sent can still apply. Guarantee 19 stops
+  `Run` at the notice; it does not undo those commits. A reset that kgo finds
+  after the last poll of a shutting-down `Run` is not seen, and the final commit
+  still goes.
+- **Fencing for a classic member of a group moved to KIP-848** by other members:
+  `Run` cannot detect it (unverified).

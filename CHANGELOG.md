@@ -4,6 +4,24 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ## [Unreleased]
 
+### Added
+
+- Streaming `ByKey`: a held key no longer blocks other keys or later polls, offsets are committed while records are handled, and a revoke or a shutdown drains for a bounded time. Contract guarantees 15 to 18.
+- `Config.PartitionWindow` and `Config.DrainTimeout` for streaming `ByKey`. Negative values, and nonzero values with `ByPartition`, are rejected. Where `ByKey` streams, a `DrainTimeout` above `kgo.RebalanceTimeout` minus 20s makes `Run` return an error before handling anything. Where it keeps the batch behaviour (an eager balancer, `kgo.ServerSideBalancer`, an `OnPartitions*` callback in `ClientOpts`, or options replayed from another `Run`'s client) both are ignored and `Run` logs why once.
+- `Hooks.OnWindowFull` and `Hooks.OnDrain`, with `WindowFullEvent` and `DrainEvent`, for streaming `ByKey`.
+- `DrainReasonRevoked`, `DrainReasonLost` and `DrainReasonShutdown`, the values of `DrainEvent.Reason`.
+
+### Changed
+
+- **A start error for `OffsetCommit` below v1.** `Run` now returns an error before it handles anything, on every path, if `kgo.MaxVersions` in `ClientOpts` caps `OffsetCommit` below v1 or omits it, or if your `kgo.MinVersions` replaces offsetkeeper's `OffsetCommit` v1 minimum without one (add `OffsetCommit` v1). v0 carries no member or generation, so a former owner's commit could not be fenced. Kafka 4.x removed `OffsetCommit` v0 and v1, so no current broker is affected. A broker that offers only v0 gets no commit and `Run` stops with a version error. A stricter `kgo.MinVersions` is kept.
+- **`Run` stops on a log reset instead of continuing.** A backward reset reported by kgo (`*kgo.ErrDataLoss`) stops `Run` with an error that wraps it, even when `ctx` was just cancelled. Backward means `ResetTo` below `ConsumedTo` on the batch paths (the poll's records are not handled), and `ResetTo` below the larger of `ConsumedTo` and the next offset after the last record received where `ByKey` streams, also for a partition no longer owned (compared with `ConsumedTo` only). Where `ByKey` streams, any such report for a partition with uncommitted records, and any record whose offset does not rise above the last one received, stop `Run` too; that partition is sealed and nothing more of it commits. The error joins the first processing error with every reset. Reconcile the group's committed offsets before restarting. A commit that landed before kgo noticed the reset is not undone. Contract guarantee 19.
+- **`ByKey` now streams** with the default client options (classic group protocol, cooperative balancers, no `OnPartitions*` callback in `ClientOpts`). Compared with v0.4:
+  - Commits happen while records are handled, not after each poll batch. A background commit that fails with a retriable or membership error is retried instead of stopping `Run`; `OnCommit` fires more often, off `Run`'s goroutine.
+  - A handler still running after `Config.DrainTimeout` (default `RebalanceTimeout` minus 20s) is abandoned at a revoke or shutdown; handler contexts are also cancelled when a partition is lost and shortly before a revoke's bound.
+  - Commits are raw `OffsetCommit` requests. A commit error that franz-go would not retry, such as a first-read EOF, stops `Run`.
+- `ByKey` on the batch path, without a `kgo.OnPartitionsAssigned` of yours: a new assignment now waits for the batch in hand.
+- Tests: the v0.4 test `TestCommitHookReportsError` now has two cases, because the default `ByKey` path changed. The batch case keeps the v0.4 assertions (one `OnCommit`, at offset 3). The streaming case asserts only that every `OnCommit` carries the error: streaming commits as records settle, so their number and offsets are not fixed. The test's fake commit response now names the topic id too; without it an `OffsetCommit` v10 response has no result for the partition, which streaming retries.
+
 ## [v0.4.1] - 2026-12-04
 
 ### Fixed

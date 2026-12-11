@@ -8,9 +8,9 @@ go run ./examples/slow-key
 
 ```text
 640 records, 64 keys, 1 partition; hot-0 takes 200ms per record, others 2ms (kfake)
-ByPartition  3.34s   191 msg/s  other-key records done in first 200ms: 0  hot-0 offsets [0 64 128 192 256 320 384 448 512 576] in order: true
-ByKey        2.00s   319 msg/s  other-key records done in first 200ms: 492  hot-0 offsets [0 64 128 192 256 320 384 448 512 576] in order: true
-ByKey still waits for the whole poll batch: the second batch starts only after hot-0 finishes the first.
+ByPartition  3.41s   188 msg/s  other-key records done in first 200ms: 0  hot-0 offsets [0 64 128 192 256 320 384 448 512 576] in order: true
+ByKey        2.01s   319 msg/s  other-key records done in first 200ms: 630  hot-0 offsets [0 64 128 192 256 320 384 448 512 576] in order: true
+ByKey streams: no other key waits for hot-0, whose own records still run one at a time.
 ```
 
 An illustration on one machine and an in-process broker, not a benchmark. "In order" also means no two `hot-0` calls overlapped.
