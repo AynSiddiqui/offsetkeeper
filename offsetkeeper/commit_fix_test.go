@@ -46,7 +46,7 @@ func TestFinalSkipsRecreatedDetachedEra(t *testing.T) {
 
 // committedOK is a response confirming offset commits of partition 0 of topic.
 func committedOK(topic string, id [16]byte) *kmsg.OffsetCommitResponse {
-	return &kmsg.OffsetCommitResponse{Topics: []kmsg.OffsetCommitResponseTopic{
+	return &kmsg.OffsetCommitResponse{Version: 1, Topics: []kmsg.OffsetCommitResponseTopic{
 		{Topic: topic, TopicID: id, Partitions: []kmsg.OffsetCommitResponseTopicPartition{{Partition: 0}}},
 	}}
 }
@@ -199,7 +199,7 @@ func TestConflictingTopicIDsAdmitNeither(t *testing.T) {
 }
 
 func TestTransientCommitErrors(t *testing.T) {
-	missing := verdict(claim{ev: CommitEvent{Topic: "t"}}, reply{resp: &kmsg.OffsetCommitResponse{}})
+	missing := verdict(claim{ev: CommitEvent{Topic: "t"}}, reply{resp: &kmsg.OffsetCommitResponse{Version: 1}})
 	for name, tc := range map[string]struct {
 		err  error
 		want bool

@@ -213,6 +213,8 @@ behaviour of guarantees 4 to 6, `Run` logs why once, and guarantees 15 to 18 do
 not apply. `Run` never replaces your callbacks. In that batch fallback, if you
 set no `OnPartitionsAssigned`, newly assigned partitions wait for the current
 batch. A custom balancer is trusted to report whether it is cooperative.
+A `kgo.MaxVersions` that caps `OffsetCommit` below v1 is no fallback: `Run`
+returns an error (guarantee 20).
 Proof: `TestStreamingEligibility`, `TestIneligibleKeepsBatch`,
 `TestBudgetErrorPollsNothing`, `TestAssignmentBeforeFirstPoll`,
 `TestBetaContextKeyStillHonoured`, `TestCallerPartitionCallbacksKeepBatch`,
@@ -349,6 +351,80 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     `TestFinalCommitFencingLoggedOnly`, `TestShutdownShortDrainWithActiveCommit`,
     `TestShutdownNeverReportsClientClosed`, `TestNoBackgroundCommitAfterCancel`.
 
+19. **Log reset.** When kgo reports that the log was truncated or diverged
+    (`*kgo.ErrDataLoss`, the notice), the records at or below its cursor may
+    have been replaced, so a commit past them would skip them. A backward reset
+    delivered by a poll always stops `Run`, a poll that a cancel ended included:
+    `Run` then returns an error, not nil. Backward means `ResetTo` below
+    `ConsumedTo` on the batch paths, and `ResetTo` below
+    `max(next, ConsumedTo)` where `ByKey` streams, `next` being one past the
+    last record the partition received, held records included. A topic stopped
+    as recreated is not covered (guarantee 17).
+
+    Where `ByKey` streams, a poll is checked as soon as it returns, and the lock
+    that check takes is where the ledger is sampled and the cutoff for new
+    commits. First, a notice seals its partition if the partition then has
+    uncommitted records (whatever `ResetTo`: even `ResetTo == ConsumedTo` can
+    leave replaced records below the cursor), or if the reset is backward. A
+    notice with nothing uncommitted and a reset to the cursor or beyond is only
+    logged. A notice with `ResetTo` below `ConsumedTo` for a partition this
+    member no longer owns stops `Run` too: a commit made while it did may sit
+    past replaced records. Then any record with an offset below the next one
+    expected seals the partition (a
+    duplicate, or a reversal within or across polls; an equal offset is the
+    ordinary next record and forward gaps are legal). A partition whose topic id
+    changed is torn down instead (guarantee 17).
+
+    A sealed partition gets no further background or final commit and that
+    poll's records of it are dropped. Its running handlers finish or are
+    abandoned as in guarantee 18 and their outcomes are dropped; other
+    partitions are committed as usual. A loss of it before its final commit is
+    read is reported by `OnDrain` as lost; the read, under the state lock, is
+    the cutoff even when it sends no request. On the batch paths nothing of the
+    poll is handled or committed.
+
+    `Run`'s error joins the first processing error, if any, with every distinct
+    reset failure of the poll: each names its partition and offsets and wraps its
+    `*kgo.ErrDataLoss` when there is one (`errors.Is` and `errors.As` reach it),
+    and each fatal one is logged once at Error. Notices are distinct unless the same
+    notice pointer is delivered again. Before you restart `Run`, reconcile the
+    group's committed offsets with the log: `Run` does not truncate its own
+    ledger or move the checkpoint.
+    Proof: `TestFetchResetSealsEra`, `TestBackwardResetEmptyLedgerFails`,
+    `TestResetBelowReceivedFails`, `TestUnownedBackwardResetFails`,
+    `TestOverlapWithNoticeWrapsIt`, `TestFetchCoordinatesMustIncrease`,
+    `TestFreshEraWithTopicIDChecksOffsets`,
+    `TestOtherTopicIDBelowNextTearsDown`, `TestCancelledPollNotAdmitted`,
+    `TestDataLossNothingUncommittedContinues`, `TestResetJoinsEarlierFailure`,
+    `TestEveryResetNamed`, `TestForwardNoticeInCancelledPollLogged`,
+    `TestNoticeLoggedOnce`, `TestDistinctNoticesBothKept`, `TestAppendDistinct`,
+    `TestLossOfResetSealedEraReportsLost`,
+    `TestLossAfterFinalCommitOfResetSealedEra`, `TestResetErrBackwardOnly`,
+    `TestBatchResetErrNamesEvery`, and on kfake only:
+    `TestFreshEraBackwardResetFails`, `TestFetchResetKeepsOtherPartitions`,
+    `TestFetchResetWire`, `TestFetchResetWhileCommitOutstanding`,
+    `TestResetNoticeSealsBeforeLogging`, `TestResetInCancelledPoll`,
+    `TestBatchResetStopsRun`, `TestBatchResetInCancelledPoll`,
+    `TestBatchWarnOnlyNoticeLogged`,
+    `TestNoticeAtCursorWithNewRecordContinues`, `TestReplayWithNoticeWrapsIt`,
+    `TestCommittedReplayWithNoticeFails`.
+
+20. **Commit version.** Every offset commit is sent at `OffsetCommit` v1 or
+    above, which carries the member id and generation, so the broker can refuse
+    a former owner's commit. `Run` sets `kgo.MinVersions` with `OffsetCommit` at
+    v1 before your `ClientOpts`, and on every path returns an error at start,
+    before it handles anything or writes a commit, if the effective
+    `kgo.MaxVersions` caps `OffsetCommit` below v1 or omits it, or if your
+    `kgo.MinVersions` replaces that minimum without `OffsetCommit` at v1 or above
+    (add it; a stricter minimum is kept). A broker that offers `OffsetCommit`
+    only at v0 gets no write: the commit fails with a version error that stops
+    `Run`, and a streaming commit answered at v0 is not retried. Kafka 4.x
+    removed `OffsetCommit` v0 and v1 (KIP-896), so a cap below v1 is rejected,
+    not worked around.
+    Proof: `TestOffsetCommitV0CapRejected`, `TestOffsetCommitMinVersions` (the
+    rows where `Run` starts are kfake only), `TestOffsetCommitBrokerFloor`
+    (kfake only), `TestVerdictRejectsV0Response`.
+
 ## Not promised
 
 - **Exactly-once side effects.** Make handlers idempotent.
@@ -405,5 +481,13 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
 - **Request order across broker connections.** A commit-order guarantee does not
   extend across a lost connection or a coordinator move; Redpanda's ordering is
   unverified.
+- **Noticing a log reset before a commit lands.** kgo can detect the loss when
+  it validates an offset (`ListOffsets` or `OffsetForLeaderEpoch`), before it
+  fetches any replacement, but `Run` learns of it only when a poll returns the
+  notice. Until then a commit of records handled from the old log can land, on
+  every path, and a request already sent can still apply. Guarantee 19 stops
+  `Run` at the notice; it does not undo those commits. A reset that kgo finds
+  after the last poll of a shutting-down `Run` is not seen, and the final commit
+  still goes.
 - **Fencing for a classic member of a group moved to KIP-848** by other members:
   `Run` cannot detect it (unverified).

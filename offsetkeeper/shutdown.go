@@ -58,7 +58,7 @@ func (w *worker) shutdown() error {
 	w.wg.Wait()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return errors.Join(append(append([]error{w.firstErr}, w.finalErrs...), err)...)
+	return errors.Join(append(append(w.errsLocked(), w.finalErrs...), err)...)
 }
 
 // stopStream cancels the contexts of startStream, on every way out of Run.

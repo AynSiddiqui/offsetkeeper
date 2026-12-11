@@ -171,9 +171,10 @@ func TestStreamingEligibility(t *testing.T) {
 		if w.path != (path{}) {
 			t.Errorf("ByPartition path = %+v, want zero: no selection hook", w.path)
 		}
-		// Seeds, group, topics, no auto-commit, rebalance gate: the v0.4 client.
-		if got := len(w.cl.Opts()); got != len(cfg.ClientOpts)+5 {
-			t.Errorf("ByPartition client has %d options, want the v0.4 %d", got, len(cfg.ClientOpts)+5)
+		// Seeds, group, topics, no auto-commit, rebalance gate: the v0.4 client,
+		// plus the OffsetCommit v1 minimum.
+		if got := len(w.cl.Opts()); got != len(cfg.ClientOpts)+6 {
+			t.Errorf("ByPartition client has %d options, want the v0.4 %d plus the minimum", got, len(cfg.ClientOpts)+5)
 		}
 	})
 }
@@ -278,7 +279,7 @@ func TestSelectiveCallbackReplay(t *testing.T) {
 		"assigned":             {[]kgo.Opt{kgo.OnPartitionsAssigned(first.onAssigned)}, "kgo.OnPartitionsAssigned"},
 		"revoked":              {[]kgo.Opt{kgo.OnPartitionsRevoked(first.onRevoked)}, "kgo.OnPartitionsRevoked"},
 		"lost":                 {[]kgo.Opt{kgo.OnPartitionsLost(first.onLost)}, "kgo.OnPartitionsLost"},
-		"all three, from Opts": {slices.Clone(first.cl.Opts()[1:4]), "kgo.OnPartitionsAssigned"},
+		"all three, from Opts": {slices.Clone(first.cl.Opts()[2:5]), "kgo.OnPartitionsAssigned"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := selected(t, cfg(tc.opts...))

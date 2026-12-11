@@ -33,6 +33,10 @@ var errNoReply = fmt.Errorf("no reply in time, so it may still be applied: %w", 
 // errNoResult is the outcome of a claim the response does not mention.
 var errNoResult = errors.New("the commit response has no result for the partition")
 
+// errOffsetCommitV0 is the outcome of a commit the broker handled at v0. Another
+// attempt would be the same, so it is not transient.
+var errOffsetCommitV0 = errors.New("the broker handled OffsetCommit at v0, which carries no member or generation")
+
 // claim is the settled prefix of one part, as one commit attempt sends it. ev is
 // what OnCommit gets, with the outcome in ev.Err.
 type claim struct {
@@ -195,6 +199,9 @@ wait:
 func verdict(c claim, r reply) error {
 	if r.err != nil {
 		return r.err
+	}
+	if r.resp.Version < 1 { // v0 has no member or generation: nothing fenced it
+		return errOffsetCommitV0
 	}
 	for _, t := range r.resp.Topics {
 		if t.TopicID != noID && t.TopicID != c.topicID || t.TopicID == noID && t.Topic != c.ev.Topic {
@@ -380,7 +387,7 @@ func (w *worker) commitFinal(parts []*part) error {
 	// caller took out of both maps before that.
 	cs = slices.DeleteFunc(cs, func(c claim) bool { return w.recreated[c.p.tp.topic] })
 	for _, p := range parts {
-		p.sealed = true
+		p.sealed, p.reset = true, false
 		if p.dead { // a current era still admits
 			release(p) // the claims hold all the wait needs
 		}

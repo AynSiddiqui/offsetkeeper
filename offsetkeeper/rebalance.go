@@ -167,7 +167,7 @@ func (w *worker) forfeit(cl *kgo.Client, partitions map[string][]int32, clearAck
 		}
 	}
 	for _, p := range w.taken {
-		if !p.sealed && slices.Contains(partitions[p.tp.topic], p.tp.partition) {
+		if (!p.sealed || p.reset) && !p.lost && slices.Contains(partitions[p.tp.topic], p.tp.partition) {
 			drop(p)
 			p.drained = 0 // a loss drains nothing
 			gone = append(gone, p)

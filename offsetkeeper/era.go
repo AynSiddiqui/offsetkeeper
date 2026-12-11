@@ -38,6 +38,7 @@ type part struct {
 	held   []*item // polled beyond a full window
 	lanes  map[laneKey]*lane
 	paused bool
+	next   int64 // offset+1 of the last record received, admitted or held; 0 for a fresh era
 
 	topicID [16]byte // its records' topic id, zero while it commits by name
 
@@ -45,6 +46,7 @@ type part struct {
 	dead   bool // torn down: nothing more starts
 	sealed bool // lost, or its final commit was read: later results are dropped
 	lost   bool // OnDrain reports it as lost
+	reset  bool // sealed by a log reset, no final commit read yet: a loss still counts
 	active int  // records a lane is waiting for
 
 	ended   chan struct{} // closed by teardown: no record starts after it
@@ -96,18 +98,23 @@ func (w *worker) failLocked(err error) {
 func (w *worker) failure() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.firstErr
+	return errors.Join(w.errsLocked()...)
+}
+
+// errsLocked is the first processing error, then every log reset: a reset must
+// reach the caller whatever failed first.
+func (w *worker) errsLocked() []error {
+	return append([]error{w.firstErr}, w.resets...)
 }
 
 // pollStream is the streaming poller, on Run's goroutine, until the ctx ends.
 func (w *worker) pollStream() {
 	for w.ctx.Err() == nil {
 		fetches := w.cl.PollRecords(w.ctx, maxPollRecords)
-		if fetches.IsClientClosed() || w.ctx.Err() != nil {
+		if fetches.IsClientClosed() {
 			return
 		}
-		w.logFetchErrors(fetches)
-		w.suspectRecreated(fetches)
+		// Even a poll the ctx ended in is admitted, for the resets it may report.
 		// Admit before AllowRebalance, so no callback runs between a poll
 		// returning and its records being registered.
 		full := w.admit(fetches)
@@ -119,9 +126,15 @@ func (w *worker) pollStream() {
 // admit registers one poll's records: in their partition's window while it has
 // room, held beyond that. It pauses the fetch of each partition left full and
 // returns the ones it just paused. Records of a recreated topic are dropped.
+// Once Run is ending it admits none, but still tears down a changed topic id.
 func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
+	over := w.ctx.Err() != nil
+	ids, mixed, fatal := w.sealResets(fetches) // first: see there
+	w.logFetchErrors(fetches, over, fatal)
+	if !over {
+		w.suspectRecreated(fetches)
+	}
 	now := time.Now()
-	ids, mixed := partitionIDs(fetches)
 	byPart := byPartition(fetches)
 	var changed []topicPart
 	defer func() { // after the unlock below
@@ -136,12 +149,16 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	}()
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	done := w.ctx.Err() != nil
 	for tp, recs := range byPart {
 		if w.recreated[tp.topic] {
 			continue // buffered before the topic was stopped
 		}
 		p := w.parts[tp]
 		if p == nil {
+			if done {
+				continue
+			}
 			// Committing past it later would skip it, so stop.
 			w.failLocked(fmt.Errorf("offsetkeeper: %s/%d offset %d: polled from a partition this member does not own", tp.topic, tp.partition, recs[0].Offset))
 			return full
@@ -150,6 +167,9 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 			w.lose(p)
 			w.cl.PauseFetchPartitions(map[string][]int32{tp.topic: {tp.partition}})
 			changed = append(changed, tp)
+			continue
+		}
+		if done { // sealing a partition ends Run too, so this drops its records
 			continue
 		}
 		for _, r := range recs {
@@ -168,6 +188,109 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 		}
 	}
 	return full
+}
+
+// sealResets is the first thing done with a poll: the lock it takes is the
+// cutoff for new commit claims. A *kgo.ErrDataLoss for an era that holds
+// uncommitted records, or one that resets backward, and then any record
+// below the next offset expected, mean the log was truncated or diverged: a
+// commit past the cursor could skip replaced records. It seals that era, so
+// nothing of it commits any more, and fails Run. A backward notice for a
+// partition with no era fails Run too. Offset gaps are legal. It returns the
+// poll's partitionIDs and the notices it logged as fatal.
+func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mixed map[topicPart]bool, fatal map[*kgo.ErrDataLoss]bool) {
+	fatal = map[*kgo.ErrDataLoss]bool{}
+	var failed []error
+	defer func() { // after the unlock below
+		for _, err := range failed {
+			w.cfg.Logger.Error("offsetkeeper: log reset", "err", err)
+		}
+	}()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	ids, mixed = partitionIDs(fetches)
+	fail := func(err error) {
+		n := len(w.resets)
+		if w.resets = appendDistinct(w.resets, err); len(w.resets) > n {
+			failed = append(failed, err)
+		}
+		if dl, ok := errors.AsType[*kgo.ErrDataLoss](err); ok {
+			fatal[dl] = true
+		}
+		w.cancel()
+	}
+	seal := func(p *part, err error) {
+		p.sealed, p.reset = true, true
+		fail(err)
+	}
+	// Every notice first, against the ledger as it was before this poll: kgo
+	// returns them after the records.
+	notices := map[topicPart]*kgo.ErrDataLoss{}
+	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
+		tp := topicPart{fp.Topic, fp.Partition}
+		p := w.parts[tp]
+		dl, ok := errors.AsType[*kgo.ErrDataLoss](fp.Err)
+		if !ok || w.recreated[tp.topic] {
+			return
+		}
+		if p == nil {
+			// Not owned any more: a commit made while it was may sit past replaced
+			// records, and its next owner may see no notice.
+			if dl.ResetTo < dl.ConsumedTo {
+				fail(resetError(tp.topic, tp.partition, dl))
+			}
+			return
+		}
+		notices[tp] = dl
+		// ConsumedTo too: a fresh era has received nothing, and kgo may find its
+		// committed offset beyond the log's end.
+		if len(p.window)+len(p.held) > 0 || dl.ResetTo < max(p.next, dl.ConsumedTo) {
+			seal(p, resetError(tp.topic, tp.partition, dl))
+		}
+	})
+	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
+		tp := topicPart{fp.Topic, fp.Partition}
+		p := w.parts[tp]
+		if p == nil || p.sealed || w.recreated[tp.topic] {
+			return
+		}
+		// admit tears this one down: another topic, not a reset (guarantee 17).
+		if mixed[tp] || p.topicID != noID && ids[tp] != noID && ids[tp] != p.topicID {
+			return
+		}
+		for _, r := range fp.Records {
+			if r.Offset < p.next {
+				err := fmt.Errorf("offsetkeeper: %s/%d offset %d: not above %d, the last offset received (the log was truncated or diverged); reconcile the group's committed offsets, then restart Run", tp.topic, tp.partition, r.Offset, p.next-1)
+				if dl := notices[tp]; dl != nil {
+					err = fmt.Errorf("%w: %w", err, dl)
+				}
+				seal(p, err)
+				return
+			}
+			p.next = r.Offset + 1
+		}
+	})
+	return ids, mixed, fatal
+}
+
+// resetError is what Run returns for a notice that stops it.
+func resetError(topic string, partition int32, dl *kgo.ErrDataLoss) error {
+	return fmt.Errorf("offsetkeeper: %s/%d: the log was truncated or diverged (consumed to %d, reset to %d); reconcile the group's committed offsets, then restart Run: %w", topic, partition, dl.ConsumedTo, dl.ResetTo, dl)
+}
+
+// appendDistinct appends err unless errs has it: a notice is the same one only by
+// pointer (two can read the same and differ), an error without one by its text.
+func appendDistinct(errs []error, err error) []error {
+	dl, typed := errors.AsType[*kgo.ErrDataLoss](err)
+	if slices.ContainsFunc(errs, func(e error) bool {
+		if typed {
+			return errors.Is(e, dl)
+		}
+		return e.Error() == err.Error()
+	}) {
+		return errs
+	}
+	return append(errs, err)
 }
 
 func (w *worker) fireWindowFull(full []WindowFullEvent) {

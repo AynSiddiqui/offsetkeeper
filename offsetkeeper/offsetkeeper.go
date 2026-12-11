@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
+	"github.com/twmb/franz-go/pkg/kversion"
 )
 
 const (
@@ -248,6 +250,7 @@ type worker struct {
 	ctx      context.Context                  // of the streaming Run
 	cancel   context.CancelFunc
 	firstErr error
+	resets   []error // the log resets that stop Run
 	// drainEntry is a test hook: it runs as a drain goroutine starts, standing
 	// for one the scheduler runs late. nil outside tests.
 	drainEntry func()
@@ -353,9 +356,26 @@ type partBatch struct {
 }
 
 // Run consumes until ctx is cancelled (returns nil) or a record cannot be settled
-// (returns the error). If a final commit fails, that error is returned even
-// after a cancel. It creates and closes its own kgo.Client and validates cfg
+// (returns the error). If a final commit fails, or a poll delivers a backward log
+// reset (below), that error is returned even after a cancel. It creates and closes its own kgo.Client and validates cfg
 // first. A deleted topic is logged as a fetch error and Run keeps running.
+//
+// Run returns an error before it handles anything if the effective
+// kgo.MaxVersions caps OffsetCommit below v1 or omits it, or if a kgo.MinVersions
+// in ClientOpts replaces the OffsetCommit v1 minimum Run sets (add OffsetCommit
+// v1 to it): v0 carries no member or generation (docs/CONTRACT.md, guarantee 20).
+// It also stops on a log reset that kgo reports with *kgo.ErrDataLoss, and its
+// error wraps that. On the batch paths this is a reset with ResetTo below
+// ConsumedTo, and nothing of that poll is handled or committed. Where ByKey
+// streams, a backward reset is ResetTo below the larger of ConsumedTo and the
+// next offset after the last record received; Run stops on one (for a partition
+// it no longer owns: ResetTo below ConsumedTo), on any reset of a partition
+// whose records are uncommitted when the poll is inspected, and on a record
+// whose offset does not rise above the last one received. A sealed partition is
+// not committed. The
+// error joins the first processing error with every such reset. Reconcile the
+// group's committed offsets with the log before you restart Run (guarantee 19); a
+// commit that landed before kgo noticed the reset is not undone.
 //
 // Where ByKey streams (see ByKey), a shutdown starts no new record, cancels the
 // handler contexts, drains every partition under one DrainTimeout, commits the
@@ -410,6 +430,9 @@ func Run(ctx context.Context, cfg Config) error {
 
 	defer w.closed.Store(true) // runs before the client closes
 	// Not polled yet; a join may be in flight, so the close above still applies.
+	if err := offsetCommitErr(cl); err != nil {
+		return err
+	}
 	if w.path.err != nil {
 		return w.path.err
 	}
@@ -420,12 +443,29 @@ func Run(ctx context.Context, cfg Config) error {
 	// Checking ctx first means a Run that starts cancelled never polls.
 	for ctx.Err() == nil {
 		fetches := cl.PollRecords(ctx, maxPollRecords)
-		// Closed client or done ctx: this is the shutdown path, not a failure.
-		// The previous batch was already committed, so nothing is pending.
-		if fetches.IsClientClosed() || ctx.Err() != nil {
+		if fetches.IsClientClosed() {
 			return nil
 		}
-		w.logFetchErrors(fetches)
+		// Before the ctx check: a reset in the poll a cancel ended still counts.
+		err := resetErr(fetches)
+		fatal := map[*kgo.ErrDataLoss]bool{}
+		if joined, ok := err.(interface{ Unwrap() []error }); ok { // errors.Join
+			for _, e := range joined.Unwrap() {
+				if dl, ok := errors.AsType[*kgo.ErrDataLoss](e); ok {
+					fatal[dl] = true
+				}
+				cfg.Logger.Error("offsetkeeper: log reset", "err", e)
+			}
+		}
+		w.logFetchErrors(fetches, ctx.Err() != nil, fatal)
+		if err != nil {
+			return err
+		}
+		// A done ctx is the shutdown path, not a failure. The previous batch was
+		// already committed, so nothing is pending.
+		if ctx.Err() != nil {
+			return nil
+		}
 		if err := w.batch(ctx, fetches); err != nil {
 			return err
 		}
@@ -436,8 +476,61 @@ func Run(ctx context.Context, cfg Config) error {
 	return nil
 }
 
-func (w *worker) logFetchErrors(fetches kgo.Fetches) {
+// resetErr stops a batch Run before it handles a poll in which kgo reset a
+// partition backward (ResetTo below ConsumedTo): the log was truncated or
+// diverged, and what a commit would cover may be replaced. Nothing of that poll
+// is handled or committed. A commit that landed before kgo reported the reset
+// stays (docs/CONTRACT.md, Not promised).
+func resetErr(fetches kgo.Fetches) error {
+	var errs []error
 	for _, fe := range fetches.Errors() {
+		if dl, ok := errors.AsType[*kgo.ErrDataLoss](fe.Err); ok && dl.ResetTo < dl.ConsumedTo {
+			errs = appendDistinct(errs, resetError(fe.Topic, fe.Partition, dl))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// offsetCommitErr rejects a client whose OffsetCommit could run below v1: v0
+// carries no member or generation, so the broker cannot fence a former owner's
+// commit. newClient prepends a floor of v1; this checks the effective options.
+func offsetCommitErr(cl *kgo.Client) error {
+	key := int16(kmsg.OffsetCommit)
+	hi, ok := cl.OptValue(kgo.MaxVersions).(*kversion.Versions)
+	if !ok {
+		return errors.New("offsetkeeper: kgo.MaxVersions is unreadable, so OffsetCommit v1 or above cannot be confirmed")
+	}
+	if hi != nil {
+		if v, _ := hi.LookupMaxKeyVersion(key); v < 1 { // -1 when the key is omitted
+			return errors.New("offsetkeeper: kgo.MaxVersions caps OffsetCommit below v1 or omits it: v0 carries no member or generation, so a former owner's commit cannot be fenced; allow OffsetCommit v1 or above")
+		}
+	}
+	lo, ok := cl.OptValue(kgo.MinVersions).(*kversion.Versions)
+	if !ok {
+		return errors.New("offsetkeeper: kgo.MinVersions is unreadable, so OffsetCommit v1 or above cannot be confirmed")
+	}
+	if lo != nil {
+		if v, has := lo.LookupMaxKeyVersion(key); has && v >= 1 {
+			return nil
+		}
+	}
+	return errors.New("offsetkeeper: kgo.MinVersions replaces the OffsetCommit v1 minimum offsetkeeper sets (v0 carries no member or generation): add OffsetCommit v1 to kgo.MinVersions")
+}
+
+// logFetchErrors warns of a poll's fetch errors; once Run is ending, only of the
+// resets. A notice in logged is skipped and each one is added, so a notice is
+// logged once, a fatal one by whoever stopped on it.
+func (w *worker) logFetchErrors(fetches kgo.Fetches, resetsOnly bool, logged map[*kgo.ErrDataLoss]bool) {
+	for _, fe := range fetches.Errors() {
+		dl, reset := errors.AsType[*kgo.ErrDataLoss](fe.Err)
+		switch {
+		case reset && logged[dl]:
+			continue
+		case reset:
+			logged[dl] = true
+		case resetsOnly:
+			continue // a cancelled poll's own error says nothing
+		}
 		w.cfg.Logger.Warn("offsetkeeper: fetch error", "topic", fe.Topic, "partition", fe.Partition, "err", fe.Err)
 	}
 }
@@ -447,11 +540,15 @@ func (w *worker) logFetchErrors(fetches kgo.Fetches) {
 // mechanisms.
 func (w *worker) newClient() (*kgo.Client, error) {
 	cfg := w.cfg
-	var opts []kgo.Opt
+	// Ours first, so a ClientOpts kgo.MinVersions replaces it and offsetCommitErr
+	// asks for v1 back; kgo has no per-request minimum or merge.
+	floor := &kversion.Versions{}
+	floor.SetMaxKeyVersion(int16(kmsg.OffsetCommit), 1)
+	opts := []kgo.Opt{kgo.MinVersions(floor)}
 	if cfg.Ordering == ByKey {
 		// Ours go first: a ClientOpts callback replaces ours, never the reverse, and
 		// our hook (WithHooks appends) runs before a caller's can see this client.
-		opts = []kgo.Opt{kgo.WithHooks(selectHook{w}), kgo.OnPartitionsAssigned(w.onAssigned), kgo.OnPartitionsRevoked(w.onRevoked), kgo.OnPartitionsLost(w.onLost)}
+		opts = append(opts, kgo.WithHooks(selectHook{w}), kgo.OnPartitionsAssigned(w.onAssigned), kgo.OnPartitionsRevoked(w.onRevoked), kgo.OnPartitionsLost(w.onLost))
 	}
 	opts = append(opts, cfg.ClientOpts...)
 	// These go last: later options win, so a ClientOpts value cannot turn
