@@ -304,7 +304,9 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     by name (v9 or lower negotiated, by the broker or your `MaxVersions`, or a
     topic without an id) can, if it was sent before the recreation was confirmed.
     [COMPATIBILITY.md](COMPATIBILITY.md) lists the negotiated version per tested
-    broker.
+    broker. If kgo first reports the recreation as a log reset (seen on Redpanda
+    with fetch sessions, which fetch the new log at the old offset), guarantee 19
+    applies instead: the partition is sealed and `Run` stops with an error.
     Proof: `TestStaleSnapshotCommitFenced`, `TestAckGateSuspendsCommit`,
     `TestLostCommitsNothing`, `TestNoRewindAfterRevoke`,
     `TestCommitSkipsEmptyMember`, `TestCommitTimeoutPopsNothing`,
