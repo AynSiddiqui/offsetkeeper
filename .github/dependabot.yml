@@ -11,6 +11,8 @@ updates:
     directory: /examples/otel
     schedule: {interval: weekly}
     commit-message: {prefix: build(deps)}
+    # One PR for the OpenTelemetry modules: separate PRs overlap and long titles fail the title check.
+    groups: {otel: {patterns: [go.opentelemetry.io/*]}}
     # kfake is an untagged module: Dependabot fails with "does not contain package pkg/kfake".
     ignore:
       - dependency-name: github.com/twmb/franz-go/pkg/kfake
