@@ -26,16 +26,15 @@ jobs:
         # minutes: the short ones took 2-65s on a local 12-thread machine.
         # long: runs only on workflow_dispatch and the weekly schedule, so a
         # PR touching docs/spec is not held for hours.
-        # NoFIFO and Streaming have never completed, so theirs are guesses:
-        # NoFIFO reached 25.6M distinct states in 10 local minutes with the
-        # queue still growing; Streaming is larger and gets close to the
-        # 360-minute limit of a hosted job. Lower both after a first green run.
+        # Three green hosted runs (2026-12-04 to 12-13) took about 32-48
+        # min for NoFIFO and 119-223 min for Streaming, too varied to lower
+        # its limit. A hosted job stops at 360 minutes.
         include:
           - {name: BrokenFence, cfg: BrokenFence, expect: NoOldOwnerRewind, minutes: 15}
           - {name: BrokenChain, cfg: BrokenChain, expect: SameKeyOneAtATimeInOffsetOrder, minutes: 10}
           - {name: ChainFixed, cfg: BrokenChain, expect: pass, minutes: 10, fix_chain: true}
           - {name: SilentRejoin, cfg: SilentRejoin, expect: CheckpointMonotonic, minutes: 15}
-          - {name: NoFIFO, cfg: NoFIFO, expect: pass, minutes: 240, long: true}
+          - {name: NoFIFO, cfg: NoFIFO, expect: pass, minutes: 100, long: true}
           - {name: Streaming, cfg: Streaming, expect: pass, minutes: 350, long: true}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
