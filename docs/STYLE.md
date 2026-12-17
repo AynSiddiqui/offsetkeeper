@@ -33,7 +33,7 @@ Source: [Google best practices: error handling](https://google.github.io/stylegu
 
 ## Context
 - `ctx context.Context` is the first parameter of every function that blocks or does I/O. Exception: `Close()` methods (such as `Publisher.Close`) do not take a context, matching standard Go `io.Closer` conventions.
-- Never store a context in a struct, never define a custom context type, never put `ctx` in an options struct.
+- Never store a context in a struct, never define a custom context type, never put `ctx` in an options struct. One exception: streaming `ByKey` keeps the context of its `Run`, of its commit requests and of each partition's ownership (`worker.ctx`, `worker.callCtx`, `part.ctx`). kgo's rebalance callbacks get kgo's context, not `Run`'s, and must end a partition's handlers, so the context has to be reachable from state. Each is cancelled by its owner on every path.
 - `context.Background()` appears only in `main`, in test helpers deriving bounded test contexts (such as `testCtx` using `context.WithTimeout`), and in cleanup that must outlive cancellation (use `context.WithoutCancel` plus a timeout).
 - Tests derive `ctx` with `context.WithTimeout`, never an unbounded one.
 

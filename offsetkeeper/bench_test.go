@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -155,6 +156,106 @@ func committed(ctx context.Context, b *testing.B, adm *kadm.Client, group, topic
 	return n
 }
 
+// sustainedRecords is the backlog of BenchmarkSustained: many poll batches, and
+// many partition windows.
+const sustainedRecords = 40000
+
+// BenchmarkSustained is the ByKey capacity gate: a backlog is produced while
+// every handler waits at a gate, then the gate opens and the time until the group
+// has committed all of it is measured. p4, 5ms handlers, uniform keys, 256 B,
+// MaxConcurrency 64. It sets no field v0.4 lacks, so that the same file measures
+// the baseline: PartitionWindow is its default, 1000. Run both with
+// -benchtime=1x -count=10, in matched pairs.
+func BenchmarkSustained(b *testing.B) {
+	const parts = 4
+	brokers := testenv.Brokers(b)
+	topic, group := testenv.Topic(b, brokers, parts), testenv.Group(b)
+	var gate atomic.Pointer[chan struct{}]
+	closed := make(chan struct{})
+	gate.Store(&closed)
+	cfg := offsetkeeper.Config{
+		Brokers: brokers, Group: group, Topics: []string{topic}, MaxAttempts: 3,
+		Ordering: offsetkeeper.ByKey, MaxConcurrency: 64,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Handler: func(ctx context.Context, r *kgo.Record) error {
+			if r.Key == nil { // the warm-up records
+				return nil
+			}
+			select {
+			case <-*gate.Load():
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			select {
+			case <-time.After(5 * time.Millisecond):
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), benchTimeout)
+	var runErr error
+	runDone := make(chan struct{})
+	go func() { runErr = offsetkeeper.Run(ctx, cfg); close(runDone) }()
+	b.Cleanup(func() {
+		cancel()
+		<-runDone
+		if runErr != nil {
+			b.Errorf("Run returned %v", runErr)
+		}
+	})
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RecordPartitioner(kgo.ManualPartitioner()))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(cl.Close)
+	adm := kadm.NewClient(cl)
+	var want int64
+	produce := func(rs []*kgo.Record) {
+		if err := cl.ProduceSync(ctx, rs...).FirstErr(); err != nil {
+			b.Fatal(err)
+		}
+		want += int64(len(rs))
+	}
+	wait := func() {
+		for committed(ctx, b, adm, group, topic) < want {
+			select {
+			case <-time.After(2 * time.Millisecond):
+			case <-runDone:
+				b.Fatalf("Run stopped early: %v", runErr)
+			case <-ctx.Done():
+				b.Fatalf("not all records committed within %s", benchTimeout)
+			}
+		}
+	}
+	rng := rand.New(rand.NewPCG(1, 2))
+	value := make([]byte, benchSize)
+	warm := make([]*kgo.Record, parts)
+	for i := range warm {
+		warm[i] = &kgo.Record{Topic: topic, Partition: int32(i), Value: value}
+	}
+	produce(warm)
+	wait() // the group join and assignment are not part of the measurement
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		b.StopTimer()
+		held := make(chan struct{})
+		gate.Store(&held)
+		rs := make([]*kgo.Record, sustainedRecords)
+		for i := range rs {
+			rs[i] = &kgo.Record{Topic: topic, Partition: int32(i) % parts, Key: fmt.Appendf(nil, "key-%d", rng.IntN(benchKeys)), Value: value}
+		}
+		produce(rs)
+		b.StartTimer()
+		close(held)
+		wait()
+	}
+	b.ReportMetric(float64(sustainedRecords*b.N)/b.Elapsed().Seconds(), "records/s")
+}
+
 const (
 	// barrierRate keeps every case below saturation, so latency shows blocking and
 	// not a backlog that only grows. 1ms handlers on one partition serially take
@@ -173,7 +274,9 @@ const (
 // barrierKeys with a fixed seed, and a key always goes to the same partition. In
 // load=stall one key's handler takes 100ms and all others 1ms; fast-* metrics
 // cover the other 63 keys in both loads, so control and stall compare like with
-// like. ns/op is the window length and means nothing. Use -benchtime=1x.
+// like. ByKey runs at the gate's MaxConcurrency 64 and PartitionWindow 1000, the
+// default, left unset so that this file also compiles against v0.4.
+// ns/op is the window length and means nothing. Use -benchtime=1x.
 func BenchmarkBarrier(b *testing.B) {
 	for _, parts := range []int32{1, 4} {
 		for _, load := range []struct {
@@ -222,6 +325,9 @@ func benchBarrier(b *testing.B, parts int32, slow time.Duration, ord offsetkeepe
 				return ctx.Err()
 			}
 		},
+	}
+	if ord == offsetkeeper.ByKey {
+		cfg.MaxConcurrency = 64
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), benchTimeout)
 	var runErr error
