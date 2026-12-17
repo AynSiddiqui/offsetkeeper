@@ -276,9 +276,9 @@ func TestStreamingKeyOrder(t *testing.T) {
 	g.await(t, "a2", "n2")
 	g.releaseAll()
 	eventually(t, "all settled", func() bool { return prefix(w, 0) == 6 })
-	if v := look(w, 0); v.lanes != 0 || v.active != 0 {
-		t.Errorf("view %+v after catch-up, want no lanes", v)
-	}
+	// A lane retires in next() only after its last record is published, so a
+	// settled prefix does not yet mean the lanes are gone.
+	eventually(t, "the lanes to retire", func() bool { v := look(w, 0); return v.lanes == 0 && v.active == 0 })
 }
 
 func TestWindowBound(t *testing.T) {
