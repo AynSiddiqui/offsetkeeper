@@ -269,6 +269,8 @@ func TestCommitSettledPrefix(t *testing.T) {
 	g.release("a0")
 	eventually(t, "a commit up to c0", func() bool { return l.committed(0) == 2 })
 	eventually(t, "the window to pop", func() bool { _, n := l.state(0); return n == 2 })
+	// The pop lands before OnCommit fires: wait for the event the check reads.
+	eventually(t, "the OnCommit event", func() bool { return len(l.commits()) >= 1 })
 	got := l.commits()
 	want := CommitEvent{Topic: l.topic, Partition: 0, Offset: 2, Records: 2, InFlight: 2}
 	if len(got) != 1 || got[0].Err != nil || got[0].GapWait <= 0 {
@@ -835,6 +837,8 @@ func TestCommitErrorRearms(t *testing.T) {
 	if d := time.Since(start); d < commitRetry {
 		t.Errorf("retried after %s, want the %s re-arm: a timely reply must not kick", d, commitRetry)
 	}
+	// The success event fires after the broker move: wait for it, then check the list.
+	eventually(t, "the success event", func() bool { got := l.commits(); return len(got) >= 2 && got[len(got)-1].Err == nil })
 	if got := l.commits(); seen.Load() < 2 || len(got) < 2 || !errors.Is(got[0].Err, kerr.RebalanceInProgress) || got[len(got)-1].Err != nil {
 		t.Errorf("%d requests, events %+v; want a failure then a success", seen.Load(), got)
 	}
@@ -965,11 +969,15 @@ func TestLateCommitSuccessPopsNothing(t *testing.T) {
 	if _, n := l.state(0); n != 1 || len(l.commits()) != 1 || l.committed(0) != 1 {
 		t.Fatalf("window %d, events %+v, committed %d; want the broker moved and nothing popped or reported", n, l.commits(), l.committed(0))
 	}
-	select {
-	case <-l.w.kick: // the late return wakes the committer
-	default:
-		t.Error("no kick after the late reply")
-	}
+	// The inflight drop lands before the wake is posted: wait for the kick itself.
+	eventually(t, "the kick after the late reply", func() bool {
+		select {
+		case <-l.w.kick: // the late return wakes the committer
+			return true
+		default:
+			return false
+		}
+	})
 	l.w.commitBackground()
 	if _, n := l.state(0); n != 0 {
 		t.Errorf("window %d after the retry, want it popped", n)
