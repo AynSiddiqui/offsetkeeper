@@ -66,9 +66,10 @@ cfg.Hooks.OnCommit = func(e offsetkeeper.CommitEvent) {
 }
 ```
 
-Hooks run inside the batch, so they must not block: count or store, export
-elsewhere. A growing `GapWait` means settled records are waiting behind a slow
-key. No commit happens while a batch is still running, so alert on consumer
+The work that fires a hook waits for it, so hooks must not block: count or
+store, export elsewhere. A growing `GapWait` means settled records are waiting
+behind a slow key. Nothing is committed past an unsettled record (and on the
+batch paths nothing at all while a batch is running), so alert on consumer
 group lag from the broker rather than on the absence of events. `Run` returns on
 a record it cannot settle and on a failed commit; run it under a supervisor that
 restarts it with a delay.
