@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -90,12 +91,19 @@ func TestTimelyRouteKeptLateRouteDropped(t *testing.T) {
 func TestOneRouteLateKicksOnce(t *testing.T) {
 	shortCommits(t, 500*time.Millisecond)
 	c, brokers, topic := faults(t, 2)
-	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{})
+	var settled atomic.Int64
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{
+		mut: func(c *Config) { c.Hooks.OnSettled = func(SettleEvent) { settled.Add(1) } },
+	})
 	l.assigned(2)
 	l.produce(0, "a0")
 	l.produce(1, "b0")
 	l.settled(0, 1, 1)
 	l.settled(1, 1, 1)
+	// OnSettled runs after each settle's wake, so once both have reported, the
+	// setup's three wakes (the assignment and the two settles) have all been
+	// posted; the cap-1 channel holds one token, which the drain below takes.
+	eventually(t, "the settles to report", func() bool { return settled.Load() == 2 })
 	l.w.mu.Lock()
 	l.w.parts[topicPart{topic, 1}].topicID = noID
 	l.w.mu.Unlock()
@@ -520,10 +528,17 @@ func waitingForMu(fn string) bool {
 func TestTimelyReplyBlockedByStateLock(t *testing.T) {
 	shortCommits(t, 750*time.Millisecond)
 	c, brokers, topic := faults(t, 1)
-	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{})
+	var settled atomic.Int64
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{
+		mut: func(c *Config) { c.Hooks.OnSettled = func(SettleEvent) { settled.Add(1) } },
+	})
 	l.assigned(1)
 	l.produce(0, "a0")
 	l.settled(0, 1, 1)
+	// OnSettled runs after the settle's wake, so once it has reported the
+	// setup's two wakes (the assignment and the settle) are all posted; the
+	// cap-1 channel holds one token, which the receive below takes.
+	eventually(t, "the settle to report", func() bool { return settled.Load() == 1 })
 	select {
 	case <-l.w.kick: // the settle's
 	default:
