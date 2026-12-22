@@ -277,19 +277,8 @@ func TestStreamingKeyOrder(t *testing.T) {
 	g.releaseAll()
 	eventually(t, "all settled", func() bool { return prefix(w, 0) == 6 })
 	// A lane retires in next() only after its last record is published, so a
-	// settled prefix does not yet mean the lanes are gone. On timeout, print
-	// the last view: it says which lanes stayed.
-	deadline := time.Now().Add(10 * time.Second)
-	var v view
-	for {
-		if v = look(w, 0); v.lanes == 0 && v.active == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the lanes to retire: view %+v, want 0 lanes and 0 active", v)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	// settled prefix does not yet mean the lanes are gone.
+	eventually(t, "the lanes to retire", func() bool { v := look(w, 0); return v.lanes == 0 && v.active == 0 })
 }
 
 func TestWindowBound(t *testing.T) {
