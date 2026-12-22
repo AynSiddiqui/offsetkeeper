@@ -13,6 +13,7 @@ import (
 	"github.com/AynSiddiqui/offsetkeeper/internal/testenv"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
 // TestEdgeDLQFourPartitions tests DLQ topic with 4 partitions:
@@ -424,6 +425,25 @@ func TestEdgeReplaySourceTopicDeleted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DeleteTopics failed: %v", err)
 	}
+
+	// DeleteTopics returns once the controller accepts; until the deletion is
+	// applied the replay's produce would still find srcTopic and succeed.
+	testenv.Eventually(t, 30*time.Second, func() bool {
+		wctx, wcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer wcancel()
+		req := kmsg.NewPtrMetadataRequest()
+		req.Topics = append(req.Topics, kmsg.MetadataRequestTopic{Topic: &srcTopic})
+		resp, err := cl.Request(wctx, req)
+		if err != nil {
+			return false
+		}
+		for _, rt := range resp.(*kmsg.MetadataResponse).Topics {
+			if rt.Topic != nil && *rt.Topic == srcTopic {
+				return rt.ErrorCode != 0
+			}
+		}
+		return false
+	}, "the deletion of "+srcTopic+" to be applied")
 
 	// Fast-failing client so produce to missing topic fails without retrying indefinitely
 	fastCl, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.UnknownTopicRetries(1))
