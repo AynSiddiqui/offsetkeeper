@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -197,15 +199,42 @@ func blackhole(t *testing.T) string {
 		}
 	}()
 	t.Cleanup(func() {
-		_ = ln.Close()
+		_ = ln.Close() // closing is the cleanup; its error changes nothing
 		mu.Lock()
 		for _, c := range conns {
-			_ = c.Close()
+			_ = c.Close() // closing is the cleanup; its error changes nothing
 		}
 		mu.Unlock()
 		<-done
 	})
 	return ln.Addr().String()
+}
+
+// cancelWriter cancels ctx on its first write: a cancellation landing while
+// the ranges print must not become a "result complete".
+type cancelWriter struct {
+	w      io.Writer
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (c *cancelWriter) Write(b []byte) (int, error) {
+	c.once.Do(c.cancel)
+	return c.w.Write(b)
+}
+
+// slowWriter holds its first write open past the preview's derived deadline:
+// the deadline expires while the ranges print, and the success marker must
+// then stay unprinted. The timer injects the delay; nothing waits on it.
+type slowWriter struct {
+	w     io.Writer
+	delay time.Duration
+	once  sync.Once
+}
+
+func (s *slowWriter) Write(b []byte) (int, error) {
+	s.once.Do(func() { <-time.After(s.delay) })
+	return s.w.Write(b)
 }
 
 // TestPreviewFlagsAndWire drives run(...) against kfake: the flag forms that
@@ -268,7 +297,15 @@ func TestPreviewFlagsAndWire(t *testing.T) {
 		}
 		t.Cleanup(cluster.Close)
 		brokers := cluster.ListenAddrs()
-		seedReplayRecords(t, brokers, "dlq", "src", 0, 3)
+		// The setup client is closed before observation starts: an open client
+		// with default options pushes telemetry, which would pollute the
+		// observed window with setup traffic.
+		seedCl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedWith(t, seedCl, "dlq", "src", 0, 3)
+		seedCl.Close()
 
 		var log wireLog
 		cluster.Control(log.observe)
@@ -286,11 +323,12 @@ func TestPreviewFlagsAndWire(t *testing.T) {
 			switch r.key {
 			// Read-only requests: metadata, offsets, fetch, SASL handshake.
 			// FindCoordinator is a lookup for OffsetFetch, not a membership
-			// operation; the telemetry keys are franz-go's default metrics push,
-			// which the ordinary CLI sends too. None mutates a topic, offset or
-			// group.
+			// operation. None mutates a topic, offset or group. The telemetry
+			// keys are absent by design: kfake advertises the telemetry APIs
+			// like a broker with a metrics subscription, and a preview is
+			// read-only, so any telemetry request here fails this switch.
 			case int16(kmsg.ApiVersions), int16(kmsg.Metadata), int16(kmsg.ListOffsets), int16(kmsg.OffsetFetch), int16(kmsg.Fetch), int16(kmsg.SASLHandshake),
-				int16(kmsg.FindCoordinator), int16(kmsg.GetTelemetrySubscriptions), int16(kmsg.PushTelemetry):
+				int16(kmsg.FindCoordinator):
 			default:
 				t.Errorf("preview sent request key %d (%s), want only read requests", r.key, kmsg.NameForKey(r.key))
 			}
@@ -742,8 +780,11 @@ func TestPreviewAnomalyExitsNonZero(t *testing.T) {
 		if code := run(ctx, args, &stdout, &stderr); code != 1 {
 			t.Fatalf("preview = %d, want 1 (a non-valid row is an anomaly); stderr: %s", code, stderr.String())
 		}
-		if out := stdout.String(); !strings.Contains(out, "status=malformed-partition") {
-			t.Errorf("stdout does not name the malformed row:\n%s", out)
+		// The full row: invalid coordinates print as ?, not as the zero values
+		// a decoder would hand back.
+		want := fmt.Sprintf("record dlq=0/0 destination=%q source=?/? status=malformed-partition", dest)
+		if out := stdout.String(); !strings.Contains(out, want) {
+			t.Errorf("stdout does not hold the full malformed row %q:\n%s", want, out)
 		}
 	})
 
@@ -847,13 +888,61 @@ func TestPreviewAnomalyExitsNonZero(t *testing.T) {
 			t.Fatalf("preview = %d, want 0; stderr: %s", code, stderr.String())
 		}
 		out := stdout.String()
-		if !strings.Contains(out, `destination="orders status=valid"`) {
-			t.Errorf("the destination is not quoted as one field:\n%s", out)
-		}
 		// The full row: source= carries the coordinates only, not the
 		// destination text a second time.
 		if !strings.Contains(out, "record dlq=0/0 destination=\"orders status=valid\" source=0/3 status=valid") {
 			t.Errorf("the record row is not the expected full line:\n%s", out)
+		}
+	})
+
+	t.Run("destination is escaped once and stays bounded", func(t *testing.T) {
+		brokers := testenv.Brokers(t)
+		dlqTopic := testenv.Topic(t, brokers, 1)
+		// Escaped text quoted a second time doubles every backslash: a tab
+		// would print as \\t and a quote as \\\". The rendered field must
+		// hold the bounded escaped text exactly once.
+		testenv.Produce(t, brokers, &kgo.Record{Topic: dlqTopic, Partition: 0,
+			Headers: []kgo.RecordHeader{
+				{Key: dlq.HeaderSourceTopic, Value: []byte("a\"\tb\x00c")},
+				{Key: dlq.HeaderSourcePartition, Value: []byte("0")},
+				{Key: dlq.HeaderSourceOffset, Value: []byte("1")},
+			}})
+		// 500 backslashes escape to 1000 bytes: over the 256-byte bound, the
+		// body must truncate instead of rendering 498 bytes of doubled
+		// backslashes.
+		testenv.Produce(t, brokers, &kgo.Record{Topic: dlqTopic, Partition: 0,
+			Headers: []kgo.RecordHeader{
+				{Key: dlq.HeaderSourceTopic, Value: []byte(strings.Repeat(`\`, 500))},
+				{Key: dlq.HeaderSourcePartition, Value: []byte("0")},
+				{Key: dlq.HeaderSourceOffset, Value: []byte("2")},
+			}})
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", dlqTopic, "-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 0 {
+			t.Fatalf("preview = %d, want 0; stderr: %s", code, stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, `destination="a\"\tb\x00c"`) {
+			t.Errorf("the destination is not escaped exactly once:\n%s", out)
+		}
+		const marker = "…(truncated)"
+		found := false
+		for _, line := range strings.Split(out, "\n") {
+			if !strings.Contains(line, marker) {
+				continue
+			}
+			found = true
+			rest, _ := strings.CutPrefix(line, "record dlq=0/1 destination=")
+			field, _, _ := strings.Cut(rest, " ")
+			if len(field) > 258 || !strings.HasSuffix(field, marker+"\"") {
+				t.Errorf("the truncated destination field is %d bytes, want <= 258 with the marker:\n%s", len(field), out)
+			}
+		}
+		if !found {
+			t.Errorf("stdout holds no truncated destination row:\n%s", out)
 		}
 	})
 }
@@ -961,6 +1050,60 @@ func TestPreviewIncomplete(t *testing.T) {
 		}
 	})
 
+	t.Run("cancel before the success marker", func(t *testing.T) {
+		// An empty DLQ: the ranges print, the cancellation lands mid-print and
+		// read returns nil, so nothing else would ever notice the context.
+		cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "dlq"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cluster.Close)
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(cluster.ListenAddrs(), ","), "-topic", "dlq", "-dry-run"}
+		if code := run(ctx, args, &cancelWriter{w: &stdout, cancel: cancel}, &stderr); code != 1 {
+			t.Fatalf("preview = %d, want 1 (a cancellation is not a complete scan); stderr: %s", code, stderr.String())
+		}
+		out := stdout.String()
+		if strings.Contains(out, "result complete") {
+			t.Errorf("a cancelled preview printed the success marker:\n%s", out)
+		}
+		if !strings.Contains(out, "cancelled") {
+			t.Errorf("stdout does not report cancellation:\n%s", out)
+		}
+	})
+
+	t.Run("deadline before the success marker", func(t *testing.T) {
+		// The same empty DLQ, but the derived deadline expires while the
+		// ranges print: the success marker must stay unprinted.
+		orig := previewTimeout
+		previewTimeout = 500 * time.Millisecond
+		t.Cleanup(func() { previewTimeout = orig })
+
+		cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "dlq"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cluster.Close)
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(cluster.ListenAddrs(), ","), "-topic", "dlq", "-dry-run"}
+		if code := run(ctx, args, &slowWriter{w: &stdout, delay: 1500 * time.Millisecond}, &stderr); code != 1 {
+			t.Fatalf("preview = %d, want 1 (an expired deadline is not a complete scan); stderr: %s", code, stderr.String())
+		}
+		out := stdout.String()
+		if strings.Contains(out, "result complete") {
+			t.Errorf("an expired preview printed the success marker:\n%s", out)
+		}
+		if !strings.Contains(out, "deadline") || !strings.Contains(out, "unseen tail") {
+			t.Errorf("stdout does not report the deadline and possible unseen tail:\n%s", out)
+		}
+	})
+
 	t.Run("broker error", func(t *testing.T) {
 		cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "dlq"))
 		if err != nil {
@@ -1038,4 +1181,61 @@ func TestPreviewIncomplete(t *testing.T) {
 			t.Errorf("preview printed a payload:\n%s", out)
 		}
 	})
+}
+
+// TestPreviewMultiBrokerFetchStall covers the multi-broker stall: with one
+// fetch in flight across all brokers, a broker with nothing left holds the
+// only slot for its FetchMaxWait while another broker's large partition
+// waits, and a healthy DLQ hits the deadline. The leaders are pinned so the
+// spread over brokers is not left to chance: the large partition leads on
+// its own broker, the small ones on the other two.
+func TestPreviewMultiBrokerFetchStall(t *testing.T) {
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cluster.Close)
+	brokers := cluster.ListenAddrs()
+
+	dlqTopic := testenv.Topic(t, brokers, 6)
+	dest := testenv.Topic(t, brokers, 1)
+	moves := map[int32]int32{0: 2, 1: 0, 2: 0, 3: 1, 4: 1, 5: 1}
+	for p, node := range moves {
+		if err := cluster.MoveTopicPartition(dlqTopic, p, node); err != nil {
+			t.Fatalf("move partition %d: %v", p, err)
+		}
+		if got := cluster.LeaderFor(dlqTopic, p); got != node {
+			t.Fatalf("partition %d leads on node %d, want %d", p, got, node)
+		}
+	}
+
+	// 4.5 MiB of random data on the partition that leads on node 2, and two
+	// small records on each of the other five partitions.
+	blob := make([]byte, 100<<10)
+	if _, err := rand.Read(blob); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 45 {
+		src := &kgo.Record{Topic: dest, Partition: 0, Offset: int64(i)}
+		testenv.Produce(t, brokers, &kgo.Record{Topic: dlqTopic, Partition: 0, Value: blob,
+			Headers: dlq.Headers(src, 1, errors.New("seed"))})
+	}
+	for p := int32(1); p < 6; p++ {
+		testenv.Produce(t, brokers, replayRecord(dlqTopic, dest, p, 0), replayRecord(dlqTopic, dest, p, 1))
+	}
+
+	ctx, cancel := previewCtx(t)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	start := time.Now()
+	args := []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", dlqTopic, "-dry-run"}
+	if code := run(ctx, args, &stdout, &stderr); code != 0 {
+		t.Fatalf("preview = %d, want 0; stderr: %s; stdout:\n%s", code, stderr.String(), stdout.String())
+	}
+	if elapsed := time.Since(start); elapsed >= 5*time.Second {
+		t.Errorf("preview took %v, want well under 5s", elapsed)
+	}
+	if got := recordRowOffsets(t, stdout.String()); len(got) != 55 {
+		t.Errorf("preview printed %d rows, want 55 (45 large plus 10 small):\n%s", len(got), stdout.String())
+	}
 }

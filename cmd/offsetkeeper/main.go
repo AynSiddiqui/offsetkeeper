@@ -381,11 +381,15 @@ func runDLQReplayPreview(ctx context.Context, brokers []string, topic string, co
 
 	// Preview-only client options: a Metadata v4+ floor (v4+ carries
 	// allow-auto-topic-creation, and franz-go never sets it, so a broker that
-	// offers only v3 fails instead of auto-creating), one bounded fetch at a
-	// time while polling, and no group. The same options apply to Ping.
+	// offers only v3 fails instead of auto-creating), a 1 MiB cap on every
+	// fetch, and no client metrics: a default client pushes telemetry to a
+	// broker advertising the subscription, and a preview promises read-only
+	// requests. Fetches stay concurrent: one in flight across all brokers lets
+	// an idle broker hold the only slot while others wait. The same options
+	// apply to Ping.
 	var minV kversion.Versions
 	minV.SetMaxKeyVersion(3, 4) // Metadata
-	connOpts = append(connOpts, kgo.MinVersions(&minV), kgo.FetchMaxBytes(1<<20), kgo.MaxConcurrentFetches(0))
+	connOpts = append(connOpts, kgo.MinVersions(&minV), kgo.FetchMaxBytes(1<<20), kgo.DisableClientMetrics())
 
 	out := &previewWriter{w: stdout}
 	anomaly := false
@@ -438,9 +442,10 @@ func runDLQReplayPreview(ctx context.Context, brokers []string, topic string, co
 			// carries the route topic, and repeating it here would repeat the
 			// header text a second time.
 			source := part + "/" + off
-			// The destination is header text in a space-separated line: %q keeps
-			// it from faking a field.
-			fmt.Fprintf(out, "record dlq=%d/%d destination=%q source=%s status=%s\n", row.Partition, row.Offset, dest, source, row.Status)
+			// The destination is bounded, already escaped text in a
+			// space-separated line: the literal quotes keep it one field, and
+			// %q would escape its backslashes a second time.
+			fmt.Fprintf(out, "record dlq=%d/%d destination=\"%s\" source=%s status=%s\n", row.Partition, row.Offset, dest, source, row.Status)
 			if row.Status == dlq.PreviewMissingRoute {
 				return errPreviewRoute
 			}
@@ -483,6 +488,14 @@ func previewFailure(ctx, pctx context.Context, out *previewWriter, err error, an
 		default:
 			fmt.Fprintln(stderr, "offsetkeeper: preview failed: check broker connectivity, ACLs and topic names")
 		}
+		return 1
+	case ctx.Err() != nil:
+		// The scan finished, but the context died while the ranges or rows
+		// were printing: the success marker must not print over it.
+		fmt.Fprintln(stdout, "result incomplete: cancelled")
+		return 1
+	case pctx.Err() != nil:
+		fmt.Fprintln(stdout, "result incomplete: deadline; unseen tail possible")
 		return 1
 	case anomaly:
 		fmt.Fprintln(stdout, "result incomplete: anomaly in the ranges or records above")
