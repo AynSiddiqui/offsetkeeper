@@ -322,6 +322,16 @@ func TestKeyedDLQConfirmedBeforeCommit(t *testing.T) {
 		cfg.ClientOpts = append(cfg.ClientOpts, kgo.WithHooks(log))
 		r := harness.Start(t, ctx, cfg)
 		r.Until(t, "source drained", func() bool { return e.Drained(t) })
+		// The broker checkpoint is visible before OnBrokerWrite logs the commit:
+		// wait for the commit event, then compare the two positions below.
+		testenv.Eventually(t, 10*time.Second, func() bool {
+			for _, ev := range log.snapshot() {
+				if ev == "commit" {
+					return true
+				}
+			}
+			return false
+		}, "the commit event")
 		ack, commit := -1, -1
 		for i, ev := range log.snapshot() {
 			switch {
@@ -675,6 +685,13 @@ func TestHookPanicDoesNotStopRun(t *testing.T) {
 	cfg.Logger = slog.New(slog.NewJSONHandler(logs, nil))
 	r := harness.Start(t, ctx, cfg)
 	r.Until(t, "source drained", func() bool { return e.Drained(t) })
+	// Settlement publication precedes OnSettled and the broker commit precedes
+	// OnCommit: wait for all three panic logs. r.Until fails at once if Run
+	// exits meanwhile, and the check below catches an exit during the wait.
+	r.Until(t, "the recovered panic logs", func() bool {
+		s := logs.String()
+		return strings.Contains(s, "settled hook") && strings.Contains(s, "retry hook") && strings.Contains(s, "commit hook")
+	})
 	if !r.Running() {
 		t.Fatalf("Run stopped: %v", r.Err)
 	}
