@@ -45,8 +45,8 @@ Streaming `ByKey` (from v0.5.0) commits by topic id when `OffsetCommit` v10 is n
 | Broker + version | Negotiated `OffsetCommit` | Evidence |
 |---|---|---|
 | Apache Kafka `4.4.0` | v10 | `TestCommitDoesNotCrossTopicRecreation` passes after the coordinator observes the new topic ID (single-broker local run) |
-| Redpanda `v26.2.7` | v8 | the same test skips because at least one broker offers OffsetCommit below v10 (local run; v8/v9 measured separately) |
-| Apache Kafka `3.9.2` | v9 | the same test skips because at least one broker offers OffsetCommit below v10 (local run; v8/v9 measured separately) |
+| Redpanda `v26.2.7` | v8 | the same test skips and reports that the group's coordinator offers v8 (local run) |
+| Apache Kafka `3.9.2` | v9 | the same test skips and reports that the group's coordinator offers v9 (local run) |
 
 **Below v10, a commit sent before `Run` has confirmed that a topic was deleted and recreated can move the recreated topic's committed offset.** A consumer that then starts from that offset skips the new topic's records below it. Confirmation takes a fetch error and a metadata answer, so it is not immediate. Once it is confirmed, `Run` starts no new commit for the topic until restarted; a commit by name that was already sent may still land. `kgo.MaxVersions` in `Config.ClientOpts` can lower the version on any broker, and a topic without an id is committed by name whatever the broker.
 

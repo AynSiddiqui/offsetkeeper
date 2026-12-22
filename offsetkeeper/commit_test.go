@@ -490,7 +490,8 @@ func TestStreamingStaticMembershipFenced(t *testing.T) {
 func TestCommitDoesNotCrossTopicRecreation(t *testing.T) {
 	brokers := testenv.Brokers(t)
 	topic, group := testenv.Topic(t, brokers, 1), testenv.Group(t)
-	l := consume(t, brokers, topic, group, liveOpts{})
+	answered := &commitResponder{}
+	l := consume(t, brokers, topic, group, liveOpts{opts: []kgo.Opt{kgo.WithHooks(answered)}})
 	l.assigned(1)
 	l.produce(0, "a0", "a1")
 	l.settled(0, 2, 2)
@@ -498,22 +499,29 @@ func TestCommitDoesNotCrossTopicRecreation(t *testing.T) {
 	oldID := req.Topics[0].TopicID
 	recreate(t, brokers, topic)
 	// The fence holds only once the coordinating broker has applied the
-	// recreation: until then it still resolves oldID and accepts the commit.
+	// recreation: until then it still resolves oldID and MAY accept the commit.
 	awaitCoordinatorApplied(t, brokers, group, topic, oldID)
 	v, err := l.land(req)
-	// Skip only on the coordinator's own capability, never another broker's:
-	// a mixed cluster fences at the coordinator, so a v10 coordinator runs the
-	// assertions even if a different broker offers v9. The version guard below
-	// still applies, so a request downgraded to name-based fails, not skips.
-	max := coordinatorOffsetCommitVersion(t, brokers, group)
-	if max < 10 {
-		t.Skipf("the coordinator of %s offers OffsetCommit v%d, so the commit negotiated v%d: commits go by name there (documented)", group, max, v)
+	// A v10-or-above response is itself proof the commit went by id, so the
+	// fence is always asserted there and never skipped. A below-v10 response
+	// may skip only once the broker that actually answered it is known: query
+	// that broker, and fail on a client downgrade or an unknown capability.
+	if v < 10 {
+		node, ok := answered.last()
+		if !ok {
+			t.Fatalf("the commit negotiated v%d, but no broker answered it on the client, so its capability is unknown", v)
+		}
+		max, err := maxOffsetCommitOn(l.w.cl, node)
+		if err != nil {
+			t.Fatalf("the broker that answered the commit (node %d) capability is unknown: %v", node, err)
+		}
+		if max < 10 {
+			t.Skipf("the broker that answered the commit (node %d) offers OffsetCommit v%d, so the commit negotiated v%d: commits go by name there (documented)", node, max, v)
+		}
+		t.Errorf("the broker that answered (node %d) offers OffsetCommit v%d but the commit negotiated v%d: a client downgrade must not skip the fence", node, max, v)
 	}
 	if oldID == noID {
 		t.Error("the commit carries no topic id, want the pre-recreation topic id")
-	}
-	if v < 10 {
-		t.Errorf("a coordinator offering OffsetCommit v%d negotiated v%d, want v10 or above", max, v)
 	}
 	if !errors.Is(err, kerr.UnknownTopicID) {
 		t.Errorf("a commit built before the recreation got %v, want UNKNOWN_TOPIC_ID", err)
@@ -523,33 +531,55 @@ func TestCommitDoesNotCrossTopicRecreation(t *testing.T) {
 	}
 }
 
-// coordinatorOffsetCommitVersion returns the maximum OffsetCommit version the
-// broker that coordinates group offers, read from that coordinator's own
-// ApiVersions entry. The id fence applies at the coordinator, so another
-// broker's version says nothing: a mixed cluster with a v10 coordinator runs
-// the fence assertions even if a different broker offers v9.
-func coordinatorOffsetCommitVersion(t *testing.T, brokers []string, group string) int16 {
-	t.Helper()
-	adm, ctx := admin(t, brokers)
-	coord := adm.FindGroupCoordinators(ctx, group)[group]
-	if coord.Err != nil {
-		t.Fatalf("find the coordinator of %s: %v", group, coord.Err)
+// commitResponder records the node of the broker that last answered an
+// OffsetCommit on its client. kgo fires OnBrokerRead before the response is
+// decoded and dispatched on the same goroutine, so once land returns, the last
+// OffsetCommit read is that commit's own answer.
+type commitResponder struct {
+	mu   sync.Mutex
+	node int32
+	seen bool
+}
+
+func (h *commitResponder) OnBrokerRead(meta kgo.BrokerMetadata, key int16, _ int, _, _ time.Duration, err error) {
+	if key == int16(kmsg.OffsetCommit) && err == nil {
+		h.mu.Lock()
+		h.node, h.seen = meta.NodeID, true
+		h.mu.Unlock()
 	}
-	all, err := adm.ApiVersions(ctx)
+}
+
+// last returns the node that last answered an OffsetCommit, false if none did.
+func (h *commitResponder) last() (int32, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.node, h.seen
+}
+
+// maxOffsetCommitOn asks the broker on node for its maximum OffsetCommit
+// version. An error means the capability is unknown: the test must fail, never
+// skip, on an unknown capability.
+func maxOffsetCommitOn(cl *kgo.Client, node int32) (int16, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req := kmsg.NewPtrApiVersionsRequest()
+	// Kafka 4.x answers an ApiVersions request without a software name or
+	// version with INVALID_REQUEST and no keys, so set both as kadm does.
+	req.ClientSoftwareName = "offsetkeeper-test"
+	req.ClientSoftwareVersion = "0.0.0"
+	resp, err := req.RequestWith(ctx, cl.Broker(int(node)))
 	if err != nil {
-		t.Fatalf("ApiVersions: %v", err)
+		return 0, fmt.Errorf("ask node %d for its ApiVersions: %w", node, err)
 	}
-	for _, b := range all {
-		if b.NodeID == coord.NodeID {
-			v, ok := b.KeyMaxVersion(int16(kmsg.OffsetCommit))
-			if !ok {
-				t.Fatalf("the coordinator of %s (node %d) does not list OffsetCommit", group, coord.NodeID)
-			}
-			return v
+	if e := kerr.ErrorForCode(resp.ErrorCode); e != nil {
+		return 0, fmt.Errorf("node %d ApiVersions error: %w", node, e)
+	}
+	for _, a := range resp.ApiKeys {
+		if a.ApiKey == int16(kmsg.OffsetCommit) {
+			return a.MaxVersion, nil
 		}
 	}
-	t.Fatalf("the coordinator of %s (node %d) is missing from the ApiVersions response", group, coord.NodeID)
-	return 0
+	return 0, fmt.Errorf("node %d does not list OffsetCommit", node)
 }
 
 // awaitCoordinatorApplied waits until the broker that coordinates group has

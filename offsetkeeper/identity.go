@@ -11,8 +11,11 @@ import (
 )
 
 // Topic identity, streaming ByKey. A part commits under the topic id its records
-// were fetched with, so a commit at OffsetCommit v10 cannot move the offsets of
-// a topic recreated under the same name. kgo never adopts the new id, so such a
+// were fetched with, so a commit at OffsetCommit v10 carries the id of the topic
+// as fetched: once the group's coordinator has applied a recreation, the tested
+// broker rejects that stale id, while one that has not may still accept the
+// commit, and whether it can move the recreated topic's offsets is not
+// established (CONTRACT.md guarantee 17). kgo never adopts the new id, so such a
 // topic is stopped until Run restarts.
 
 var noID [16]byte
