@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kfake"
@@ -238,6 +239,7 @@ func TestPreviewFlagsAndWire(t *testing.T) {
 			{"with partition only", []string{"-dry-run", "-partition", "0"}, ""},
 			{"with offset only", []string{"-dry-run", "-offset", "1"}, ""},
 			{"explicit minus one", []string{"-dry-run", "-partition", "-1", "-offset", "-1"}, ""},
+			{"bad sasl mechanism", []string{"-dry-run", "-sasl-mechanism", "bogus"}, "bogus"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -649,6 +651,204 @@ func TestPreviewFrozenParity(t *testing.T) {
 			if toks[i] != wantTokens[i] {
 				t.Errorf("replayed token %d = %s, want %s", i, toks[i], wantTokens[i])
 			}
+		}
+	})
+}
+
+// TestDryRunAfterBulkReplay is the healthy caught-up path end to end: a
+// bulk replay advances the checkpoint to End, and the next -dry-run of that
+// fully replayed DLQ must exit 0, not report a past-end anomaly.
+func TestDryRunAfterBulkReplay(t *testing.T) {
+	brokers := testenv.Brokers(t)
+	dlqTopic := testenv.Topic(t, brokers, 1)
+	dest := testenv.Topic(t, brokers, 1)
+	seedReplayRecords(t, brokers, dlqTopic, dest, 0, 2)
+
+	ctx, cancel := previewCtx(t)
+	defer cancel()
+	b := strings.Join(brokers, ",")
+	var stdout, stderr bytes.Buffer
+	args := []string{"dlq", "replay", "-brokers", b, "-topic", dlqTopic}
+	if code := run(ctx, args, &stdout, &stderr); code != 0 {
+		t.Fatalf("bulk replay = %d, want 0; stderr: %s", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	args = append(args, "-dry-run")
+	if code := run(ctx, args, &stdout, &stderr); code != 0 {
+		t.Fatalf("dry-run after a full replay = %d, want 0; stderr: %s; stdout:\n%s", code, stderr.String(), stdout.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "result complete") {
+		t.Errorf("stdout does not report a complete scan:\n%s", out)
+	}
+	if strings.Contains(out, "past-end") {
+		t.Errorf("a caught-up checkpoint is not past-end:\n%s", out)
+	}
+}
+
+// TestPreviewEscape checks the bounded display escape: the escaped text stays
+// within 256 bytes and valid UTF-8, and the cut never splits a rune or a
+// backslash escape. Removing the truncation or cutting at a fixed byte offset
+// fails here.
+func TestPreviewEscape(t *testing.T) {
+	const marker = "…(truncated)"
+	if got := previewEscape("orders"); got != "orders" {
+		t.Errorf("previewEscape(short) = %q, want it unchanged", got)
+	}
+
+	// Multi-byte text: a byte cut would split a rune.
+	long := "a" + strings.Repeat("é", 200) // 401 bytes of input
+	got := previewEscape(long)
+	if len(got) > 256 || !utf8.ValidString(got) || !strings.HasSuffix(got, marker) {
+		t.Errorf("previewEscape(%d-byte input) = %d bytes, valid UTF-8 %v, marker suffix %v", len(long), len(got), utf8.ValidString(got), strings.HasSuffix(got, marker))
+	}
+
+	// An escape is a backslash plus up to five more bytes: a cut may land
+	// inside one. With only 'a' and U+200B input, the body must be exactly
+	// whole 'a's and whole \u200b escapes.
+	esc := strings.Repeat("a", 100) + strings.Repeat("\u200b", 40)
+	got = previewEscape(esc)
+	body := strings.TrimSuffix(got, marker)
+	want := strings.Count(body, "a") + 6*strings.Count(body, `\u200b`)
+	if len(got) > 256 || !utf8.ValidString(got) || !strings.HasSuffix(got, marker) || len(body) != want {
+		t.Errorf("previewEscape(escape input) = %d bytes, valid UTF-8 %v, body %q holds %d escape bytes, want %d", len(got), utf8.ValidString(got), body, len(body), want)
+	}
+}
+
+// TestPreviewAnomalyExitsNonZero covers the acceptance behaviour the review
+// found untested: a non-valid row, an inconsistent range and a past-end
+// checkpoint each exit 1, and the destination is quoted so header text cannot
+// fake a field.
+func TestPreviewAnomalyExitsNonZero(t *testing.T) {
+	t.Run("non-valid row", func(t *testing.T) {
+		brokers := testenv.Brokers(t)
+		dlqTopic := testenv.Topic(t, brokers, 1)
+		dest := testenv.Topic(t, brokers, 1)
+		// A record whose partition coordinate is malformed: the row is not
+		// valid, the scan goes on past it, and the run must not exit 0.
+		testenv.Produce(t, brokers, &kgo.Record{Topic: dlqTopic, Partition: 0,
+			Headers: []kgo.RecordHeader{
+				{Key: dlq.HeaderSourceTopic, Value: []byte(dest)},
+				{Key: dlq.HeaderSourcePartition, Value: []byte("abc")},
+				{Key: dlq.HeaderSourceOffset, Value: []byte("3")},
+			}})
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", dlqTopic, "-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 1 {
+			t.Fatalf("preview = %d, want 1 (a non-valid row is an anomaly); stderr: %s", code, stderr.String())
+		}
+		if out := stdout.String(); !strings.Contains(out, "status=malformed-partition") {
+			t.Errorf("stdout does not name the malformed row:\n%s", out)
+		}
+	})
+
+	t.Run("inconsistent range", func(t *testing.T) {
+		cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "dlq", "src"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cluster.Close)
+		brokers := cluster.ListenAddrs()
+		seedReplayRecords(t, brokers, "dlq", "src", 0, 1)
+		// The group's checkpoint answers a partition that start and end do not
+		// know (what a real broker shows after the topic is recreated with
+		// fewer partitions): an inconsistent observation. Injected on the wire
+		// because kfake refuses a commit for a partition the topic does not
+		// have. OffsetFetch v10 identifies topics by ID, so the response
+		// carries the topic's real ID.
+		admin, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(admin.Close)
+		ctx0, cancel0 := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel0()
+		topics, err := kadm.NewClient(admin).ListTopics(ctx0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tid := topics["dlq"].ID
+		cluster.ControlKey(int16(kmsg.OffsetFetch), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			cluster.KeepControl()
+			resp := req.ResponseKind().(*kmsg.OffsetFetchResponse)
+			g := kmsg.NewOffsetFetchResponseGroup()
+			g.Group = "offsetkeeper-replay.dlq"
+			tp := kmsg.NewOffsetFetchResponseGroupTopic()
+			tp.Topic = "dlq"
+			tp.TopicID = tid
+			p := kmsg.NewOffsetFetchResponseGroupTopicPartition()
+			p.Partition = 7
+			p.Offset = 3
+			tp.Partitions = append(tp.Partitions, p)
+			g.Topics = append(g.Topics, tp)
+			resp.Groups = append(resp.Groups, g)
+			return resp, nil, true
+		})
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", "dlq", "-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 1 {
+			t.Fatalf("preview = %d, want 1 (an inconsistent range is an anomaly); stderr: %s; stdout:\n%s", code, stderr.String(), stdout.String())
+		}
+		if out := stdout.String(); !strings.Contains(out, "inconsistent") {
+			t.Errorf("stdout does not report the inconsistent range:\n%s", out)
+		}
+	})
+
+	t.Run("past-end prints an empty range", func(t *testing.T) {
+		brokers := testenv.Brokers(t)
+		dlqTopic := testenv.Topic(t, brokers, 1)
+		dest := testenv.Topic(t, brokers, 1)
+		seedReplayRecords(t, brokers, dlqTopic, dest, 0, 2)
+		// A checkpoint past the end selects nothing and is an anomaly; its
+		// effective range prints empty at From, never reversed.
+		commitDLQ(t, brokers, "offsetkeeper-replay."+dlqTopic, dlqTopic, 0, 5)
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", dlqTopic, "-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 1 {
+			t.Fatalf("preview = %d, want 1 (past-end is an anomaly); stderr: %s", code, stderr.String())
+		}
+		row := tableRow(t, stdout.String(), 0)
+		want := []string{"0", "0", "5", "2", "[5,5)", "past-end"}
+		for i := range want {
+			if row[i] != want[i] {
+				t.Errorf("table row field %d = %q, want %q (row: %v)", i, row[i], want[i], row)
+			}
+		}
+	})
+
+	t.Run("destination is quoted", func(t *testing.T) {
+		brokers := testenv.Brokers(t)
+		dlqTopic := testenv.Topic(t, brokers, 1)
+		// A destination with spaces and an equals sign must stay one quoted
+		// field, not fake the status column.
+		testenv.Produce(t, brokers, &kgo.Record{Topic: dlqTopic, Partition: 0,
+			Headers: []kgo.RecordHeader{
+				{Key: dlq.HeaderSourceTopic, Value: []byte("orders status=valid")},
+				{Key: dlq.HeaderSourcePartition, Value: []byte("0")},
+				{Key: dlq.HeaderSourceOffset, Value: []byte("3")},
+			}})
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", dlqTopic, "-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 0 {
+			t.Fatalf("preview = %d, want 0; stderr: %s", code, stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, `destination="orders status=valid"`) {
+			t.Errorf("the destination is not quoted as one field:\n%s", out)
 		}
 	})
 }

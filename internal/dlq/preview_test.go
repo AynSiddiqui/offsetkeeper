@@ -82,9 +82,11 @@ func TestPreviewRanges(t *testing.T) {
 				want: []PreviewRange{{Partition: 0, Start: 4, End: 6, Saved: 2, HasSaved: true, From: 4, Status: PreviewRetentionPast}},
 			},
 			{
+				// A checkpoint at End is caught up, not an anomaly: only a saved
+				// offset past End is.
 				name: "checkpoint at end",
 				rr:   replayRanges{start: map[int32]int64{0: 0}, end: map[int32]int64{0: 3}, saved: map[int32]int64{0: 3}, from: map[int32]int64{0: 3}},
-				want: []PreviewRange{{Partition: 0, Start: 0, End: 3, Saved: 3, HasSaved: true, From: 3, Status: PreviewPastEnd}},
+				want: []PreviewRange{{Partition: 0, Start: 0, End: 3, Saved: 3, HasSaved: true, From: 3, Status: PreviewResume}},
 			},
 			{
 				name: "checkpoint past end",
@@ -225,7 +227,7 @@ func TestPreviewRanges(t *testing.T) {
 		ctx, cancel := testCtx(t)
 		defer cancel()
 		produceSeq(t, brokers, topic, 0, &kgo.Record{Value: []byte("a")}, &kgo.Record{Value: []byte("b")})
-		// A checkpoint at or past the end selects nothing, and is an anomaly.
+		// A checkpoint past the end selects nothing, and is an anomaly.
 		commitTo(t, cl, "offsetkeeper-replay."+topic, topic, 0, 5)
 
 		ranges, rows, err := previewCapture(t, ctx, cl, topic)

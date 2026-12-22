@@ -237,7 +237,7 @@ func runDLQList(ctx context.Context, args []string, stdout, stderr io.Writer) in
 
 func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := initFlagSet("dlq replay", "offsetkeeper dlq replay -brokers <brokers> -topic <topic> [-partition <partition> -offset <offset>] [-dry-run] "+connUsage+"\n\n"+
-		"-dry-run previews a bulk replay without publishing, committing or joining anything. It accepts only the bare -dry-run or -dry-run=true, once, and rejects -partition and -offset with it. It prints the per-partition ranges and the records the replay would publish; a completed scan with no anomaly exits 0, anything else is incomplete and exits 1.", stderr)
+		"-dry-run previews a bulk replay without publishing, committing or joining anything. It accepts only the bare -dry-run or -dry-run=true, once, and rejects -partition and -offset with it. It prints the per-partition ranges and the records the replay would publish; a completed scan with no anomaly exits 0, anything else is incomplete and exits 1, and a usage error exits 2.", stderr)
 	brokers := fs.String("brokers", "", "comma-separated Kafka broker addresses (required)")
 	topic := fs.String("topic", "", "DLQ topic name (required)")
 	conn := addConnFlags(fs)
@@ -289,9 +289,10 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		if dry.seen {
 			// Fixed diagnostic: a connection-flag error may quote a file path
-			// or an environment variable name.
-			fmt.Fprintln(stderr, "offsetkeeper: preview: the connection flags were rejected; check -tls and -sasl")
-			return 1
+			// or an environment variable name. A rejected connection flag is a
+			// usage error: exit 2, as without -dry-run.
+			fmt.Fprintln(stderr, "offsetkeeper: preview: the connection flags were rejected; check -tls, -tls-ca, -tls-cert, -tls-key, -tls-server-name, -sasl-mechanism, -sasl-user, -sasl-password-file and -sasl-allow-plaintext")
+			return 2
 		}
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		fs.Usage()
@@ -350,19 +351,24 @@ func (p *previewWriter) Write(b []byte) (int, error) {
 }
 
 // previewEscape escapes record-derived text for one row and bounds the escaped
-// text at 256 bytes with an explicit truncation marker. It never splits a
-// backslash escape in two.
+// text at 256 bytes with an explicit truncation marker. When the escaped text
+// overflows, it walks the input rune by rune and stops before the limit, so
+// neither a rune nor a backslash escape is ever split.
 func previewEscape(s string) string {
 	const marker = "…(truncated)"
-	e := escape(s)
-	if len(e) <= 256 {
+	if e := escape(s); len(e) <= 256 {
 		return e
 	}
-	cut := 256 - len(marker)
-	for cut > 0 && e[cut-1] == '\\' {
-		cut--
+	lim := 256 - len(marker)
+	var b strings.Builder
+	for _, r := range s {
+		q := escape(string(r))
+		if b.Len()+len(q) > lim {
+			break
+		}
+		b.WriteString(q)
 	}
-	return e[:cut] + marker
+	return b.String() + marker
 }
 
 // runDLQReplayPreview is dlq replay -dry-run: a read-only bulk preview. It
@@ -404,7 +410,14 @@ func runDLQReplayPreview(ctx context.Context, brokers []string, topic string, co
 				if r.Status == dlq.PreviewPastEnd || r.Status == dlq.PreviewInconsistent {
 					anomaly = true
 				}
-				fmt.Fprintf(out, "%d\t%d\t%s\t%d\t[%d,%d)\t%s\n", r.Partition, r.Start, saved, r.End, r.From, r.End, r.Status)
+				// An observation with no readable span (past-end, end below
+				// start) prints the empty range at From, never a reversed
+				// [From, End).
+				effEnd := r.End
+				if effEnd < r.From {
+					effEnd = r.From
+				}
+				fmt.Fprintf(out, "%d\t%d\t%s\t%d\t[%d,%d)\t%s\n", r.Partition, r.Start, saved, r.End, r.From, effEnd, r.Status)
 			}
 			return out.err
 		},
@@ -425,7 +438,9 @@ func runDLQReplayPreview(ctx context.Context, brokers []string, topic string, co
 			if row.Destination != "" {
 				source = dest + "/" + part + "/" + off
 			}
-			fmt.Fprintf(out, "record dlq=%d/%d destination=%s source=%s status=%s\n", row.Partition, row.Offset, dest, source, row.Status)
+			// The destination is header text in a space-separated line: %q keeps
+			// it from faking a field.
+			fmt.Fprintf(out, "record dlq=%d/%d destination=%q source=%s status=%s\n", row.Partition, row.Offset, dest, source, row.Status)
 			if row.Status == dlq.PreviewMissingRoute {
 				return errPreviewRoute
 			}

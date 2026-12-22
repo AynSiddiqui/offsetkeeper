@@ -12,8 +12,8 @@ import (
 // Range statuses of a [PreviewRange]: where the replay group's checkpoint sits
 // relative to the partition's retained range.
 const (
-	// PreviewResume is a checkpoint inside [Start, End): the replay resumes
-	// there.
+	// PreviewResume is a checkpoint within [Start, End], or at End where the
+	// replay is caught up with nothing left: it resumes there.
 	PreviewResume = "resume"
 	// PreviewUnset is no checkpoint: first use, expiry, or an offset the broker
 	// refused to report. It is not proof of either.
@@ -21,8 +21,9 @@ const (
 	// PreviewRetentionPast is a checkpoint below Start: retention deleted the
 	// records the checkpoint points at, and the replay starts at Start.
 	PreviewRetentionPast = "retention-past-checkpoint"
-	// PreviewPastEnd is a checkpoint at or past End: the replay selects nothing,
-	// which is an anomaly worth an operator's attention.
+	// PreviewPastEnd is a checkpoint past End: the replay selects nothing,
+	// which is an anomaly worth an operator's attention. A checkpoint at End
+	// is caught up (PreviewResume), not past-end.
 	PreviewPastEnd = "past-end"
 	// PreviewInconsistent is a partition whose start, end or checkpoint disagree
 	// about its existence or bounds: the observation is incomplete.
@@ -79,16 +80,13 @@ type PreviewRow struct {
 // inconsistent observations, not silent omissions.
 func previewRanges(rr replayRanges) []PreviewRange {
 	parts := make([]int32, 0, len(rr.start)+len(rr.end)+len(rr.saved))
-	seen := map[int32]bool{}
 	for _, m := range []map[int32]int64{rr.start, rr.end, rr.saved} {
 		for p := range m {
-			if !seen[p] {
-				seen[p] = true
-				parts = append(parts, p)
-			}
+			parts = append(parts, p)
 		}
 	}
 	slices.Sort(parts)
+	parts = slices.Compact(parts)
 
 	ranges := make([]PreviewRange, 0, len(parts))
 	for _, p := range parts {
@@ -103,17 +101,20 @@ func previewRanges(rr replayRanges) []PreviewRange {
 		// where the partition is not in start at all. One source, so a mutant
 		// of the range selection cannot leave the printed range behind.
 		pr.From = rr.from[p]
+		pr.Start, pr.End = s, e
 		switch {
 		case !sok || !eok || e < s:
-			pr.Start, pr.End, pr.Status = s, e, PreviewInconsistent
+			pr.Status = PreviewInconsistent
 		case !pr.HasSaved:
-			pr.Start, pr.End, pr.Status = s, e, PreviewUnset
+			pr.Status = PreviewUnset
 		case pr.Saved < s:
-			pr.Start, pr.End, pr.Status = s, e, PreviewRetentionPast
-		case pr.Saved >= e:
-			pr.Start, pr.End, pr.Status = s, e, PreviewPastEnd
+			pr.Status = PreviewRetentionPast
+		case pr.Saved > e:
+			// Equal-end is caught up, not past-end: only a saved offset beyond
+			// End is.
+			pr.Status = PreviewPastEnd
 		default:
-			pr.Start, pr.End, pr.Status = s, e, PreviewResume
+			pr.Status = PreviewResume
 		}
 		ranges = append(ranges, pr)
 	}

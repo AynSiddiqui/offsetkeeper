@@ -103,8 +103,7 @@ cluster, Apache Kafka and Redpanda.
    changing anything: it sends no Produce, OffsetCommit, CreateTopics or group
    membership request, and every Metadata request uses v4 or above with
    auto-creation disabled, so the preview neither creates a missing topic nor
-   joins the replay group; an OffsetFetch below the floor fails the run instead.
-   The preview shares its range selection with `ReplayAll` (effective start is
+   joins the replay group. The preview shares its range selection with `ReplayAll` (effective start is
    `max(start, saved)`) and is advisory, not a reservation: it prints each
    partition's start, saved, end and effective range with an anomaly status
    (`first-or-expired-or-unavailable`, `retention-past-checkpoint`, `past-end`,
@@ -113,7 +112,9 @@ cluster, Apache Kafka and Redpanda.
    deadline and a 10,000-row cap bound the scan; a cap, deadline, cancellation,
    past-end checkpoint, inconsistent observation, missing route or any anomaly
    exits non-zero and is labelled incomplete, and a completed scan with no
-   anomaly exits 0. The flag accepts only the bare `-dry-run` or
+   anomaly exits 0; a usage error exits 2. Only a checkpoint past End is
+   past-end: one at End is caught up, and a fully replayed DLQ previews clean
+   and exits 0. The flag accepts only the bare `-dry-run` or
    `-dry-run=true`, once, and rejects `-partition`/`-offset` with it before any
    connection.
 
