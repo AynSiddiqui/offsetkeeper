@@ -395,6 +395,19 @@ func runDLQReplayPreview(ctx context.Context, brokers []string, topic string, co
 	anomaly := false
 	rows := 0
 
+	// ctxDone reports the scan's context once it is done: the callbacks stop
+	// at the next range or row instead of printing over a dead context. Many
+	// individually finite slow writes can otherwise outwait the deadline.
+	ctxDone := func() error {
+		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case pctx.Err() != nil:
+			return pctx.Err()
+		}
+		return nil
+	}
+
 	cl, err := newClient(pctx, brokers, connOpts)
 	if err != nil {
 		return previewFailure(ctx, pctx, out, err, anomaly, rows, stdout, stderr)
@@ -403,10 +416,16 @@ func runDLQReplayPreview(ctx context.Context, brokers []string, topic string, co
 
 	err = dlq.Preview(pctx, cl, topic,
 		func(ranges []dlq.PreviewRange) error {
+			if err := ctxDone(); err != nil {
+				return err
+			}
 			fmt.Fprintln(out, "ADVISORY: preview only, not a reservation: records, offsets, retention and topic identity can drift before a real replay")
 			fmt.Fprintln(out, "ADVISORY: replay appends via the producer partitioner, reaches subscribed groups and may apply stale or duplicate events; fix the handler and choose a duplicate policy first")
 			fmt.Fprintln(out, "partition\tstart\tsaved\tend\teffective\tstatus")
 			for _, r := range ranges {
+				if err := ctxDone(); err != nil {
+					return err
+				}
 				saved := "unset"
 				if r.HasSaved {
 					saved = strconv.FormatInt(r.Saved, 10)
@@ -426,6 +445,9 @@ func runDLQReplayPreview(ctx context.Context, brokers []string, topic string, co
 			return out.err
 		},
 		func(row dlq.PreviewRow) error {
+			if err := ctxDone(); err != nil {
+				return err
+			}
 			rows++
 			if row.Status != dlq.PreviewValid {
 				anomaly = true

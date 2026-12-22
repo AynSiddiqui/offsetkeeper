@@ -223,6 +223,22 @@ func (c *cancelWriter) Write(b []byte) (int, error) {
 	return c.w.Write(b)
 }
 
+// cancelRowWriter cancels ctx when it prints the first record row: the rest
+// of the already-fetched batch must not print after the context ends.
+type cancelRowWriter struct {
+	w      io.Writer
+	cancel context.CancelFunc
+	seen   bool
+}
+
+func (c *cancelRowWriter) Write(b []byte) (int, error) {
+	if !c.seen && bytes.Contains(b, []byte("record dlq=")) {
+		c.seen = true
+		c.cancel()
+	}
+	return c.w.Write(b)
+}
+
 // slowWriter holds its first write open past the preview's derived deadline:
 // the deadline expires while the ranges print, and the success marker must
 // then stay unprinted. The timer injects the delay; nothing waits on it.
@@ -1101,6 +1117,34 @@ func TestPreviewIncomplete(t *testing.T) {
 		}
 		if !strings.Contains(out, "deadline") || !strings.Contains(out, "unseen tail") {
 			t.Errorf("stdout does not report the deadline and possible unseen tail:\n%s", out)
+		}
+	})
+
+	t.Run("cancel inside a fetched batch", func(t *testing.T) {
+		// Five records in one fetched batch: cancelling while the first row
+		// prints must suppress the rows already fetched, not print them over
+		// the dead context.
+		cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "dlq", "src"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cluster.Close)
+		brokers := cluster.ListenAddrs()
+		seedReplayRecords(t, brokers, "dlq", "src", 0, 5)
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", "dlq", "-dry-run"}
+		if code := run(ctx, args, &cancelRowWriter{w: &stdout, cancel: cancel}, &stderr); code != 1 {
+			t.Fatalf("preview = %d, want 1 (a cancellation is not a complete scan); stderr: %s", code, stderr.String())
+		}
+		out := stdout.String()
+		if got := recordRowOffsets(t, out); len(got) != 1 {
+			t.Errorf("cancellation on the first row printed %d record rows, want the scan to stop at the next one:\n%s", len(got), out)
+		}
+		if !strings.Contains(out, "result incomplete: cancelled") {
+			t.Errorf("stdout does not report cancellation:\n%s", out)
 		}
 	})
 

@@ -113,10 +113,11 @@ cluster, Apache Kafka and Redpanda.
    deadline and a 10,000-row cap bound the scan; a cap, deadline, cancellation,
    past-end checkpoint, inconsistent observation, missing route or any other
    anomaly exits 1 and is labelled incomplete, as does any runtime failure; a
-   completed scan with no anomaly exits 0; a usage error exits 2. Only
-   `past-end` and `inconsistent` are anomalies: `resume`,
-   `first-or-expired-or-unavailable` and `retention-past-checkpoint` are
-   informational statuses. Only a checkpoint past End is
+   completed scan with no anomaly exits 0; a usage error exits 2. Of the range
+   statuses, only `past-end` and `inconsistent` are anomalies:
+   `resume`, `first-or-expired-or-unavailable` and `retention-past-checkpoint`
+   are informational; a record row with a malformed coordinate is also an
+   anomaly and exits 1. Only a checkpoint past End is
    past-end: one at End is caught up, and a fully replayed DLQ previews clean
    and exits 0. The flag accepts only the bare `-dry-run` or
    `-dry-run=true`, once, and rejects `-partition`/`-offset` with it before any
