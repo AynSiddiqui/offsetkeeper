@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -16,10 +17,37 @@ import (
 
 	"github.com/AynSiddiqui/offsetkeeper/internal/dlq"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kversion"
 )
 
 // pingTimeout bounds the initial broker reachability probe; var so tests can shorten it.
 var pingTimeout = 15 * time.Second
+
+// previewTimeout bounds one -dry-run preview: connection and scan together.
+// var so tests can shorten it.
+var previewTimeout = 30 * time.Second
+
+// previewRowCap bounds the rows one -dry-run preview prints. Reaching it makes
+// the result incomplete, even when the cap happens to coincide with the last
+// row: the preview cannot tell. var so tests can shorten it.
+var previewRowCap = 10_000
+
+// dryRun is -dry-run: a bool flag that accepts only the bare form or
+// -dry-run=true, and only once. The value is not echoed on rejection: it may
+// be a misplaced password.
+type dryRun struct{ seen bool }
+
+func (d *dryRun) String() string { return "true" }
+
+func (d *dryRun) IsBoolFlag() bool { return true }
+
+func (d *dryRun) Set(v string) error {
+	if d.seen || v != "true" {
+		return errors.New("value for -dry-run: only the bare flag or -dry-run=true is accepted, at most once")
+	}
+	d.seen = true
+	return nil
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -208,12 +236,15 @@ func runDLQList(ctx context.Context, args []string, stdout, stderr io.Writer) in
 }
 
 func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	fs := initFlagSet("dlq replay", "offsetkeeper dlq replay -brokers <brokers> -topic <topic> [-partition <partition> -offset <offset>] "+connUsage, stderr)
+	fs := initFlagSet("dlq replay", "offsetkeeper dlq replay -brokers <brokers> -topic <topic> [-partition <partition> -offset <offset>] [-dry-run] "+connUsage+"\n\n"+
+		"-dry-run previews a bulk replay without publishing, committing or joining anything. It accepts only the bare -dry-run or -dry-run=true, once, and rejects -partition and -offset with it. It prints the per-partition ranges and the records the replay would publish; a completed scan with no anomaly exits 0, anything else is incomplete and exits 1.", stderr)
 	brokers := fs.String("brokers", "", "comma-separated Kafka broker addresses (required)")
 	topic := fs.String("topic", "", "DLQ topic name (required)")
 	conn := addConnFlags(fs)
 	partition := fs.Int("partition", -1, "partition of the DLQ record to replay (must be given with -offset)")
 	offset := fs.Int64("offset", -1, "offset of the DLQ record to replay (must be given with -partition)")
+	var dry dryRun
+	fs.Var(&dry, "dry-run", "preview a bulk replay, read-only: accepts only -dry-run or -dry-run=true, once; bulk only")
 	if !parseFlags(fs, args) {
 		return 2
 	}
@@ -231,6 +262,11 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			offsetSet = true
 		}
 	})
+	if dry.seen && (partitionSet || offsetSet) {
+		fmt.Fprintln(stderr, "error: -dry-run previews bulk replay only: drop -partition and -offset")
+		fs.Usage()
+		return 2
+	}
 	if partitionSet != offsetSet {
 		fmt.Fprintln(stderr, "error: -partition and -offset must be given together")
 		fs.Usage()
@@ -251,11 +287,21 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	connOpts, secret, err := conn.options(fs, stderr)
 	stderr = redact(stderr, secret)
 	if err != nil {
+		if dry.seen {
+			// Fixed diagnostic: a connection-flag error may quote a file path
+			// or an environment variable name.
+			fmt.Fprintln(stderr, "offsetkeeper: preview: the connection flags were rejected; check -tls and -sasl")
+			return 1
+		}
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		fs.Usage()
 		return 2
 	}
 	withSASL := secret != ""
+
+	if dry.seen {
+		return runDLQReplayPreview(ctx, brokerList, *topic, connOpts, stdout, stderr)
+	}
 
 	cl, err := newClient(ctx, brokerList, connOpts)
 	if err != nil {
@@ -275,6 +321,164 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return fail(stderr, err, withSASL)
 	}
 	return printReplayed(stdout, stderr, n)
+}
+
+// errPreviewCap stops the scan when the row cap is reached; the result is
+// incomplete even if the cap coincided with the last row.
+var errPreviewCap = errors.New("preview row cap reached")
+
+// errPreviewRoute stops the scan at a record with no source route: the only
+// route check replay performs, and replay stops there.
+var errPreviewRoute = errors.New("preview missing route")
+
+// previewWriter remembers the first write error so the preview can report a
+// fixed diagnostic and exit 1 even when the final marker cannot be written.
+type previewWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (p *previewWriter) Write(b []byte) (int, error) {
+	if p.err != nil {
+		return 0, p.err
+	}
+	n, err := p.w.Write(b)
+	if err != nil && p.err == nil {
+		p.err = err
+	}
+	return n, err
+}
+
+// previewEscape escapes record-derived text for one row and bounds the escaped
+// text at 256 bytes with an explicit truncation marker. It never splits a
+// backslash escape in two.
+func previewEscape(s string) string {
+	const marker = "…(truncated)"
+	e := escape(s)
+	if len(e) <= 256 {
+		return e
+	}
+	cut := 256 - len(marker)
+	for cut > 0 && e[cut-1] == '\\' {
+		cut--
+	}
+	return e[:cut] + marker
+}
+
+// runDLQReplayPreview is dlq replay -dry-run: a read-only bulk preview. It
+// never produces, commits, creates topics or joins a group, and prints only
+// fixed diagnostics: raw broker, write and record errors stay off both streams.
+func runDLQReplayPreview(ctx context.Context, brokers []string, topic string, connOpts []kgo.Opt, stdout, stderr io.Writer) int {
+	// The deadline covers connection and scan together.
+	pctx, cancel := context.WithTimeout(ctx, previewTimeout)
+	defer cancel()
+
+	// Preview-only client options: a Metadata v4+ floor (v4+ carries
+	// allow-auto-topic-creation, and franz-go never sets it, so a broker that
+	// offers only v3 fails instead of auto-creating), one bounded fetch at a
+	// time while polling, and no group. The same options apply to Ping.
+	var minV kversion.Versions
+	minV.SetMaxKeyVersion(3, 4) // Metadata
+	connOpts = append(connOpts, kgo.MinVersions(&minV), kgo.FetchMaxBytes(1<<20), kgo.MaxConcurrentFetches(0))
+
+	out := &previewWriter{w: stdout}
+	anomaly := false
+	rows := 0
+
+	cl, err := newClient(pctx, brokers, connOpts)
+	if err != nil {
+		return previewFailure(ctx, pctx, out, err, anomaly, rows, stdout, stderr)
+	}
+	defer cl.Close()
+
+	err = dlq.Preview(pctx, cl, topic,
+		func(ranges []dlq.PreviewRange) error {
+			fmt.Fprintln(out, "ADVISORY: preview only, not a reservation: records, offsets, retention and topic identity can drift before a real replay")
+			fmt.Fprintln(out, "ADVISORY: replay appends via the producer partitioner, reaches subscribed groups and may apply stale or duplicate events; fix the handler and choose a duplicate policy first")
+			fmt.Fprintln(out, "partition\tstart\tsaved\tend\teffective\tstatus")
+			for _, r := range ranges {
+				saved := "unset"
+				if r.HasSaved {
+					saved = strconv.FormatInt(r.Saved, 10)
+				}
+				if r.Status == dlq.PreviewPastEnd || r.Status == dlq.PreviewInconsistent {
+					anomaly = true
+				}
+				fmt.Fprintf(out, "%d\t%d\t%s\t%d\t[%d,%d)\t%s\n", r.Partition, r.Start, saved, r.End, r.From, r.End, r.Status)
+			}
+			return out.err
+		},
+		func(row dlq.PreviewRow) error {
+			rows++
+			if row.Status != dlq.PreviewValid {
+				anomaly = true
+			}
+			dest := previewEscape(row.Destination)
+			part, off := "?", "?"
+			if row.Status == dlq.PreviewValid || strings.HasSuffix(row.Status, "-offset") {
+				part = strconv.FormatInt(int64(row.SourcePartition), 10)
+			}
+			if row.Status == dlq.PreviewValid {
+				off = strconv.FormatInt(row.SourceOffset, 10)
+			}
+			source := "?/?/?"
+			if row.Destination != "" {
+				source = dest + "/" + part + "/" + off
+			}
+			fmt.Fprintf(out, "record dlq=%d/%d destination=%s source=%s status=%s\n", row.Partition, row.Offset, dest, source, row.Status)
+			if row.Status == dlq.PreviewMissingRoute {
+				return errPreviewRoute
+			}
+			if out.err != nil {
+				return out.err
+			}
+			// The cap makes the result incomplete even when the cap happens to
+			// coincide with the last row: the preview cannot tell.
+			if rows >= previewRowCap {
+				return errPreviewCap
+			}
+			return nil
+		})
+
+	return previewFailure(ctx, pctx, out, err, anomaly, rows, stdout, stderr)
+}
+
+// previewFailure maps a preview outcome to its exit code and fixed message:
+// 0 only on a completed scan with no anomaly, 1 on everything else. It never
+// prints err itself: raw errors may quote broker text or record content.
+func previewFailure(ctx, pctx context.Context, out *previewWriter, err error, anomaly bool, rows int, stdout, stderr io.Writer) int {
+	switch {
+	case out.err != nil:
+		fmt.Fprintln(stderr, "offsetkeeper: preview could not write its output")
+		return 1
+	case errors.Is(err, errPreviewCap):
+		fmt.Fprintf(stdout, "result incomplete: row cap of %d reached\n", previewRowCap)
+		return 1
+	case errors.Is(err, errPreviewRoute):
+		fmt.Fprintln(stdout, "result incomplete: a record has no source route; replay stops there")
+		return 1
+	case err != nil:
+		// The parent context decides between cancellation and the preview's own
+		// deadline; a deadline may have missed an unseen tail.
+		switch {
+		case ctx.Err() != nil:
+			fmt.Fprintln(stdout, "result incomplete: cancelled")
+		case pctx.Err() != nil:
+			fmt.Fprintln(stdout, "result incomplete: deadline; unseen tail possible")
+		default:
+			fmt.Fprintln(stderr, "offsetkeeper: preview failed: check broker connectivity, ACLs and topic names")
+		}
+		return 1
+	case anomaly:
+		fmt.Fprintln(stdout, "result incomplete: anomaly in the ranges or records above")
+		return 1
+	default:
+		if _, werr := fmt.Fprintf(stdout, "result complete: %d record(s) previewed; advisory only\n", rows); werr != nil {
+			fmt.Fprintln(stderr, "offsetkeeper: preview could not write its output")
+			return 1
+		}
+		return 0
+	}
 }
 
 // fail prints a runtime error and returns its exit code. With SASL, text the

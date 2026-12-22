@@ -97,9 +97,32 @@ cluster, Apache Kafka and Redpanda.
    later `ReplayAll` replays the same record again if it is still uncheckpointed
    and retained. If a DLQ topic contains an invisible terminal marker (e.g. from
    transactional writers), list or replay waits for a visible record or
-   cancellation (Ctrl-C). Proof: `TestDLQWriteConfirmedBeforeSourceCommit`,
+   cancellation (Ctrl-C).
+
+   `offsetkeeper dlq replay -dry-run` previews that bulk replay without
+   changing anything: it sends no Produce, OffsetCommit, CreateTopics or group
+   membership request, and every Metadata request uses v4 or above with
+   auto-creation disabled, so the preview neither creates a missing topic nor
+   joins the replay group; an OffsetFetch below the floor fails the run instead.
+   The preview shares its range selection with `ReplayAll` (effective start is
+   `max(start, saved)`) and is advisory, not a reservation: it prints each
+   partition's start, saved, end and effective range with an anomaly status
+   (`first-or-expired-or-unavailable`, `retention-past-checkpoint`, `past-end`,
+   `inconsistent`), then the records the replay would publish with their
+   decoded route, never payloads, keys or raw broker errors. A 30-second
+   deadline and a 10,000-row cap bound the scan; a cap, deadline, cancellation,
+   past-end checkpoint, inconsistent observation, missing route or any anomaly
+   exits non-zero and is labelled incomplete, and a completed scan with no
+   anomaly exits 0. The flag accepts only the bare `-dry-run` or
+   `-dry-run=true`, once, and rejects `-partition`/`-offset` with it before any
+   connection.
+
+   Proof: `TestDLQWriteConfirmedBeforeSourceCommit`,
    `TestReplayedRecordIsProcessedOnceMore`, `TestDLQNamesOriginalSource`,
    `TestDLQErrorHeaderCapped`, `TestDLQDuplicatedWhenCommitIsLost` (kfake only).
+   Preview proof: `TestPreviewRanges`, `TestPreviewDecodeAgreement`,
+   `TestPreviewUncertainty`, `TestPreviewIncomplete`, `TestPreviewFrozenParity`,
+   `TestPreviewFlagsAndWire`, `TestPreviewMetadataFloor`.
    A stop between the DLQ ack and the source commit writes the dead letter again
    on redelivery.
 8. **Publish.** `Publisher.Publish` returns nil only after the broker has

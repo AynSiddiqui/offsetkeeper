@@ -1,0 +1,836 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kfake"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
+	"github.com/twmb/franz-go/pkg/kversion"
+	"github.com/twmb/franz-go/pkg/sasl/plain"
+
+	"github.com/AynSiddiqui/offsetkeeper/internal/dlq"
+	"github.com/AynSiddiqui/offsetkeeper/internal/testenv"
+)
+
+// wireLog observes the requests kfake handles so a test can assert what the
+// CLI put on the wire. It records and never intercepts: returning not-handled
+// lets the cluster answer normally.
+type wireLog struct {
+	mu   sync.Mutex
+	reqs []wireReq
+}
+
+type wireReq struct {
+	key        int16
+	version    int16
+	autoCreate bool  // Metadata: the allow-auto-topic-creation field
+	maxBytes   int32 // Fetch: the max_bytes field
+}
+
+func (w *wireLog) observe(req kmsg.Request) (kmsg.Response, error, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	r := wireReq{key: req.Key(), version: req.GetVersion()}
+	switch v := req.(type) {
+	case *kmsg.MetadataRequest:
+		r.autoCreate = v.AllowAutoTopicCreation
+	case *kmsg.FetchRequest:
+		r.maxBytes = v.MaxBytes
+	}
+	w.reqs = append(w.reqs, r)
+	return nil, nil, false
+}
+
+func (w *wireLog) reset() {
+	w.mu.Lock()
+	w.reqs = nil
+	w.mu.Unlock()
+}
+
+func (w *wireLog) snapshot() []wireReq {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]wireReq(nil), w.reqs...)
+}
+
+// replayRecord builds the i-th DLQ record for partition p of dlqTopic: it
+// routes to dest and carries an x-tok user header with its DLQ coordinates;
+// replay keeps x-tok (it strips only offsetkeeper.* headers). Producing the
+// records one at a time makes their offsets 0..n-1, so the test knows them.
+func replayRecord(dlqTopic, dest string, p int32, i int) *kgo.Record {
+	src := &kgo.Record{Topic: dest, Partition: 0, Offset: int64(i)}
+	return &kgo.Record{
+		Topic: dlqTopic, Partition: p,
+		Headers: append(dlq.Headers(src, 1, errors.New("seed")), kgo.RecordHeader{Key: "x-tok", Value: []byte(fmt.Sprintf("%d/%d", p, i))}),
+	}
+}
+
+func seedReplayRecords(t *testing.T, brokers []string, dlqTopic, dest string, p int32, n int) {
+	t.Helper()
+	for i := range n {
+		testenv.Produce(t, brokers, replayRecord(dlqTopic, dest, p, i))
+	}
+}
+
+// seedWith produces n records through cl, for clusters whose bootstrap clients
+// (testenv) cannot authenticate.
+func seedWith(t *testing.T, cl *kgo.Client, dlqTopic, dest string, p int32, n int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for i := range n {
+		if err := cl.ProduceSync(ctx, replayRecord(dlqTopic, dest, p, i)).FirstErr(); err != nil {
+			t.Fatalf("produce record %d: %v", i, err)
+		}
+	}
+}
+
+func commitDLQ(t *testing.T, brokers []string, group, topic string, p int32, at int64) {
+	t.Helper()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cl.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cm := kadm.Offsets{}
+	cm.AddOffset(topic, p, at, -1)
+	resp, err := kadm.NewClient(cl).CommitOffsets(ctx, group, cm)
+	if err == nil {
+		err = resp.Error()
+	}
+	if err != nil {
+		t.Fatalf("commit %s/%d at %d: %v", topic, p, at, err)
+	}
+}
+
+func deleteTo(t *testing.T, brokers []string, topic string, p int32, at int64) {
+	t.Helper()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cl.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	resp, err := kadm.NewClient(cl).DeleteRecords(ctx, kadm.Offsets{topic: {p: kadm.Offset{At: at}}})
+	if err == nil {
+		err = resp.Error()
+	}
+	if err != nil {
+		t.Fatalf("delete %s/%d to %d: %v", topic, p, at, err)
+	}
+}
+
+// recordRowOffsets returns the DLQ offsets of the "record" rows, in order.
+func recordRowOffsets(t *testing.T, out string) []int64 {
+	t.Helper()
+	var offs []int64
+	for _, line := range strings.Split(out, "\n") {
+		rest, ok := strings.CutPrefix(line, "record dlq=")
+		if !ok {
+			continue
+		}
+		_, o, _ := strings.Cut(rest, "/")
+		n, err := strconv.ParseInt(strings.Fields(o)[0], 10, 64)
+		if err != nil {
+			t.Fatalf("record row %q: %v", line, err)
+		}
+		offs = append(offs, n)
+	}
+	return offs
+}
+
+// tableRow returns the tab-separated table row of partition, header included
+// in the count check.
+func tableRow(t *testing.T, out string, partition int32) []string {
+	t.Helper()
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Split(line, "\t")
+		if len(f) == 6 && f[0] == strconv.Itoa(int(partition)) {
+			return f
+		}
+	}
+	t.Fatalf("no table row for partition %d in:\n%s", partition, out)
+	return nil
+}
+
+func previewCtx(t *testing.T) (context.Context, context.CancelFunc) {
+	t.Helper()
+	return context.WithTimeout(context.Background(), 30*time.Second)
+}
+
+// blackhole listens and holds connections open without ever answering: a
+// client waiting on it can only end by deadline or cancellation.
+func blackhole(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var conns []net.Conn
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		ln.Close()
+		mu.Lock()
+		for _, c := range conns {
+			c.Close()
+		}
+		mu.Unlock()
+		<-done
+	})
+	return ln.Addr().String()
+}
+
+// TestPreviewFlagsAndWire drives run(...) against kfake: the flag forms that
+// must fail before any connection, the read-only wire a preview may use, the
+// state it must leave alone, and a live positive control.
+func TestPreviewFlagsAndWire(t *testing.T) {
+	t.Run("usage errors", func(t *testing.T) {
+		cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "dlq"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cluster.Close)
+		var log wireLog
+		cluster.Control(log.observe)
+		brokers := strings.Join(cluster.ListenAddrs(), ",")
+
+		cases := []struct {
+			name   string
+			args   []string
+			noEcho string // a value that must not appear on stderr
+		}{
+			{"false value", []string{"-dry-run=false"}, `"false"`},
+			{"zero value", []string{"-dry-run=0"}, `"0"`},
+			{"f value", []string{"-dry-run=f"}, `"f"`},
+			{"bare repeat", []string{"-dry-run", "-dry-run"}, ""},
+			{"true then false", []string{"-dry-run=true", "-dry-run=false"}, `"false"`},
+			{"true twice", []string{"-dry-run=true", "-dry-run=true"}, ""},
+			{"false positional", []string{"-dry-run", "false"}, "false"},
+			{"positional", []string{"-dry-run", "extra"}, "extra"},
+			{"with partition and offset", []string{"-dry-run", "-partition", "0", "-offset", "1"}, ""},
+			{"with partition only", []string{"-dry-run", "-partition", "0"}, ""},
+			{"with offset only", []string{"-dry-run", "-offset", "1"}, ""},
+			{"explicit minus one", []string{"-dry-run", "-partition", "-1", "-offset", "-1"}, ""},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				log.reset()
+				args := append([]string{"dlq", "replay", "-brokers", brokers, "-topic", "dlq"}, tc.args...)
+				ctx, cancel := previewCtx(t)
+				defer cancel()
+				var stdout, stderr bytes.Buffer
+				if code := run(ctx, args, &stdout, &stderr); code != 2 {
+					t.Fatalf("run(%v) = %d, want 2; stderr: %s", tc.args, code, stderr.String())
+				}
+				if n := len(log.snapshot()); n != 0 {
+					t.Errorf("usage error observed %d requests, want 0 before any connection", n)
+				}
+				if tc.noEcho != "" && strings.Contains(stderr.String(), tc.noEcho) {
+					t.Errorf("stderr echoes %s: %s", tc.noEcho, stderr.String())
+				}
+			})
+		}
+	})
+
+	t.Run("preview wire is read-only", func(t *testing.T) {
+		cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "dlq", "src"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cluster.Close)
+		brokers := cluster.ListenAddrs()
+		seedReplayRecords(t, brokers, "dlq", "src", 0, 3)
+
+		var log wireLog
+		cluster.Control(log.observe)
+		log.reset() // setup traffic is not observed traffic
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", "dlq", "-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 0 {
+			t.Fatalf("run(%v) = %d, want 0; stderr: %s", args, code, stderr.String())
+		}
+		reqs := log.snapshot()
+		meta, fetch := 0, 0
+		for _, r := range reqs {
+			switch r.key {
+			// Read-only requests: metadata, offsets, fetch, SASL handshake.
+			// FindCoordinator is a lookup for OffsetFetch, not a membership
+			// operation; the telemetry keys are franz-go's default metrics push,
+			// which the ordinary CLI sends too. None mutates a topic, offset or
+			// group.
+			case int16(kmsg.ApiVersions), int16(kmsg.Metadata), int16(kmsg.ListOffsets), int16(kmsg.OffsetFetch), int16(kmsg.Fetch), int16(kmsg.SASLHandshake),
+				int16(kmsg.FindCoordinator), int16(kmsg.GetTelemetrySubscriptions), int16(kmsg.PushTelemetry):
+			default:
+				t.Errorf("preview sent request key %d (%s), want only read requests", r.key, kmsg.NameForKey(r.key))
+			}
+			if r.key == int16(kmsg.Metadata) {
+				meta++
+				if r.version < 4 {
+					t.Errorf("Metadata v%d, want v4 or above (the floor)", r.version)
+				}
+				if r.autoCreate {
+					t.Error("Metadata allow-auto-topic-creation is set, want false")
+				}
+			}
+			if r.key == int16(kmsg.Fetch) {
+				fetch++
+				if r.maxBytes <= 0 || r.maxBytes > 1<<20 {
+					t.Errorf("Fetch max_bytes = %d, want within (0, 1 MiB]", r.maxBytes)
+				}
+			}
+		}
+		if meta == 0 || fetch == 0 {
+			t.Errorf("observed %d Metadata and %d Fetch requests, want both", meta, fetch)
+		}
+		if got := testenv.Records(t, brokers, "src"); len(got) != 0 {
+			t.Errorf("destination holds %d records after preview, want 0", len(got))
+		}
+		if got := testenv.Committed(t, brokers, "offsetkeeper-replay.dlq", "dlq"); len(got) != 0 {
+			t.Errorf("replay group committed %v after preview, want nothing", got)
+		}
+		if got := recordRowOffsets(t, stdout.String()); len(got) != 3 {
+			t.Errorf("preview printed %d record rows, want 3:\n%s", len(got), stdout.String())
+		}
+	})
+
+	t.Run("missing topic is not created", func(t *testing.T) {
+		cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "dlq"), kfake.AllowAutoTopicCreation())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cluster.Close)
+		brokers := strings.Join(cluster.ListenAddrs(), ",")
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", brokers, "-topic", "ghost", "-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 1 {
+			t.Fatalf("run(%v) = %d, want 1; stderr: %s", args, code, stderr.String())
+		}
+		cl, err := kgo.NewClient(kgo.SeedBrokers(cluster.ListenAddrs()...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cl.Close)
+		topics, err := kadm.NewClient(cl).ListTopics(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := topics["ghost"]; ok {
+			t.Error("preview created the missing topic ghost")
+		}
+	})
+
+	t.Run("live replay positive control", func(t *testing.T) {
+		cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "dlq", "src"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cluster.Close)
+		brokers := cluster.ListenAddrs()
+		seedReplayRecords(t, brokers, "dlq", "src", 0, 2)
+
+		var log wireLog
+		cluster.Control(log.observe)
+		log.reset()
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", "dlq"}
+		if code := run(ctx, args, &stdout, &stderr); code != 0 {
+			t.Fatalf("run(%v) = %d, want 0; stderr: %s", args, code, stderr.String())
+		}
+		produced := 0
+		for _, r := range log.snapshot() {
+			if r.key == int16(kmsg.Produce) {
+				produced++
+			}
+		}
+		if produced == 0 {
+			t.Error("live replay produced nothing, want at least one Produce")
+		}
+		if got := testenv.Committed(t, brokers, "offsetkeeper-replay.dlq", "dlq"); got[0] != 2 {
+			t.Errorf("replay checkpoint = %v, want partition 0 at 2", got)
+		}
+		var toks []string
+		for _, r := range testenv.Records(t, brokers, "src") {
+			for _, h := range r.Headers {
+				if h.Key == "x-tok" {
+					toks = append(toks, string(h.Value))
+				}
+			}
+		}
+		if len(toks) != 2 || toks[0] != "0/0" || toks[1] != "0/1" {
+			t.Errorf("replayed tokens = %v, want [0/0 0/1]", toks)
+		}
+	})
+
+	t.Run("authenticated read-only principal", func(t *testing.T) {
+		// A principal that may read topics and fetch group offsets, and may
+		// not write: the preview must still complete. Seeding uses a separate
+		// superuser, because the read-only principal may not produce. ACL
+		// filtering beyond this principal remains broker-specific and unverified.
+		acls := []kfake.ACL{
+			{Resource: kmsg.ACLResourceTypeTopic, Pattern: kmsg.ACLResourcePatternTypePrefixed, Operation: kmsg.ACLOperationRead, Allow: true},
+			{Resource: kmsg.ACLResourceTypeTopic, Pattern: kmsg.ACLResourcePatternTypePrefixed, Operation: kmsg.ACLOperationDescribe, Allow: true},
+			{Resource: kmsg.ACLResourceTypeGroup, Pattern: kmsg.ACLResourcePatternTypePrefixed, Operation: kmsg.ACLOperationRead, Allow: true},
+			{Resource: kmsg.ACLResourceTypeGroup, Pattern: kmsg.ACLResourcePatternTypePrefixed, Operation: kmsg.ACLOperationDescribe, Allow: true},
+		}
+		cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.EnableSASL(), kfake.EnableACLs(),
+			kfake.Superuser("PLAIN", "admin", "admin-pass"),
+			kfake.User("PLAIN", "ro", "ro-pass", acls...), kfake.SeedTopics(1, "dlq", "src"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cluster.Close)
+		brokers := cluster.ListenAddrs()
+		admin, err := kgo.NewClient(kgo.SeedBrokers(brokers...),
+			kgo.SASL(plain.Auth{User: "admin", Pass: "admin-pass"}.AsMechanism()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(admin.Close)
+		seedWith(t, admin, "dlq", "src", 0, 1)
+		t.Setenv(passwordEnv, "ro-pass")
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", "dlq",
+			"-sasl-mechanism", "plain", "-sasl-user", "ro", "-sasl-allow-plaintext", "-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 0 {
+			t.Fatalf("read-only principal preview = %d, want 0; stderr: %s", code, stderr.String())
+		}
+	})
+
+	t.Run("denied principal and wrong password", func(t *testing.T) {
+		cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.EnableSASL(), kfake.EnableACLs(),
+			kfake.User("PLAIN", "ro", "ro-pass"), kfake.SeedTopics(1, "dlq"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cluster.Close)
+		brokers := strings.Join(cluster.ListenAddrs(), ",")
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		for name, tc := range map[string]struct {
+			user, pass string
+		}{
+			// No ACLs: every read the preview needs is denied.
+			"denied": {"ro", "ro-pass"},
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Setenv(passwordEnv, tc.pass)
+				var stdout, stderr bytes.Buffer
+				args := []string{"dlq", "replay", "-brokers", brokers, "-topic", "dlq",
+					"-sasl-mechanism", "plain", "-sasl-user", tc.user, "-sasl-allow-plaintext", "-dry-run"}
+				if code := run(ctx, args, &stdout, &stderr); code != 1 {
+					t.Fatalf("run(%v) = %d, want 1; stderr: %s", args, code, stderr.String())
+				}
+				if strings.Contains(stderr.String(), tc.pass) {
+					t.Errorf("stderr echoes the password: %s", stderr.String())
+				}
+			})
+		}
+
+		// Wrong password for a known superuser: rejected, nothing echoed.
+		t.Run("wrong password", func(t *testing.T) {
+			t.Setenv(passwordEnv, "wrong-pass")
+			var stdout, stderr bytes.Buffer
+			args := []string{"dlq", "replay", "-brokers", brokers, "-topic", "dlq",
+				"-sasl-mechanism", "plain", "-sasl-user", "ro", "-sasl-allow-plaintext", "-dry-run"}
+			if code := run(ctx, args, &stdout, &stderr); code != 1 {
+				t.Fatalf("run(%v) = %d, want 1; stderr: %s", args, code, stderr.String())
+			}
+			if strings.Contains(stderr.String(), "wrong-pass") || strings.Contains(stderr.String(), "ro-pass") {
+				t.Errorf("stderr echoes a password: %s", stderr.String())
+			}
+		})
+	})
+}
+
+// TestPreviewMetadataFloor runs the CLI against a kfake that advertises
+// Metadata max v3 with auto-creation enabled: the Metadata floor must refuse
+// the connection instead of downgrading, and the missing topic must stay
+// absent. Dropping the floor fails this through v3 traffic and topic creation.
+func TestPreviewMetadataFloor(t *testing.T) {
+	v := &kversion.Versions{}
+	kversion.Stable().EachMaxKeyVersion(func(k, ver int16) { v.SetMaxKeyVersion(k, ver) })
+	v.SetMaxKeyVersion(3, 3) // Metadata capped at v3
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "dlq"),
+		kfake.AllowAutoTopicCreation(), kfake.MaxVersions(v))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cluster.Close)
+	brokers := strings.Join(cluster.ListenAddrs(), ",")
+
+	var log wireLog
+	cluster.Control(log.observe)
+	ctx, cancel := previewCtx(t)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	args := []string{"dlq", "replay", "-brokers", brokers, "-topic", "ghost", "-dry-run"}
+	code := run(ctx, args, &stdout, &stderr)
+	reqs := log.snapshot() // before verification traffic mixes in
+	// State first: without the floor the broker negotiates Metadata v3 and
+	// auto-creates the missing topic, and the scan "completes" over it.
+	cl, err := kgo.NewClient(kgo.SeedBrokers(cluster.ListenAddrs()...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cl.Close)
+	topics, err := kadm.NewClient(cl).ListTopics(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := topics["ghost"]; ok {
+		t.Error("preview created the missing topic ghost on a v3 broker")
+	}
+	for _, r := range reqs {
+		if r.key == int16(kmsg.Metadata) && (r.version < 4 || r.autoCreate) {
+			t.Errorf("Metadata v%d auto-create=%v, want v4+ with auto-create false", r.version, r.autoCreate)
+		}
+	}
+	if code != 1 {
+		t.Fatalf("run(%v) = %d, want 1 (the floor refuses v3); stderr: %s", args, code, stderr.String())
+	}
+}
+
+// TestPreviewFrozenParity compares the preview against an independent fixture
+// oracle and then against the actual bulk replay, per DLQ partition and in
+// order. Fixture A: start 0, saved 3, end 6. Fixture B: start 4, saved 2,
+// end 6 (retention past the checkpoint), with the CLI columns asserted.
+func TestPreviewFrozenParity(t *testing.T) {
+	t.Run("fixture A", func(t *testing.T) {
+		brokers := testenv.Brokers(t)
+		dlqTopic := testenv.Topic(t, brokers, 1)
+		dest := testenv.Topic(t, brokers, 1)
+		group := "offsetkeeper-replay." + dlqTopic
+		seedReplayRecords(t, brokers, dlqTopic, dest, 0, 6)
+		commitDLQ(t, brokers, group, dlqTopic, 0, 3)
+
+		// Independent oracle: records with offset >= max(start, saved) = 3.
+		wantTokens := []string{"0/3", "0/4", "0/5"}
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		b := strings.Join(brokers, ",")
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", b, "-topic", dlqTopic, "-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 0 {
+			t.Fatalf("preview = %d, want 0; stderr: %s", code, stderr.String())
+		}
+		// Preview coordinates map to fixture tokens by DLQ offset; the preview
+		// never prints tokens.
+		got := recordRowOffsets(t, stdout.String())
+		if len(got) != len(wantTokens) {
+			t.Fatalf("preview rows = %v, want %d rows", got, len(wantTokens))
+		}
+		for i, off := range got {
+			if tok := fmt.Sprintf("0/%d", off); tok != wantTokens[i] {
+				t.Errorf("preview row %d is offset %d (token %s), want token %s", i, off, tok, wantTokens[i])
+			}
+		}
+
+		// The preview did not move the checkpoint: the real bulk replay still
+		// publishes every token from 3 on, in order, on the one partition.
+		stdout.Reset()
+		args = []string{"dlq", "replay", "-brokers", b, "-topic", dlqTopic}
+		if code := run(ctx, args, &stdout, &stderr); code != 0 {
+			t.Fatalf("replay = %d, want 0; stderr: %s", code, stderr.String())
+		}
+		var toks []string
+		for _, r := range testenv.Records(t, brokers, dest) {
+			for _, h := range r.Headers {
+				if h.Key == "x-tok" {
+					toks = append(toks, string(h.Value))
+				}
+			}
+		}
+		if len(toks) != len(wantTokens) {
+			t.Fatalf("replayed tokens = %v, want %v", toks, wantTokens)
+		}
+		for i := range wantTokens {
+			if toks[i] != wantTokens[i] {
+				t.Errorf("replayed token %d = %s, want %s", i, toks[i], wantTokens[i])
+			}
+		}
+		if got := testenv.Committed(t, brokers, group, dlqTopic); got[0] != 6 {
+			t.Errorf("checkpoint after replay = %v, want partition 0 at 6", got)
+		}
+	})
+
+	t.Run("fixture B", func(t *testing.T) {
+		brokers := testenv.Brokers(t)
+		dlqTopic := testenv.Topic(t, brokers, 2)
+		dest := testenv.Topic(t, brokers, 1)
+		group := "offsetkeeper-replay." + dlqTopic
+		seedReplayRecords(t, brokers, dlqTopic, dest, 1, 6)
+		commitDLQ(t, brokers, group, dlqTopic, 1, 2)
+		deleteTo(t, brokers, dlqTopic, 1, 4) // retention past the checkpoint
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		b := strings.Join(brokers, ",")
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", b, "-topic", dlqTopic, "-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 0 {
+			t.Fatalf("preview = %d, want 0; stderr: %s", code, stderr.String())
+		}
+		// The CLI columns, independent of the shared helper: a saved-only
+		// mutant prints effective [2,6) here even though the rows match.
+		row := tableRow(t, stdout.String(), 1)
+		want := []string{"1", "4", "2", "6", "[4,6)", "retention-past-checkpoint"}
+		for i := range want {
+			if row[i] != want[i] {
+				t.Errorf("table row field %d = %q, want %q (row: %v)", i, row[i], want[i], row)
+			}
+		}
+		// Independent oracle: records with offset >= max(start, saved) = 4.
+		wantTokens := []string{"1/4", "1/5"}
+		got := recordRowOffsets(t, stdout.String())
+		if len(got) != len(wantTokens) {
+			t.Fatalf("preview rows = %v, want %d rows", got, len(wantTokens))
+		}
+		for i, off := range got {
+			if tok := fmt.Sprintf("1/%d", off); tok != wantTokens[i] {
+				t.Errorf("preview row %d is offset %d (token %s), want token %s", i, off, tok, wantTokens[i])
+			}
+		}
+
+		stdout.Reset()
+		args = []string{"dlq", "replay", "-brokers", b, "-topic", dlqTopic}
+		if code := run(ctx, args, &stdout, &stderr); code != 0 {
+			t.Fatalf("replay = %d, want 0; stderr: %s", code, stderr.String())
+		}
+		var toks []string
+		for _, r := range testenv.Records(t, brokers, dest) {
+			for _, h := range r.Headers {
+				if h.Key == "x-tok" {
+					toks = append(toks, string(h.Value))
+				}
+			}
+		}
+		if len(toks) != len(wantTokens) {
+			t.Fatalf("replayed tokens = %v, want %v", toks, wantTokens)
+		}
+		for i := range wantTokens {
+			if toks[i] != wantTokens[i] {
+				t.Errorf("replayed token %d = %s, want %s", i, toks[i], wantTokens[i])
+			}
+		}
+	})
+}
+
+// TestPreviewRanges asserts the CLI's printed columns for a below-start
+// checkpoint, where the saved offset is invisible in the rows: the effective
+// range and status must still name the retention, not the stale checkpoint.
+func TestPreviewRanges(t *testing.T) {
+	brokers := testenv.Brokers(t)
+	dlqTopic := testenv.Topic(t, brokers, 1)
+	dest := testenv.Topic(t, brokers, 1)
+	seedReplayRecords(t, brokers, dlqTopic, dest, 0, 6)
+	commitDLQ(t, brokers, "offsetkeeper-replay."+dlqTopic, dlqTopic, 0, 2)
+	deleteTo(t, brokers, dlqTopic, 0, 4)
+
+	ctx, cancel := previewCtx(t)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	args := []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", dlqTopic, "-dry-run"}
+	if code := run(ctx, args, &stdout, &stderr); code != 0 {
+		t.Fatalf("preview = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	row := tableRow(t, stdout.String(), 0)
+	want := []string{"0", "4", "2", "6", "[4,6)", "retention-past-checkpoint"}
+	for i := range want {
+		if row[i] != want[i] {
+			t.Errorf("table row field %d = %q, want %q (row: %v)", i, row[i], want[i], row)
+		}
+	}
+	if got := recordRowOffsets(t, stdout.String()); len(got) != 2 || got[0] != 4 || got[1] != 5 {
+		t.Errorf("preview rows = %v, want offsets 4 and 5", got)
+	}
+}
+
+// TestPreviewIncomplete covers the bounded and broken paths: the row cap, the
+// derived deadline, cancellation, broker errors and output errors, each exiting
+// non-zero with a fixed diagnostic and no raw error or payload text.
+func TestPreviewIncomplete(t *testing.T) {
+	t.Run("row cap", func(t *testing.T) {
+		orig := previewRowCap
+		previewRowCap = 2
+		t.Cleanup(func() { previewRowCap = orig })
+
+		brokers := testenv.Brokers(t)
+		dlqTopic := testenv.Topic(t, brokers, 1)
+		dest := testenv.Topic(t, brokers, 1)
+		seedReplayRecords(t, brokers, dlqTopic, dest, 0, 5)
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", dlqTopic, "-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 1 {
+			t.Fatalf("preview = %d, want 1; stderr: %s", code, stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "row cap") {
+			t.Errorf("stdout does not report the cap:\n%s", out)
+		}
+		if got := recordRowOffsets(t, out); len(got) != 2 {
+			t.Errorf("preview printed %d rows, want the cap of 2:\n%s", len(got), out)
+		}
+	})
+
+	t.Run("deadline", func(t *testing.T) {
+		orig := previewTimeout
+		previewTimeout = 250 * time.Millisecond
+		t.Cleanup(func() { previewTimeout = orig })
+
+		addr := blackhole(t)
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		start := time.Now()
+		args := []string{"dlq", "replay", "-brokers", addr, "-topic", "dlq", "-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 1 {
+			t.Fatalf("preview = %d, want 1; stderr: %s", code, stderr.String())
+		}
+		if elapsed := time.Since(start); elapsed > 10*time.Second {
+			t.Errorf("preview took %v, want bounded by the derived deadline", elapsed)
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "deadline") || !strings.Contains(out, "unseen tail") {
+			t.Errorf("stdout does not report the deadline and possible unseen tail:\n%s", out)
+		}
+	})
+
+	t.Run("cancelled", func(t *testing.T) {
+		brokers := testenv.Brokers(t)
+		dlqTopic := testenv.Topic(t, brokers, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", dlqTopic, "-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 1 {
+			t.Fatalf("preview = %d, want 1; stderr: %s", code, stderr.String())
+		}
+		combined := stdout.String() + stderr.String()
+		if !strings.Contains(combined, "cancelled") {
+			t.Errorf("output does not report cancellation:\n%s", combined)
+		}
+		if strings.Contains(combined, "unseen tail") {
+			t.Errorf("cancellation must not read as a deadline:\n%s", combined)
+		}
+	})
+
+	t.Run("broker error", func(t *testing.T) {
+		cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "dlq"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cluster.Close)
+		cluster.ControlKey(int16(kmsg.ListOffsets), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			cluster.KeepControl()
+			return nil, errors.New("boom-injected"), true
+		})
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(cluster.ListenAddrs(), ","), "-topic", "dlq", "-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 1 {
+			t.Fatalf("preview = %d, want 1; stderr: %s", code, stderr.String())
+		}
+		combined := stdout.String() + stderr.String()
+		if !strings.Contains(combined, "preview failed") {
+			t.Errorf("stderr does not carry the fixed diagnostic:\n%s", combined)
+		}
+		if strings.Contains(combined, "boom-injected") || strings.Contains(combined, "start offsets") {
+			t.Errorf("preview leaked the raw broker error:\n%s", combined)
+		}
+	})
+
+	t.Run("output error", func(t *testing.T) {
+		brokers := testenv.Brokers(t)
+		dlqTopic := testenv.Topic(t, brokers, 1)
+		dest := testenv.Topic(t, brokers, 1)
+		seedReplayRecords(t, brokers, dlqTopic, dest, 0, 1)
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", dlqTopic, "-dry-run"}
+		if code := run(ctx, args, &failWriter{ok: 0}, &stderr); code != 1 {
+			t.Fatalf("preview = %d, want 1; stderr: %s", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "could not write") {
+			t.Errorf("stderr does not report the write failure: %s", stderr.String())
+		}
+		if strings.Contains(stderr.String(), "disk full") {
+			t.Errorf("preview leaked the raw write error: %s", stderr.String())
+		}
+	})
+
+	t.Run("missing route stops the scan", func(t *testing.T) {
+		brokers := testenv.Brokers(t)
+		dlqTopic := testenv.Topic(t, brokers, 1)
+		dest := testenv.Topic(t, brokers, 1)
+		seedReplayRecords(t, brokers, dlqTopic, dest, 0, 1)
+		// A record with an empty route, then one valid record after it.
+		testenv.Produce(t, brokers,
+			&kgo.Record{Topic: dlqTopic, Partition: 0, Value: []byte("payload-no-route"),
+				Headers: []kgo.RecordHeader{{Key: dlq.HeaderSourceTopic, Value: []byte("")}}},
+			&kgo.Record{Topic: dlqTopic, Partition: 0, Value: []byte("payload-after")})
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", dlqTopic, "-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 1 {
+			t.Fatalf("preview = %d, want 1; stderr: %s", code, stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "no source route") {
+			t.Errorf("stdout does not report the missing route:\n%s", out)
+		}
+		if got := recordRowOffsets(t, out); len(got) != 2 {
+			t.Errorf("preview printed %d rows, want it to stop at the routeless record (offset 1):\n%s", len(got), out)
+		}
+		if strings.Contains(out, "payload") {
+			t.Errorf("preview printed a payload:\n%s", out)
+		}
+	})
+}

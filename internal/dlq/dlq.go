@@ -255,14 +255,23 @@ func ReplayOne(ctx context.Context, cl *kgo.Client, topic string, partition int3
 	return err
 }
 
-// ReplayAll re-produces every record not yet replayed (tracked by consumer
-// group "offsetkeeper-replay."+topic) and returns how many it replayed. The
-// group's offset moves only after the produce is acked, so a failure leaves the
-// failed record, and everything after it, for the next call.
-func ReplayAll(ctx context.Context, cl *kgo.Client, topic string) (int, error) {
+// replayRanges holds the range selection ReplayAll and the preview share: the
+// retained start and end per partition, the replay group's saved next offset
+// per partition (-1 where unset), and the effective start per partition,
+// max(start, saved).
+type replayRanges struct {
+	start, end map[int32]int64
+	saved      map[int32]int64
+	from       map[int32]int64
+}
+
+// fetchReplayRanges is ReplayAll's range selection, shared with the preview:
+// bounds plus the replay group's committed offsets. The group is read, never
+// joined, and the commits are never moved.
+func fetchReplayRanges(ctx context.Context, cl *kgo.Client, topic string) (replayRanges, error) {
 	start, end, err := bounds(ctx, cl, topic)
 	if err != nil {
-		return 0, err
+		return replayRanges{}, err
 	}
 	group := "offsetkeeper-replay." + topic
 	adm := kadm.NewClient(cl)
@@ -271,19 +280,36 @@ func ReplayAll(ctx context.Context, cl *kgo.Client, topic string) (int, error) {
 		err = committed.Error()
 	}
 	if err != nil {
-		return 0, fmt.Errorf("dlq: fetch offsets of %s: %w", group, err)
+		return replayRanges{}, fmt.Errorf("dlq: fetch offsets of %s: %w", group, err)
 	}
-	from := map[int32]int64{}
+	rr := replayRanges{start: start, end: end, saved: map[int32]int64{}, from: map[int32]int64{}}
+	for p, o := range committed[topic] {
+		rr.saved[p] = o.At
+	}
 	for p, s := range start {
-		from[p] = s
+		rr.from[p] = s
 		// An unset offset has At == -1; retention may also have moved start past
 		// the commit, in which case the deleted records are gone and start wins.
-		if o, ok := committed[topic][p]; ok {
-			from[p] = max(s, o.At)
+		if o, ok := rr.saved[p]; ok {
+			rr.from[p] = max(s, o)
 		}
 	}
+	return rr, nil
+}
+
+// ReplayAll re-produces every record not yet replayed (tracked by consumer
+// group "offsetkeeper-replay."+topic) and returns how many it replayed. The
+// group's offset moves only after the produce is acked, so a failure leaves the
+// failed record, and everything after it, for the next call.
+func ReplayAll(ctx context.Context, cl *kgo.Client, topic string) (int, error) {
+	rr, err := fetchReplayRanges(ctx, cl, topic)
+	if err != nil {
+		return 0, err
+	}
+	group := "offsetkeeper-replay." + topic
+	adm := kadm.NewClient(cl)
 	n := 0
-	err = read(ctx, cl, topic, from, end, func(r *kgo.Record) error {
+	err = read(ctx, cl, topic, rr.from, rr.end, func(r *kgo.Record) error {
 		if err := replay(ctx, cl, decode(r)); err != nil {
 			return err
 		}
