@@ -12,7 +12,9 @@ import (
 
 	"github.com/AynSiddiqui/offsetkeeper/internal/testenv"
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
 // TestEdgeDLQFourPartitions tests DLQ topic with 4 partitions:
@@ -415,6 +417,12 @@ func TestEdgeReplaySourceTopicDeleted(t *testing.T) {
 		Headers: Headers(srcRecord, 1, errors.New("err0")),
 	})
 
+	// The replay's produce goes to srcTopic's partition leader, so capture that
+	// broker before the delete: DeleteTopics returns once the controller
+	// accepts, and until the leader applies the deletion the produce would still
+	// find srcTopic. Watching the leader cannot prove every broker applied it.
+	leader := srcTopicLeader(t, cl, srcTopic)
+
 	// Delete srcTopic
 	adm := kadm.NewClient(cl)
 	dResp, err := adm.DeleteTopics(ctx, srcTopic)
@@ -424,6 +432,25 @@ func TestEdgeReplaySourceTopicDeleted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DeleteTopics failed: %v", err)
 	}
+
+	// Wait for the produce destination's own view: the leader must answer
+	// srcTopic with the unknown-topic error, not merely any error.
+	testenv.Eventually(t, 30*time.Second, func() bool {
+		wctx, wcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer wcancel()
+		req := kmsg.NewPtrMetadataRequest()
+		req.Topics = append(req.Topics, kmsg.MetadataRequestTopic{Topic: &srcTopic})
+		resp, err := cl.Broker(int(leader)).RetriableRequest(wctx, req)
+		if err != nil {
+			return false
+		}
+		for _, rt := range resp.(*kmsg.MetadataResponse).Topics {
+			if rt.Topic != nil && *rt.Topic == srcTopic {
+				return rt.ErrorCode == kerr.UnknownTopicOrPartition.Code
+			}
+		}
+		return false
+	}, "the deletion of "+srcTopic+" to be applied on its leader")
 
 	// Fast-failing client so produce to missing topic fails without retrying indefinitely
 	fastCl, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.UnknownTopicRetries(1))
@@ -445,6 +472,34 @@ func TestEdgeReplaySourceTopicDeleted(t *testing.T) {
 	if !strings.Contains(err.Error(), "replay") || !strings.Contains(err.Error(), srcTopic) {
 		t.Errorf("ReplayOne error = %q, want cause naming destination %s", err.Error(), srcTopic)
 	}
+}
+
+// srcTopicLeader returns the node id of the leader of topic's partition 0, the
+// broker a produce to topic would go to. Call it while the topic still exists.
+func srcTopicLeader(t *testing.T, cl *kgo.Client, topic string) int32 {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req := kmsg.NewPtrMetadataRequest()
+	req.Topics = append(req.Topics, kmsg.MetadataRequestTopic{Topic: &topic})
+	resp, err := cl.Request(ctx, req)
+	if err != nil {
+		t.Fatalf("metadata for %s: %v", topic, err)
+	}
+	for _, rt := range resp.(*kmsg.MetadataResponse).Topics {
+		if rt.Topic != nil && *rt.Topic == topic {
+			for _, p := range rt.Partitions {
+				if p.Partition == 0 {
+					if p.Leader < 0 {
+						t.Fatalf("%s partition 0 has no leader", topic)
+					}
+					return p.Leader
+				}
+			}
+		}
+	}
+	t.Fatalf("%s has no metadata", topic)
+	return 0
 }
 
 // cancelOnProduceHook cancels context when triggerAt produce promises finish.

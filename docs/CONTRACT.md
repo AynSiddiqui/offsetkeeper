@@ -330,9 +330,12 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     nothing. If fresh metadata shows a different id for a consumed topic, it was
     deleted and recreated: `Run` stops fetching and handling it until restarted
     and starts no new commit for it. A commit sent at negotiated `OffsetCommit`
-    v10 carries the old id and cannot move the new topic's offset. A commit sent
-    by name (v9 or lower negotiated, by the broker or your `MaxVersions`, or a
-    topic without an id) can, if it was sent before the recreation was confirmed.
+    v10 carries the old topic id. After the group coordinator has applied the
+    recreation, the tested broker rejects that old id; before then it may accept
+    the commit, and whether it can move the recreated topic's offset is not
+    established. A commit sent by name (v9 or lower negotiated, by the broker or
+    your `MaxVersions`, or a topic without an id) can, if it was sent before the
+    recreation was confirmed.
     [COMPATIBILITY.md](COMPATIBILITY.md) lists the negotiated version per tested
     broker. If kgo first reports the recreation as a log reset (seen on Redpanda
     with fetch sessions, which fetch the new log at the old offset), guarantee 19

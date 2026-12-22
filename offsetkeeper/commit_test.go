@@ -490,15 +490,38 @@ func TestStreamingStaticMembershipFenced(t *testing.T) {
 func TestCommitDoesNotCrossTopicRecreation(t *testing.T) {
 	brokers := testenv.Brokers(t)
 	topic, group := testenv.Topic(t, brokers, 1), testenv.Group(t)
-	l := consume(t, brokers, topic, group, liveOpts{})
+	answered := &commitResponder{}
+	l := consume(t, brokers, topic, group, liveOpts{opts: []kgo.Opt{kgo.WithHooks(answered)}})
 	l.assigned(1)
 	l.produce(0, "a0", "a1")
 	l.settled(0, 2, 2)
 	req := l.snapshot()
+	oldID := req.Topics[0].TopicID
 	recreate(t, brokers, topic)
+	// The fence holds only once the coordinating broker has applied the
+	// recreation: until then it still resolves oldID and MAY accept the commit.
+	awaitCoordinatorApplied(t, brokers, group, topic, oldID)
 	v, err := l.land(req)
+	// A v10-or-above response is itself proof the commit went by id, so the
+	// fence is always asserted there and never skipped. A below-v10 response
+	// may skip only once the broker that actually answered it is known: query
+	// that broker, and fail on a client downgrade or an unknown capability.
 	if v < 10 {
-		t.Skipf("the broker negotiates OffsetCommit v%d: commits go by name there (documented)", v)
+		node, ok := answered.last()
+		if !ok {
+			t.Fatalf("the commit negotiated v%d, but no broker answered it on the client, so its capability is unknown", v)
+		}
+		max, err := maxOffsetCommitOn(l.w.cl, node)
+		if err != nil {
+			t.Fatalf("the broker that answered the commit (node %d) capability is unknown: %v", node, err)
+		}
+		if max < 10 {
+			t.Skipf("the broker that answered the commit (node %d) offers OffsetCommit v%d, so the commit negotiated v%d: commits go by name there (documented)", node, max, v)
+		}
+		t.Errorf("the broker that answered (node %d) offers OffsetCommit v%d but the commit negotiated v%d: a client downgrade must not skip the fence", node, max, v)
+	}
+	if oldID == noID {
+		t.Error("the commit carries no topic id, want the pre-recreation topic id")
 	}
 	if !errors.Is(err, kerr.UnknownTopicID) {
 		t.Errorf("a commit built before the recreation got %v, want UNKNOWN_TOPIC_ID", err)
@@ -506,6 +529,121 @@ func TestCommitDoesNotCrossTopicRecreation(t *testing.T) {
 	if got := l.committed(0); got != -1 {
 		t.Errorf("the new topic's checkpoint is %d, want none", got)
 	}
+}
+
+// commitResponder records the node of the broker that last answered an
+// OffsetCommit on its client. kgo fires OnBrokerRead before the response is
+// decoded and dispatched on the same goroutine, so once land returns, the last
+// OffsetCommit read is that commit's own answer.
+type commitResponder struct {
+	mu   sync.Mutex
+	node int32
+	seen bool
+}
+
+func (h *commitResponder) OnBrokerRead(meta kgo.BrokerMetadata, key int16, _ int, _, _ time.Duration, err error) {
+	if key == int16(kmsg.OffsetCommit) && err == nil {
+		h.mu.Lock()
+		h.node, h.seen = meta.NodeID, true
+		h.mu.Unlock()
+	}
+}
+
+// last returns the node that last answered an OffsetCommit, false if none did.
+func (h *commitResponder) last() (int32, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.node, h.seen
+}
+
+// maxOffsetCommitOn asks the broker on node for its maximum OffsetCommit
+// version. An error means the capability is unknown: the test must fail, never
+// skip, on an unknown capability.
+func maxOffsetCommitOn(cl *kgo.Client, node int32) (int16, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req := kmsg.NewPtrApiVersionsRequest()
+	// Kafka 4.x answers an ApiVersions request without a software name or
+	// version with INVALID_REQUEST and no keys, so set both as kadm does.
+	req.ClientSoftwareName = "offsetkeeper-test"
+	req.ClientSoftwareVersion = "0.0.0"
+	resp, err := req.RequestWith(ctx, cl.Broker(int(node)))
+	if err != nil {
+		return 0, fmt.Errorf("ask node %d for its ApiVersions: %w", node, err)
+	}
+	if e := kerr.ErrorForCode(resp.ErrorCode); e != nil {
+		return 0, fmt.Errorf("node %d ApiVersions error: %w", node, e)
+	}
+	for _, a := range resp.ApiKeys {
+		if a.ApiKey == int16(kmsg.OffsetCommit) {
+			return a.MaxVersion, nil
+		}
+	}
+	return 0, fmt.Errorf("node %d does not list OffsetCommit", node)
+}
+
+// awaitCoordinatorApplied waits until the broker that coordinates group has
+// applied topic's recreation: that coordinator's own metadata answers the
+// topic with an id that is neither noID nor oldID. The commit lands on
+// whichever broker coordinates the group when it is sent, so the coordinator
+// is re-resolved after the wait and any broker the group moves to is waited
+// for too; a bounded deadline fails a thrashing coordinator instead of
+// hanging. oldID == noID means commits go by name, so there is no id fence to
+// wait for.
+func awaitCoordinatorApplied(t *testing.T, brokers []string, group, topic string, oldID [16]byte) {
+	t.Helper()
+	if oldID == noID {
+		return
+	}
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		coord := groupCoordinator(t, cl, group)
+		t.Logf("the coordinator of %s is node %d (%s:%d)", group, coord.NodeID, coord.Host, coord.Port)
+		testenv.Eventually(t, 30*time.Second, func() bool {
+			cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer ccancel()
+			req := kmsg.NewPtrMetadataRequest()
+			req.Topics = append(req.Topics, kmsg.MetadataRequestTopic{Topic: &topic})
+			resp, err := cl.Broker(int(coord.NodeID)).RetriableRequest(cctx, req)
+			if err != nil {
+				return false
+			}
+			// A fresh id for the name is the observed convergence signal; the
+			// p26 frozen experiment did not prove it entails the commit handler
+			// having dropped the old id, so this waits, it does not prove.
+			for _, rt := range resp.(*kmsg.MetadataResponse).Topics {
+				if rt.ErrorCode == 0 && rt.TopicID != noID && rt.TopicID != oldID {
+					return true
+				}
+			}
+			return false
+		}, "the coordinator of "+group+" to apply the recreation of "+topic)
+		if groupCoordinator(t, cl, group).NodeID == coord.NodeID {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the coordinator of %s kept moving for %s", group, 2*time.Minute)
+		}
+		t.Logf("the coordinator of %s moved; waiting for the new one too", group)
+	}
+}
+
+// groupCoordinator returns the broker that coordinates group, failing t if it
+// cannot be found.
+func groupCoordinator(t *testing.T, cl *kgo.Client, group string) kadm.FindCoordinatorResponse {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	coord := kadm.NewClient(cl).FindGroupCoordinators(ctx, group)[group]
+	if coord.Err != nil {
+		t.Fatalf("find the coordinator of %s: %v", group, coord.Err)
+	}
+	return coord
 }
 
 // recreate deletes topic and creates it again with one partition.

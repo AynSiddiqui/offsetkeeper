@@ -8,6 +8,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 - CLI: `offsetkeeper dlq replay -dry-run` previews a bulk replay read-only. It accepts only the bare `-dry-run` or `-dry-run=true`, once, and refuses `-partition`/`-offset` before connecting. The preview sends no produce, offset commit, topic creation or group membership request, and every Metadata request uses v4 or above with auto-creation disabled. It prints each partition's retained start, saved checkpoint, exclusive end and effective range with a status, then the records the replay would publish with their decoded route, never payloads, keys or raw errors, bounded by a 30-second deadline and a 10,000-row cap. A completed scan with no anomaly exits 0; a cap, deadline, cancellation, past-end or inconsistent checkpoint, a missing route or any anomaly exits non-zero as incomplete. The preview is advisory, not a reservation. Contract guarantee 7.
 
+### Changed
+
+- `CONTRACT.md` guarantee 17 and `COMPATIBILITY.md` now claim only what was observed for an `OffsetCommit` v10 commit across a topic recreation: after the group coordinator has applied the recreation, the tested broker rejects the old topic id; before then a coordinator may accept the commit, and whether it can move the recreated topic's offset is not established.
+
 ## [v0.5.0] - 2026-12-11
 
 Pre-1.0 behaviour change: no exported identifier was removed or changed, but `Run` can now stop with an error where v0.4 continued (a log reset, an `OffsetCommit` cap below v1), and `ByKey` streams by default, which changes when commits happen, when and where `OnCommit` runs, and how a revoke or a shutdown ends a handler. See *Changed*.
