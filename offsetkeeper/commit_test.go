@@ -501,17 +501,19 @@ func TestCommitDoesNotCrossTopicRecreation(t *testing.T) {
 	// recreation: until then it still resolves oldID and accepts the commit.
 	awaitCoordinatorApplied(t, brokers, group, topic, oldID)
 	v, err := l.land(req)
-	// Skip only when the broker itself cannot commit by id, established from
-	// its ApiVersions, not from this request's version: a request downgraded
-	// to name-based must fail, not skip (cause.report mutation guard).
-	if !commitsByID(t, brokers) {
-		t.Skipf("the broker offers OffsetCommit below v10: commits go by name there (documented)")
+	// Skip only on the coordinator's own capability, never another broker's:
+	// a mixed cluster fences at the coordinator, so a v10 coordinator runs the
+	// assertions even if a different broker offers v9. The version guard below
+	// still applies, so a request downgraded to name-based fails, not skips.
+	max := coordinatorOffsetCommitVersion(t, brokers, group)
+	if max < 10 {
+		t.Skipf("the coordinator of %s offers OffsetCommit v%d, so the commit negotiated v%d: commits go by name there (documented)", group, max, v)
 	}
 	if oldID == noID {
 		t.Error("the commit carries no topic id, want the pre-recreation topic id")
 	}
 	if v < 10 {
-		t.Errorf("a broker offering OffsetCommit v10 negotiated v%d, want v10 or above", v)
+		t.Errorf("a coordinator offering OffsetCommit v%d negotiated v%d, want v10 or above", max, v)
 	}
 	if !errors.Is(err, kerr.UnknownTopicID) {
 		t.Errorf("a commit built before the recreation got %v, want UNKNOWN_TOPIC_ID", err)
@@ -521,31 +523,43 @@ func TestCommitDoesNotCrossTopicRecreation(t *testing.T) {
 	}
 }
 
-// commitsByID reports whether every broker offers OffsetCommit v10 or above,
-// the version that carries a topic id. Below v10 a commit goes by name and can
-// cross a recreation, so the id fence this test proves does not apply there
-// (COMPATIBILITY.md) and the test skips instead of asserting.
-func commitsByID(t *testing.T, brokers []string) bool {
+// coordinatorOffsetCommitVersion returns the maximum OffsetCommit version the
+// broker that coordinates group offers, read from that coordinator's own
+// ApiVersions entry. The id fence applies at the coordinator, so another
+// broker's version says nothing: a mixed cluster with a v10 coordinator runs
+// the fence assertions even if a different broker offers v9.
+func coordinatorOffsetCommitVersion(t *testing.T, brokers []string, group string) int16 {
 	t.Helper()
 	adm, ctx := admin(t, brokers)
+	coord := adm.FindGroupCoordinators(ctx, group)[group]
+	if coord.Err != nil {
+		t.Fatalf("find the coordinator of %s: %v", group, coord.Err)
+	}
 	all, err := adm.ApiVersions(ctx)
 	if err != nil {
 		t.Fatalf("ApiVersions: %v", err)
 	}
 	for _, b := range all {
-		if v, ok := b.KeyMaxVersion(int16(kmsg.OffsetCommit)); !ok || v < 10 {
-			return false
+		if b.NodeID == coord.NodeID {
+			v, ok := b.KeyMaxVersion(int16(kmsg.OffsetCommit))
+			if !ok {
+				t.Fatalf("the coordinator of %s (node %d) does not list OffsetCommit", group, coord.NodeID)
+			}
+			return v
 		}
 	}
-	return true
+	t.Fatalf("the coordinator of %s (node %d) is missing from the ApiVersions response", group, coord.NodeID)
+	return 0
 }
 
 // awaitCoordinatorApplied waits until the broker that coordinates group has
-// applied topic's recreation: its own metadata answers the topic with an id
-// that is neither noID nor oldID. A v10 commit carrying oldID is accepted by
-// a coordinator that has not applied the recreation yet (the p26 frozen
-// experiment), so a test that lands one must wait for this first. oldID ==
-// noID means commits go by name on this broker and no id fence applies.
+// applied topic's recreation: that coordinator's own metadata answers the
+// topic with an id that is neither noID nor oldID. The commit lands on
+// whichever broker coordinates the group when it is sent, so the coordinator
+// is re-resolved after the wait and any broker the group moves to is waited
+// for too; a bounded deadline fails a thrashing coordinator instead of
+// hanging. oldID == noID means commits go by name, so there is no id fence to
+// wait for.
 func awaitCoordinatorApplied(t *testing.T, brokers []string, group, topic string, oldID [16]byte) {
 	t.Helper()
 	if oldID == noID {
@@ -556,32 +570,50 @@ func awaitCoordinatorApplied(t *testing.T, brokers []string, group, topic string
 		t.Fatal(err)
 	}
 	defer cl.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		coord := groupCoordinator(t, cl, group)
+		t.Logf("the coordinator of %s is node %d (%s:%d)", group, coord.NodeID, coord.Host, coord.Port)
+		testenv.Eventually(t, 30*time.Second, func() bool {
+			cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer ccancel()
+			req := kmsg.NewPtrMetadataRequest()
+			req.Topics = append(req.Topics, kmsg.MetadataRequestTopic{Topic: &topic})
+			resp, err := cl.Broker(int(coord.NodeID)).RetriableRequest(cctx, req)
+			if err != nil {
+				return false
+			}
+			// A fresh id for the name is the observed convergence signal; the
+			// p26 frozen experiment did not prove it entails the commit handler
+			// having dropped the old id, so this waits, it does not prove.
+			for _, rt := range resp.(*kmsg.MetadataResponse).Topics {
+				if rt.ErrorCode == 0 && rt.TopicID != noID && rt.TopicID != oldID {
+					return true
+				}
+			}
+			return false
+		}, "the coordinator of "+group+" to apply the recreation of "+topic)
+		if groupCoordinator(t, cl, group).NodeID == coord.NodeID {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the coordinator of %s kept moving for %s", group, 2*time.Minute)
+		}
+		t.Logf("the coordinator of %s moved; waiting for the new one too", group)
+	}
+}
+
+// groupCoordinator returns the broker that coordinates group, failing t if it
+// cannot be found.
+func groupCoordinator(t *testing.T, cl *kgo.Client, group string) kadm.FindCoordinatorResponse {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	coord := kadm.NewClient(cl).FindGroupCoordinators(ctx, group)[group]
 	if coord.Err != nil {
 		t.Fatalf("find the coordinator of %s: %v", group, coord.Err)
 	}
-	t.Logf("the coordinator of %s is node %d (%s:%d)", group, coord.NodeID, coord.Host, coord.Port)
-	br := cl.Broker(int(coord.NodeID))
-	testenv.Eventually(t, 30*time.Second, func() bool {
-		cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer ccancel()
-		req := kmsg.NewPtrMetadataRequest()
-		req.Topics = append(req.Topics, kmsg.MetadataRequestTopic{Topic: &topic})
-		resp, err := br.RetriableRequest(cctx, req)
-		if err != nil {
-			return false
-		}
-		// The name resolving to a fresh id means the coordinator's metadata
-		// image carries the whole recreation; the old id is gone with it.
-		for _, rt := range resp.(*kmsg.MetadataResponse).Topics {
-			if rt.ErrorCode == 0 && rt.TopicID != noID && rt.TopicID != oldID {
-				return true
-			}
-		}
-		return false
-	}, "the coordinator of "+group+" to apply the recreation of "+topic)
+	return coord
 }
 
 // recreate deletes topic and creates it again with one partition.
