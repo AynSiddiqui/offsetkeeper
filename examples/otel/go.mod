@@ -3,7 +3,7 @@ module github.com/AynSiddiqui/offsetkeeper/examples/otel
 go 1.26.0
 
 require (
-	github.com/AynSiddiqui/offsetkeeper v0.3.0
+	github.com/AynSiddiqui/offsetkeeper v0.5.0
 	github.com/twmb/franz-go v1.22.4
 	github.com/twmb/franz-go/pkg/kfake v0.0.0-20261202043453-99bb88a502d6
 	go.opentelemetry.io/otel v1.48.0
