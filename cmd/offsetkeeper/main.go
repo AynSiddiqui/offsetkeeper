@@ -434,10 +434,10 @@ func runDLQReplayPreview(ctx context.Context, brokers []string, topic string, co
 			if row.Status == dlq.PreviewValid {
 				off = strconv.FormatInt(row.SourceOffset, 10)
 			}
-			source := "?/?/?"
-			if row.Destination != "" {
-				source = dest + "/" + part + "/" + off
-			}
+			// source= is the coordinates only: the destination field already
+			// carries the route topic, and repeating it here would repeat the
+			// header text a second time.
+			source := part + "/" + off
 			// The destination is header text in a space-separated line: %q keeps
 			// it from faking a field.
 			fmt.Fprintf(out, "record dlq=%d/%d destination=%q source=%s status=%s\n", row.Partition, row.Offset, dest, source, row.Status)

@@ -197,10 +197,10 @@ func blackhole(t *testing.T) string {
 		}
 	}()
 	t.Cleanup(func() {
-		ln.Close()
+		_ = ln.Close()
 		mu.Lock()
 		for _, c := range conns {
-			c.Close()
+			_ = c.Close()
 		}
 		mu.Unlock()
 		<-done
@@ -849,6 +849,11 @@ func TestPreviewAnomalyExitsNonZero(t *testing.T) {
 		out := stdout.String()
 		if !strings.Contains(out, `destination="orders status=valid"`) {
 			t.Errorf("the destination is not quoted as one field:\n%s", out)
+		}
+		// The full row: source= carries the coordinates only, not the
+		// destination text a second time.
+		if !strings.Contains(out, "record dlq=0/0 destination=\"orders status=valid\" source=0/3 status=valid") {
+			t.Errorf("the record row is not the expected full line:\n%s", out)
 		}
 	})
 }
