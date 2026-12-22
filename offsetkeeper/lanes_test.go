@@ -685,15 +685,16 @@ func TestHookPanicDoesNotStopRun(t *testing.T) {
 	cfg.Logger = slog.New(slog.NewJSONHandler(logs, nil))
 	r := harness.Start(t, ctx, cfg)
 	r.Until(t, "source drained", func() bool { return e.Drained(t) })
+	// Settlement publication precedes OnSettled and the broker commit precedes
+	// OnCommit: wait for all three panic logs. r.Until fails at once if Run
+	// exits meanwhile, and the check below catches an exit during the wait.
+	r.Until(t, "the recovered panic logs", func() bool {
+		s := logs.String()
+		return strings.Contains(s, "settled hook") && strings.Contains(s, "retry hook") && strings.Contains(s, "commit hook")
+	})
 	if !r.Running() {
 		t.Fatalf("Run stopped: %v", r.Err)
 	}
-	// Settlement publication precedes OnSettled and the broker commit precedes
-	// OnCommit: wait for all three panic logs, then check as below.
-	testenv.Eventually(t, 10*time.Second, func() bool {
-		s := logs.String()
-		return strings.Contains(s, "settled hook") && strings.Contains(s, "retry hook") && strings.Contains(s, "commit hook")
-	}, "the recovered panic logs")
 	for _, p := range []string{"settled hook", "retry hook", "commit hook"} {
 		if !strings.Contains(logs.String(), p) {
 			t.Errorf("log lacks the recovered panic %q; log:\n%s", p, logs)

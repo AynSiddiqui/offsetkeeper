@@ -703,14 +703,8 @@ func TestLossReachesTakenEras(t *testing.T) {
 			g := newGated()
 			var d drains
 			var settled atomic.Int64
-			var retained atomic.Bool // the kept partition's OnSettled, which runs after the teardown returns
 			w := engine(t, g, all(d.hook, drainFor(5*time.Second), func(c *Config) {
-				c.Hooks.OnSettled = func(e SettleEvent) {
-					settled.Add(1)
-					if e.Partition == 2 {
-						retained.Store(true)
-					}
-				}
+				c.Hooks.OnSettled = func(SettleEvent) { settled.Add(1) }
 			}))
 			assign(w, 0, 1, 2)
 			feed(w, 0, 0, "a0", "b0") // b0 settles while draining, before the loss
@@ -735,9 +729,16 @@ func TestLossReachesTakenEras(t *testing.T) {
 			}
 			g.release("a0", "d0")
 			ends(t, done, name)
-			// The teardown may return while the kept record's OnSettled is
-			// still pending: wait for it so the count below is the final one.
-			eventually(t, "the kept record's OnSettled", retained.Load)
+			// The teardown may return while the released lanes are still
+			// running, and each record's OnSettled fires inside its lane: join
+			// the lanes under a deadline so the count below is the final one.
+			waited := make(chan struct{})
+			go func() { defer close(waited); w.wg.Wait() }()
+			select {
+			case <-waited:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the released lanes did not stop")
+			}
 			if n := settled.Load(); n != 3 { // c0, b0 before the loss and the kept d0
 				t.Errorf("OnSettled ran %d times, want 3: none for a0 after the loss", n)
 			}

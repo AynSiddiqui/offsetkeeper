@@ -905,10 +905,16 @@ func pending(t *testing.T) (*live, func()) {
 	t.Helper()
 	shortCommits(t, 500*time.Millisecond)
 	c, brokers, topic := faults(t, 1)
-	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{})
+	var settled atomic.Int64
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{
+		mut: func(c *Config) { c.Hooks.OnSettled = func(SettleEvent) { settled.Add(1) } },
+	})
 	l.assigned(1)
 	l.produce(0, "a0")
 	l.settled(0, 1, 1)
+	// OnSettled runs after the settle's wake, so once it has reported, the
+	// setup's wakes have all been posted and a drain cannot miss one.
+	eventually(t, "the settle to report", func() bool { return settled.Load() == 1 })
 	release := hold(t, c)
 	l.w.commitBackground()
 	return l, release
