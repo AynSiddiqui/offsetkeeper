@@ -468,6 +468,16 @@ func TestDLQWriteConfirmedBeforeSourceCommit(t *testing.T) {
 	cfg.Logger = slog.New(slog.NewJSONHandler(logs, nil))
 	r := harness.Start(t, ctx, cfg)
 	r.Until(t, "source drained", func() bool { return e.Drained(t) })
+	// The broker checkpoint is visible before OnBrokerWrite logs the commit:
+	// wait for the commit event, then compare the two positions below.
+	testenv.Eventually(t, 10*time.Second, func() bool {
+		for _, ev := range log.snapshot() {
+			if ev == "commit" {
+				return true
+			}
+		}
+		return false
+	}, "the commit event")
 
 	ack, commit := -1, -1
 	for i, ev := range log.snapshot() {
