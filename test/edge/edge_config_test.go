@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -328,6 +329,64 @@ func TestEdge_ClientOptsAutoCommitOverride(t *testing.T) {
 	}
 }
 
+// createTopics creates the named topics on brokers and registers a cleanup
+// that deletes only the topics this call confirmed it created: kadm reports
+// per-topic errors and its top-level error can be nil, so a pre-existing topic
+// must survive a failed call. Confirmed successes get their cleanup as soon as
+// they are confirmed, so a partially failed call still deletes what it made.
+// A request-level error leaves creation ambiguous: no cleanup is registered,
+// because deleting a topic this call did not confirm could delete a
+// pre-existing one.
+func createTopics(t testing.TB, brokers []string, names ...string) {
+	t.Helper()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		t.Fatalf("kgo client: %v", err)
+	}
+	t.Cleanup(cl.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	resp, err := kadm.NewClient(cl).CreateTopics(ctx, 1, -1, nil, names...)
+	if err != nil {
+		t.Fatalf("create topics %v: %v", names, err)
+	}
+	var failed []string
+	for _, name := range names {
+		r, ok := resp[name]
+		if !ok || r.Err != nil {
+			// A missing response is not a confirmed creation: treat it as failed.
+			msg := "not reported"
+			if ok {
+				msg = r.Err.Error()
+			}
+			failed = append(failed, fmt.Sprintf("%s: %s", name, msg))
+			continue
+		}
+		created := name // capture: the closure runs after this loop
+		t.Cleanup(func() {
+			ccl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+			if err != nil {
+				t.Errorf("delete cleanup client for %s: %v", created, err)
+				return
+			}
+			defer ccl.Close()
+			// WithoutCancel: the test's context is done in cleanup.
+			cctx, ccancel := context.WithTimeout(context.WithoutCancel(context.Background()), 30*time.Second)
+			defer ccancel()
+			r, err := kadm.NewClient(ccl).DeleteTopic(cctx, created)
+			if err == nil {
+				err = r.Err
+			}
+			if err != nil {
+				t.Errorf("delete created topic %s: %v", created, err)
+			}
+		})
+	}
+	if len(failed) > 0 {
+		t.Fatalf("create topics: %s", strings.Join(failed, "; "))
+	}
+}
+
 // Case 7d: ClientOpts with kgo.ConsumeRegex() using an anchored pattern matching
 // two fresh topics, producing distinct sentinels to both, and verifying identities.
 func TestEdge_ClientOptsConsumeRegex(t *testing.T) {
@@ -338,38 +397,7 @@ func TestEdge_ClientOptsConsumeRegex(t *testing.T) {
 	topicA := base + "-alpha"
 	topicB := base + "-beta"
 
-	cl, err := kgo.NewClient(kgo.SeedBrokers(e.Brokers...))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cl.Close()
-
-	adm := kadm.NewClient(cl)
-	tctx, tcancel := context.WithTimeout(ctx, 10*time.Second)
-	defer tcancel()
-	if _, err := adm.CreateTopics(tctx, 1, 1, nil, topicA, topicB); err != nil {
-		t.Fatalf("create topics: %v", err)
-	}
-	// Delete the two topics this test created when it ends (testenv deletes the
-	// base topic): a reused broker must not accumulate topics. Its own client:
-	// cl is closed by the defer before cleanups run.
-	t.Cleanup(func() {
-		ccl, err := kgo.NewClient(kgo.SeedBrokers(e.Brokers...))
-		if err != nil {
-			t.Logf("cleanup client: %v", err)
-			return
-		}
-		defer ccl.Close()
-		cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer ccancel()
-		resp, err := kadm.NewClient(ccl).DeleteTopics(cctx, topicA, topicB)
-		if err == nil {
-			err = resp.Error()
-		}
-		if err != nil {
-			t.Logf("delete topics %s %s: %v", topicA, topicB, err)
-		}
-	})
+	createTopics(t, e.Brokers, topicA, topicB)
 
 	testenv.Produce(t, e.Brokers,
 		&kgo.Record{Topic: topicA, Partition: 0, Key: []byte("k-a"), Value: []byte("val-a")},
@@ -914,4 +942,135 @@ func TestEdge_HandlerPanicNil(t *testing.T) {
 	if !ok || !strings.Contains(errHeader, "panic") {
 		t.Errorf("DLQ error header = %q (ok=%v), want containing \"panic\"", errHeader, ok)
 	}
+}
+
+// recordingTB records Fatalf instead of failing the real test, so a test can
+// observe a helper's failure and keep checking.
+type recordingTB struct {
+	testing.TB
+	msg string
+}
+
+func (r *recordingTB) Helper() {}
+func (r *recordingTB) Fatalf(format string, a ...any) {
+	r.msg = fmt.Sprintf(format, a...)
+	runtime.Goexit()
+}
+
+// mustCreate creates names directly, with no cleanup registered, and fails the
+// test on any error: it sets up topics the test owns outside createTopics.
+func mustCreate(t testing.TB, brokers []string, names ...string) {
+	t.Helper()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		t.Fatalf("kgo client: %v", err)
+	}
+	t.Cleanup(cl.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	resp, err := kadm.NewClient(cl).CreateTopics(ctx, 1, -1, nil, names...)
+	if err == nil {
+		err = resp.Error()
+	}
+	if err != nil {
+		t.Fatalf("create topics %v: %v", names, err)
+	}
+}
+
+// listed reports which of names the broker lists.
+func listed(t testing.TB, brokers []string, names ...string) map[string]bool {
+	t.Helper()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		t.Fatalf("kgo client: %v", err)
+	}
+	t.Cleanup(cl.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	have, err := kadm.NewClient(cl).ListTopics(ctx)
+	if err != nil {
+		t.Fatalf("list topics: %v", err)
+	}
+	out := make(map[string]bool, len(names))
+	for _, n := range names {
+		_, out[n] = have[n]
+	}
+	return out
+}
+
+// TestEdge_CreateTopicsCleansUpOnlyCreated proves the cleanup behind Case 7d:
+// it deletes only the topics it confirmed it created. A pre-existing derived
+// topic survives and the call fails on it; the confirmed successes of a
+// partially failed call are still deleted; unrelated topics survive.
+func TestEdge_CreateTopicsCleansUpOnlyCreated(t *testing.T) {
+	cluster := testenv.Kfake(t)
+	brokers := cluster.ListenAddrs()
+	base := testenv.Topic(t, brokers, 1)
+
+	existing := base + "-alpha"      // pre-existing: the call must fail on it, and it must survive
+	beta := base + "-beta"           // confirmed created by the failing call: must be deleted
+	gamma := base + "-gamma"         // success path: created and deleted
+	delta := base + "-delta"         // success path: created and deleted
+	unrelated := base + "-unrelated" // created directly, never the helper's: must survive
+
+	mustCreate(t, brokers, existing, unrelated)
+	// The test owns existing and unrelated: delete them after the assertions.
+	// Registered first so the assertion cleanup (registered next) runs before it.
+	t.Cleanup(func() {
+		cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+		if err != nil {
+			t.Errorf("delete cleanup client: %v", err)
+			return
+		}
+		defer cl.Close()
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 30*time.Second)
+		defer cancel()
+		resp, err := kadm.NewClient(cl).DeleteTopics(ctx, existing, unrelated)
+		if err == nil {
+			err = resp.Error()
+		}
+		if err != nil {
+			t.Errorf("delete %s %s: %v", existing, unrelated, err)
+		}
+	})
+	t.Cleanup(func() {
+		// Runs after the subtests' cleanups.
+		for _, n := range []string{beta, gamma, delta} {
+			if listed(t, brokers, n)[n] {
+				t.Errorf("topic %s survived; want deleted", n)
+			}
+		}
+		for _, n := range []string{existing, unrelated} {
+			if !listed(t, brokers, n)[n] {
+				t.Errorf("topic %s was deleted; want it to survive", n)
+			}
+		}
+	})
+
+	t.Run("per-topic error fails after registering successes", func(t *testing.T) {
+		rec := &recordingTB{TB: t}
+		// The helper's Fatalf Goexits: run it in its own goroutine so the
+		// subtest survives the failure and keeps checking (the testenv pattern).
+		done := make(chan struct{})
+		go func() { defer close(done); createTopics(rec, brokers, existing, beta) }()
+		<-done
+		switch {
+		case rec.msg == "":
+			t.Error("createTopics returned despite the per-topic error; want Fatalf")
+		case !strings.Contains(rec.msg, existing):
+			t.Errorf("createTopics failed with %q; want it to name %s", rec.msg, existing)
+		}
+	})
+
+	t.Run("success", func(t *testing.T) {
+		createTopics(t, brokers, gamma, delta)
+		if got := listed(t, brokers, gamma, delta); !got[gamma] || !got[delta] {
+			t.Errorf("listed = %v, want both created topics", got)
+		}
+	})
+	// A request-level error (kadm's top-level error non-nil) leaves creation
+	// ambiguous; createTopics then registers no cleanup, so it cannot delete a
+	// topic it did not confirm creating. kfake cannot fault a CreateTopics
+	// request at the request level (its response carries no top-level error
+	// code), so that branch has no test here.
 }
