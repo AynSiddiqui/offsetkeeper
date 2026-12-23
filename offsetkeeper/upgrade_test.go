@@ -26,6 +26,9 @@ func TestPreCommitVeto(t *testing.T) {
 		"streaming":     {1000},
 	} {
 		t.Run(name, func(t *testing.T) {
+			if tc.window != 0 && testenv.ConsumerProtocol() {
+				t.Skip("KIP-848 runs the batch path (ServerSideBalancer); streaming never selects")
+			}
 			brokers := testenv.Brokers(t)
 			topic := testenv.Topic(t, brokers, 1)
 			group := testenv.Group(t)
