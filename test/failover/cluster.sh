@@ -7,11 +7,17 @@
 # per-invocation token, and publishes that file to the shared state path only
 # once everything is up and no other start published first: two concurrent
 # starts cannot share or overwrite one state file, and a losing start removes
-# nothing but its own (usually no) records. "down" removes exactly the
-# containers and the network recorded in the state file, verifies each one
-# carries the recorded token and is gone afterwards, keeps the state file when
-# a removal fails so a later run can retry, and touches nothing else on the
-# host.
+# nothing but its own (usually no) records. Each broker is created before it is
+# started and its ID is recorded before either can fail half-way, so a
+# container that exists but failed to start is still removed. "down" removes
+# exactly the containers and the network recorded in the state file, verifies
+# each one carries the recorded token and is gone afterwards, keeps the state
+# file when a removal fails so a later run can retry, and touches nothing else
+# on the host. A docker failure while checking a recorded resource is an
+# error, never an answer that the resource is gone: the state is kept.
+# "id" prints the container ID the state file records for a broker name, so
+# the harness faults the container this run created, never a name another run
+# may have reused.
 set -euo pipefail
 # The state path is per job when CI sets RUNNER_TEMP, so a concurrent job's
 # teardown never sees this job's state; OKW_FO_STATE overrides for manual runs.
@@ -34,30 +40,62 @@ network_token() {
   docker network inspect -f '{{index .Labels "okw-fo-run"}}' "$1" 2>/dev/null || true
 }
 
+# inspect_state runs a docker inspect command and prints present, gone or
+# error. Only docker's own "no such" answer means the resource is absent; any
+# other failure - a daemon down, a timeout, a permission - is an error, and
+# the caller must keep its state: the resource may well still exist, and
+# claiming it gone would lose the record of it.
+inspect_state() {
+  local out
+  if out=$("$@" 2>&1); then
+    echo present
+  elif printf '%s' "$out" | grep -qi 'no such'; then
+    echo gone
+  else
+    echo error
+  fi
+}
+
 # remove_recorded FILE removes exactly the resources FILE records, each
 # verified to carry FILE's token, and reports whether every removal succeeded.
 # A resource without the token is left alone: it is another run's. Containers
 # go first, whatever the file order: the network still holds them while a
 # broker is attached.
 remove_recorded() {
-  local file=$1 tok failed=0 kind id name
+  local file=$1 tok failed=0 kind id name state
   tok=$(head -1 "$file")
   while read -r kind id name; do
     [ "$kind" = container ] || continue
-    if ! docker inspect "$id" >/dev/null 2>&1; then
+    state=$(inspect_state docker inspect "$id")
+    case $state in
+    gone)
       echo "cluster.sh: $name ($id) is already gone"
       continue
-    fi
+      ;;
+    error)
+      echo "cluster.sh: cannot inspect $name ($id): the docker command failed; leaving it alone and keeping the state" >&2
+      failed=1
+      continue
+      ;;
+    esac
     [ "$(container_token "$id")" = "$tok" ] || { echo "cluster.sh: $name ($id) does not carry this run's token; leaving it alone" >&2; failed=1; continue; }
     docker rm -f -v "$id" >/dev/null || { echo "cluster.sh: could not remove $name ($id)" >&2; failed=1; continue; }
     [ -z "$(docker ps -aq --filter "id=$id")" ] || { echo "cluster.sh: $name ($id) is still present after removal" >&2; failed=1; }
   done <"$file"
   while read -r kind id name; do
     [ "$kind" = network ] || continue
-    if ! docker network inspect "$id" >/dev/null 2>&1; then
+    state=$(inspect_state docker network inspect "$id")
+    case $state in
+    gone)
       echo "cluster.sh: network $id is already gone"
       continue
-    fi
+      ;;
+    error)
+      echo "cluster.sh: cannot inspect network $id: the docker command failed; leaving it alone and keeping the state" >&2
+      failed=1
+      continue
+      ;;
+    esac
     [ "$(network_token "$id")" = "$tok" ] || { echo "cluster.sh: network $id does not carry this run's token; leaving it alone" >&2; failed=1; continue; }
     docker network rm "$id" >/dev/null 2>&1 || { echo "cluster.sh: could not remove network $id" >&2; failed=1; }
   done <"$file"
@@ -103,7 +141,10 @@ up)
   docker network create --label "okw-fo-run=$tok" okw-fo-net >/dev/null || abort "could not create network okw-fo-net (another start may own it)"
   echo "network okw-fo-net" >>"$priv"
   for i in 1 2 3; do
-    if ! id=$(docker run -d --name "okw-fo-k$i" --hostname "okw-fo-k$i" --network okw-fo-net \
+    # Created before started, and recorded before either can fail half-way: a
+    # docker run that fails after creating the container would otherwise leave
+    # it unrecorded, and this invocation would never remove it.
+    if ! id=$(docker create --name "okw-fo-k$i" --hostname "okw-fo-k$i" --network okw-fo-net \
       -p "127.0.0.1:2909$i:9092" --memory 2g --label "okw-fo-run=$tok" \
       -e KAFKA_NODE_ID=$i -e KAFKA_PROCESS_ROLES=broker,controller \
       -e KAFKA_LISTENERS=INTERNAL://:19092,CONTROLLER://:9093,HOST://:9092 \
@@ -116,9 +157,12 @@ up)
       -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=2 -e KAFKA_MIN_INSYNC_REPLICAS=2 -e KAFKA_DEFAULT_REPLICATION_FACTOR=3 \
       -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 -e KAFKA_HEAP_OPTS="-Xmx768m -Xms768m" \
       apache/kafka:4.4.0); then
-      abort "could not start okw-fo-k$i"
+      abort "could not create okw-fo-k$i"
     fi
     echo "container $id okw-fo-k$i" >>"$priv"
+    if ! docker start "$id" >/dev/null; then
+      abort "could not start okw-fo-k$i"
+    fi
   done
   # Publish: only one start can own the shared state file, and it is the one
   # that created the cluster. A start that loses here removes its own records.
@@ -139,6 +183,21 @@ down)
   fi
   rm -f "$state"
   echo "cluster.sh: the cluster this run created is gone" ;;
+id)
+  # id NAME prints the container ID the state file records for NAME. The
+  # harness faults and inspects the recorded ID, never the name: a name can be
+  # reused by another run once this run's container is gone.
+  [ -f "$state" ] || refuse "no state file at $state; this harness recorded no cluster"
+  want=${2:-}
+  [ -n "$want" ] || refuse "usage: cluster.sh id NAME"
+  found=""
+  while read -r kind cid name; do
+    if [ "$kind" = container ] && [ "$name" = "$want" ]; then
+      found=$cid
+    fi
+  done <"$state"
+  [ -n "$found" ] || refuse "the state file records no container named $want"
+  echo "$found" ;;
 *)
-  refuse "unknown command ${1}; use up or down" ;;
+  refuse "unknown command ${1}; use up, down or id" ;;
 esac

@@ -1,8 +1,9 @@
 // Package shell tests the ownership rules of test/failover/cluster.sh with a
 // docker stand-in, so they run without Docker and without the failover build
 // tag: a concurrent loser must remove nothing, a failed start must remove only
-// its own records, a failed cleanup must keep its state, and down must leave a
-// cluster it did not create alone.
+// its own records, a failed cleanup must keep its state, a docker daemon error
+// must keep its state rather than claim a recorded container gone, and down
+// must leave a cluster it did not create alone.
 package shell
 
 import (
@@ -21,9 +22,11 @@ const clusterSh = "../cluster.sh"
 
 // mockDocker stands in for the docker CLI. Its state is a registry directory:
 // containers/<name> holds "ID TOKEN", networks/<name> holds the TOKEN. Every
-// call is appended to MOCK_LOG. MOCK_FAIL_RUN names a container whose run
-// fails, MOCK_FAIL_RM fails every removal, and MOCK_DELAY_CREATE delays the
-// network create to open the concurrent-start race.
+// call is appended to MOCK_LOG. MOCK_FAIL_CREATE and MOCK_FAIL_START name a
+// container whose create, or whose start after a successful create, fails;
+// MOCK_FAIL_RM fails every removal; MOCK_DAEMON_DOWN fails every command the
+// way an unreachable daemon does; and MOCK_DELAY_CREATE delays the network
+// create to open the concurrent-start race.
 const mockDocker = `#!/usr/bin/env bash
 set -u
 reg=${MOCK_REGISTRY:?MOCK_REGISTRY required}
@@ -31,6 +34,10 @@ reg=${MOCK_REGISTRY:?MOCK_REGISTRY required}
 cmd=${1:-}
 shift 2>/dev/null || true
 log() { echo "mock docker: $*" >&2; }
+if [ -n "${MOCK_DAEMON_DOWN:-}" ]; then
+  echo "mock docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2
+  exit 1
+fi
 # containers_named TOKEN prints the names whose token matches, for debugging.
 case $cmd in
 ps)
@@ -103,6 +110,7 @@ network)
       [ -n "$fmt" ] && cat "$reg/networks/$target"
       exit 0
     fi
+    log "no such network $target"
     exit 1
     ;;
   rm)
@@ -114,7 +122,7 @@ network)
   *) log "unknown network subcommand $sub"; exit 1 ;;
   esac
   ;;
-run)
+create)
   tok="" name=""
   while [ $# -gt 0 ]; do
     case $1 in
@@ -126,8 +134,8 @@ run)
     *) shift ;;
     esac
   done
-  if [ -n "${MOCK_FAIL_RUN:-}" ] && [ "$name" = "$MOCK_FAIL_RUN" ]; then
-    log "run $name fails"
+  if [ -n "${MOCK_FAIL_CREATE:-}" ] && [ "$name" = "$MOCK_FAIL_CREATE" ]; then
+    log "create $name fails"
     exit 1
   fi
   if [ -f "$reg/containers/$name" ]; then
@@ -137,6 +145,20 @@ run)
   mkdir -p "$reg/containers"
   echo "cid-$name $tok" >"$reg/containers/$name"
   echo "cid-$name"
+  ;;
+start)
+  target=${1:-}
+  for f in "$reg/containers"/*; do
+    [ -e "$f" ] || continue
+    [ "$(cut -d' ' -f1 "$f")" = "$target" ] || continue
+    if [ -n "${MOCK_FAIL_START:-}" ] && [ "$(basename "$f")" = "$MOCK_FAIL_START" ]; then
+      log "start $(basename "$f") fails"
+      exit 1
+    fi
+    exit 0
+  done
+  log "no such container $target"
+  exit 1
   ;;
 inspect)
   fmt=""
@@ -150,6 +172,7 @@ inspect)
       exit 0
     fi
   done
+  log "no such object $target"
   exit 1
   ;;
 rm)
@@ -239,8 +262,8 @@ func registry(t *testing.T, reg string) (containers, networks []string) {
 }
 
 // TestUpDownRoundTrip is the happy path: up records the token, the network and
-// the three containers in the state file; down removes exactly them and the
-// state file; a second down removes nothing.
+// the three containers in the state file; id prints a recorded container's ID;
+// down removes exactly them and the state file; a second down removes nothing.
 func TestUpDownRoundTrip(t *testing.T) {
 	bin, reg := standIn(t)
 	dir := t.TempDir()
@@ -262,6 +285,14 @@ func TestUpDownRoundTrip(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(state + ".*"); len(left) != 0 {
 		t.Errorf("private state files left after up: %v", left)
+	}
+	// id answers with the recorded ID, so faults never name a container that
+	// might belong to another run, and refuses a name it never recorded.
+	if out, err = cluster(t, []string{"id", "okw-fo-k2"}, bin, reg, logP, state); err != nil || strings.TrimSpace(out) != "cid-okw-fo-k2" {
+		t.Errorf("id okw-fo-k2 = %q (%v), want cid-okw-fo-k2", out, err)
+	}
+	if out, err = cluster(t, []string{"id", "okw-fo-k9"}, bin, reg, logP, state); exitCode(err) != 1 {
+		t.Errorf("id of an unrecorded name = %q (%v), want a refusal", out, err)
 	}
 	if out, err = cluster(t, []string{"down"}, bin, reg, logP, state); err != nil {
 		t.Fatalf("down = %v: %s", err, out)
@@ -373,12 +404,14 @@ func TestConcurrentStarters(t *testing.T) {
 
 // TestFailedStartRemovesOnlyItsOwn: a start that fails midway removes the
 // containers and network it recorded, keeps no state file and exits as a
-// refusal, because it owns nothing afterwards.
+// refusal, because it owns nothing afterwards. A container that was created but
+// failed to start is recorded before the start, so it is removed too: its ID
+// was never lost with the failed docker run.
 func TestFailedStartRemovesOnlyItsOwn(t *testing.T) {
 	bin, reg := standIn(t)
 	dir := t.TempDir()
 	state, logP := filepath.Join(dir, "state"), filepath.Join(dir, "up.log")
-	out, err := cluster(t, []string{"up"}, bin, reg, logP, state, "MOCK_FAIL_RUN=okw-fo-k2")
+	out, err := cluster(t, []string{"up"}, bin, reg, logP, state, "MOCK_FAIL_START=okw-fo-k2")
 	if exitCode(err) != 2 {
 		t.Fatalf("up with a failing container = %v (exit %d): %s", err, exitCode(err), out)
 	}
@@ -395,10 +428,83 @@ func TestFailedStartRemovesOnlyItsOwn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("log = %v", err)
 	}
-	for _, want := range []string{"docker rm -f -v cid-okw-fo-k1", "docker network rm okw-fo-net"} {
+	for _, want := range []string{"docker rm -f -v cid-okw-fo-k1", "docker rm -f -v cid-okw-fo-k2", "docker network rm okw-fo-net"} {
 		if !strings.Contains(string(logged), want) {
 			t.Errorf("log lacks %q:\n%s", want, logged)
 		}
+	}
+}
+
+// TestFailedCreateRemovesOnlyItsOwn: a container that was never created leaves
+// nothing to remove, and the start that fails before it removes only the
+// records of the containers it did create.
+func TestFailedCreateRemovesOnlyItsOwn(t *testing.T) {
+	bin, reg := standIn(t)
+	dir := t.TempDir()
+	state, logP := filepath.Join(dir, "state"), filepath.Join(dir, "up.log")
+	out, err := cluster(t, []string{"up"}, bin, reg, logP, state, "MOCK_FAIL_CREATE=okw-fo-k2")
+	if exitCode(err) != 2 {
+		t.Fatalf("up with a failing create = %v (exit %d): %s", err, exitCode(err), out)
+	}
+	if _, err := os.Stat(state); !os.IsNotExist(err) {
+		t.Errorf("state file after a failed start = %v, want none", err)
+	}
+	if left, _ := filepath.Glob(state + ".*"); len(left) != 0 {
+		t.Errorf("private state files left after a failed start: %v", left)
+	}
+	if c, n := registry(t, reg); len(c) != 0 || len(n) != 0 {
+		t.Errorf("registry after a failed start = %v %v, want the failed start's own records gone", c, n)
+	}
+	logged, err := os.ReadFile(logP)
+	if err != nil {
+		t.Fatalf("log = %v", err)
+	}
+	if !strings.Contains(string(logged), "docker rm -f -v cid-okw-fo-k1") {
+		t.Errorf("log lacks the removal of the created container:\n%s", logged)
+	}
+	if strings.Contains(string(logged), "cid-okw-fo-k2") {
+		t.Errorf("log removed a container that was never created:\n%s", logged)
+	}
+}
+
+// TestDaemonErrorKeepsState: a docker failure while checking a recorded
+// resource is not an answer that the resource is gone. down must not claim the
+// recorded containers gone, must keep the state file for a retry, and must
+// leave the registry untouched.
+func TestDaemonErrorKeepsState(t *testing.T) {
+	bin, reg := standIn(t)
+	dir := t.TempDir()
+	state, logP := filepath.Join(dir, "state"), filepath.Join(dir, "down.log")
+	if err := os.MkdirAll(filepath.Join(reg, "containers"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(reg, "networks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reg, "containers", "okw-fo-k1"), []byte("cid-okw-fo-k1 aaaaaaaa\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reg, "networks", "okw-fo-net"), []byte("aaaaaaaa\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(state, []byte("aaaaaaaa\nnetwork okw-fo-net\ncontainer cid-okw-fo-k1 okw-fo-k1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := cluster(t, []string{"down"}, bin, reg, logP, state, "MOCK_DAEMON_DOWN=1")
+	if exitCode(err) != 1 {
+		t.Fatalf("down with a daemon error = %v (exit %d): %s", err, exitCode(err), out)
+	}
+	if strings.Contains(out, "already gone") {
+		t.Errorf("down claimed a recorded resource gone on a daemon error: %s", out)
+	}
+	if !strings.Contains(out, "cannot inspect") {
+		t.Errorf("down output lacks the inspect failure: %s", out)
+	}
+	if c, n := registry(t, reg); len(c) != 1 || len(n) != 1 {
+		t.Errorf("registry after a failed down = %v %v, want the records untouched", c, n)
+	}
+	if _, err := os.Stat(state); err != nil {
+		t.Errorf("state file removed by a failed down = %v, want kept", err)
 	}
 }
 
@@ -409,7 +515,7 @@ func TestCleanupFailureKeepsState(t *testing.T) {
 	bin, reg := standIn(t)
 	dir := t.TempDir()
 	state, logP := filepath.Join(dir, "state"), filepath.Join(dir, "up.log")
-	out, err := cluster(t, []string{"up"}, bin, reg, logP, state, "MOCK_FAIL_RUN=okw-fo-k2", "MOCK_FAIL_RM=1")
+	out, err := cluster(t, []string{"up"}, bin, reg, logP, state, "MOCK_FAIL_START=okw-fo-k2", "MOCK_FAIL_RM=1")
 	if exitCode(err) != 1 {
 		t.Fatalf("up with a failing cleanup = %v (exit %d): %s", err, exitCode(err), out)
 	}
@@ -421,7 +527,9 @@ func TestCleanupFailureKeepsState(t *testing.T) {
 		t.Fatalf("kept private states = %v, want one", left)
 	}
 	priv := left[0]
-	if c, n := registry(t, reg); len(c) != 1 || len(n) != 1 {
+	// k1 was created and started, k2 created before its failing start: both
+	// records are kept, with the network, when every removal fails.
+	if c, n := registry(t, reg); len(c) != 2 || len(n) != 1 {
 		t.Errorf("registry after a failed cleanup = %v %v, want the unremovable records kept", c, n)
 	}
 	if out, err = cluster(t, []string{"down"}, bin, reg, logP, priv, "MOCK_FAIL_RM=1"); exitCode(err) != 1 {

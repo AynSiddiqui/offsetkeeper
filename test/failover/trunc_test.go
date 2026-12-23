@@ -168,17 +168,21 @@ func TestTruncation(t *testing.T) {
 			t.Errorf("group %s runs protocol %q on the broker, want cooperative-sticky", g, ds[g].Protocol)
 		}
 	}
-	if err := docker("kill", "-s", "KILL", "okw-fo-k2"); err != nil {
-		t.Fatalf("kill okw-fo-k2: %v", err)
+	// Fault the recorded IDs, never the names: a name can be reused by another
+	// run once this run's container is gone, and the harness must only touch
+	// what it created.
+	k1, k2 := brokerID(t, "okw-fo-k1"), brokerID(t, "okw-fo-k2")
+	if err := docker("kill", "-s", "KILL", k2); err != nil {
+		t.Fatalf("kill %s: %v", k2, err)
 	}
 	wait("ISR is only node 1", state(func(p kadm.PartitionDetail) bool { return len(p.ISR) == 1 && p.ISR[0] == 1 }))
 	produce(100, 50)
 	wait("all groups committed 150", committed(150))
-	if err := docker("kill", "-s", "KILL", "okw-fo-k1"); err != nil {
-		t.Fatalf("kill okw-fo-k1: %v", err)
+	if err := docker("kill", "-s", "KILL", k1); err != nil {
+		t.Fatalf("kill %s: %v", k1, err)
 	}
-	if err := docker("start", "okw-fo-k2"); err != nil {
-		t.Fatalf("start okw-fo-k2: %v", err)
+	if err := docker("start", k2); err != nil {
+		t.Fatalf("start %s: %v", k2, err)
 	}
 	wait("node 2 leads after an unclean election", state(func(p kadm.PartitionDetail) bool { return p.Leader == 2 }))
 	// The 45s clock starts at the observed election, not after the replacement
