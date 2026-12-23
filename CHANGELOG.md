@@ -10,6 +10,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ### Changed
 
+- The `MaxConcurrency` warning on the batch path no longer ends with a stale claim about one handler per partition.
 - `CONTRACT.md` guarantee 17 and `COMPATIBILITY.md` now claim only what was observed for an `OffsetCommit` v10 commit across a topic recreation: after the group coordinator has applied the recreation, the tested broker rejects the old topic id; before then a coordinator may accept the commit, and whether it can move the recreated topic's offset is not established.
 
 ## [v0.5.0] - 2026-12-11
