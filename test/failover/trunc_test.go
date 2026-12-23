@@ -188,24 +188,31 @@ func TestTruncation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListEndOffsets = %v", err)
 	}
-	truncatedEnd := int64(-1)
+	// The shrink proof needs a valid end: a partition error or a negative
+	// offset proves nothing about the log, however far below 150 it sits.
 	if e, ok := ends.Lookup(topic, 0); !ok {
 		t.Fatalf("ListEndOffsets did not answer for the truncated topic")
+	} else if e.Err != nil {
+		t.Fatalf("ListEndOffsets for the truncated topic: %v", e.Err)
+	} else if e.Offset < 0 {
+		t.Fatalf("log end after the election is %d, want a valid non-negative end: the shrink proof needs an end", e.Offset)
 	} else if e.Offset >= 150 {
 		t.Fatalf("log end after the election is %d, want a shrink below 150: the truncation did not happen", e.Offset)
 	} else {
-		truncatedEnd = e.Offset
-		logf("log end after truncation: %d (the groups had committed 150)", truncatedEnd)
+		logf("log end after truncation: %d (the groups had committed 150)", e.Offset)
 	}
 	// Sample the committed offsets while the Runs stop: no group may move off
 	// 150. Each sample uses a fresh client: a coordinator migration can leave a
 	// long-lived client's route stale, and one stale read must not fail the
-	// run. A deviation is only recorded when two re-reads agree on it: a real
-	// backward commit persists, a migration read does not, and G17 allows
-	// rewinds, so a lone deviating read is only a hypothesis. A sample that
-	// cannot answer (a faulted broker, a partition error, re-reads that do not
-	// agree) is inconclusive and counted, not failed: the check claims no more
-	// than the confirmed samples.
+	// run. A deviation is only recorded when the first read and two re-reads
+	// agree on it: a real backward commit persists, a migration read does not,
+	// and G17 allows rewinds, so a lone deviating read is only a hypothesis. A
+	// missing checkpoint (-1) that agrees across all three reads is a
+	// confirmed deviation too, so the agreement is tracked with its own boolean
+	// and not with a -1 sentinel. A sample that cannot answer (a faulted
+	// broker, a partition error, re-reads that do not agree) is inconclusive
+	// and counted, not failed: the check claims no more than the confirmed
+	// samples.
 	type deviation struct {
 		group string
 		at    time.Duration
@@ -245,21 +252,17 @@ func TestTruncation(t *testing.T) {
 					if o.At == 150 {
 						continue
 					}
-					confirmed := o.At
+					confirmed, agreed := o.At, true
 					for range 2 {
 						time.Sleep(300 * time.Millisecond)
 						os2, err := sadm.FetchOffsetsForTopics(context.Background(), g, topic)
-						o2, ok := os2.Lookup(topic, 0)
-						if err != nil || !ok || o2.Err != nil {
-							confirmed = -1
-							break
-						}
-						if o2.At != confirmed {
-							confirmed = -1
+						o2, ok2 := os2.Lookup(topic, 0)
+						if err != nil || !ok2 || o2.Err != nil || o2.At != confirmed {
+							agreed = false
 							break
 						}
 					}
-					if confirmed != -1 {
+					if agreed {
 						devMu.Lock()
 						deviations = append(deviations, deviation{g, time.Since(electionAt).Round(10 * time.Millisecond), confirmed})
 						devMu.Unlock()
@@ -327,6 +330,10 @@ func TestTruncation(t *testing.T) {
 	mu.Unlock()
 	devMu.Lock()
 	for _, d := range deviations {
+		if d.off < 0 {
+			t.Errorf("%s: its committed offset went missing at %.1fs after the election, want it to stay at 150", d.group, d.at.Seconds())
+			continue
+		}
 		t.Errorf("%s: committed %d at %.1fs after the election, want it to stay at 150", d.group, d.off, d.at.Seconds())
 	}
 	devMu.Unlock()
