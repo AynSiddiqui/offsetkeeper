@@ -635,3 +635,61 @@ func TestTimelyReplyBlockedByStateLock(t *testing.T) {
 		t.Errorf("window %d, %d requests, %d kicks; want popped, nothing resent, no kick", n, l.sent.n.Load(), len(w.kick))
 	}
 }
+
+// A contradictory response that repeats a partition — code 0 then a failure —
+// fails the commit on the nonzero code instead of reporting the first result's
+// success: the batch path, whose commit a full Run makes.
+func TestPriorDuplicateResult(t *testing.T) {
+	cluster := testenv.Kfake(t)
+	bs := cluster.ListenAddrs()
+	topic := testenv.Topic(t, bs, 1)
+	group := testenv.Group(t)
+	testenv.Produce(t, bs, records(topic, 1)...)
+	cluster.ControlKey(int16(kmsg.OffsetCommit), func(req kmsg.Request) (kmsg.Response, error, bool) {
+		cluster.KeepControl()
+		q := req.(*kmsg.OffsetCommitRequest).Topics[0]
+		resp := req.ResponseKind().(*kmsg.OffsetCommitResponse)
+		resp.Topics = []kmsg.OffsetCommitResponseTopic{{Topic: q.Topic, TopicID: q.TopicID,
+			Partitions: []kmsg.OffsetCommitResponseTopicPartition{{Partition: 0}, {Partition: 0, ErrorCode: kerr.TopicAuthorizationFailed.Code}}}}
+		return resp, nil, true
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cfg := streamConfig(bs, topic, group, kgo.OnPartitionsRevoked(func(context.Context, *kgo.Client, map[string][]int32) {}))
+	cfg.Ordering = ByPartition
+	var ev CommitEvent
+	cfg.Hooks.OnCommit = func(e CommitEvent) { ev = e; cancel() }
+	err := Run(ctx, cfg)
+	got := testenv.Committed(t, bs, group, topic)
+	t.Log("event", ev, "commit", got, "err", err)
+	if err == nil || ev.Err == nil {
+		t.Fail()
+	}
+}
+
+// The streaming verdict takes the same rule: any nonzero code among a
+// partition's results is the verdict, even after a code 0.
+func TestDuplicateCommitResultFails(t *testing.T) {
+	c, brokers, topic := faults(t, 1)
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{})
+	l.assigned(1)
+	l.produce(0, "a0")
+	l.settled(0, 1, 1)
+	c.ControlKey(int16(kmsg.OffsetCommit), func(r kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		req := r.(*kmsg.OffsetCommitRequest)
+		q := req.Topics[0]
+		resp := req.ResponseKind().(*kmsg.OffsetCommitResponse)
+		resp.Topics = []kmsg.OffsetCommitResponseTopic{{Topic: q.Topic, TopicID: q.TopicID,
+			Partitions: []kmsg.OffsetCommitResponseTopicPartition{{Partition: 0}, {Partition: 0, ErrorCode: kerr.TopicAuthorizationFailed.Code}}}}
+		return resp, nil, true
+	})
+	l.w.commitBackground()
+	if got := l.commits(); len(got) != 1 || !errors.Is(got[0].Err, kerr.TopicAuthorizationFailed) {
+		t.Errorf("events %+v, want the duplicate's failure, not its first result", got)
+	}
+	if _, n := l.state(0); n != 1 {
+		t.Errorf("window %d, want the record kept uncommitted", n)
+	}
+	stopped(t, l.w, "offsetkeeper: commit: "+topic+"/0 offset 1: TOPIC_AUTHORIZATION_FAILED")
+}

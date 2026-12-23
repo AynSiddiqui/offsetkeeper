@@ -198,7 +198,9 @@ wait:
 }
 
 // verdict is what r says about c: nil only for an explicit code 0. A response
-// names its topics by id when the request did, else by name.
+// names its topics by id when the request did, else by name. A response may
+// repeat a partition, so any nonzero code among its results for the partition
+// is the verdict, even one after a code 0.
 func verdict(c claim, r reply) error {
 	if r.err != nil {
 		return r.err
@@ -206,17 +208,24 @@ func verdict(c claim, r reply) error {
 	if r.resp.Version < 1 { // v0 has no member or generation: nothing fenced it
 		return errOffsetCommitV0
 	}
+	var found bool
 	for _, t := range r.resp.Topics {
 		if t.TopicID != noID && t.TopicID != c.topicID || t.TopicID == noID && t.Topic != c.ev.Topic {
 			continue
 		}
 		for _, p := range t.Partitions {
 			if p.Partition == c.ev.Partition {
-				return kerr.ErrorForCode(p.ErrorCode)
+				found = true
+				if e := kerr.ErrorForCode(p.ErrorCode); e != nil {
+					return e
+				}
 			}
 		}
 	}
-	return errNoResult
+	if !found {
+		return errNoResult
+	}
+	return nil
 }
 
 // ownershipMoved reports whether the broker refused a commit because the group

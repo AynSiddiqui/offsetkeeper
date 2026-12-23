@@ -722,7 +722,9 @@ func (w *worker) commitBatch(ctx context.Context, records []*kgo.Record, stoppin
 // commitConfirmed commits records like kgo.CommitRecords, which reports only
 // the errors a response carries: a response may leave a requested partition
 // out, and that partition is then not confirmed. Here every requested
-// partition must come back with code 0, or the error names the first left out.
+// partition must come back with code 0 — a response that repeats it and
+// carries any other code fails on that code — or the error names the first
+// left out.
 func commitConfirmed(ctx context.Context, cl *kgo.Client, records []*kgo.Record) error {
 	offsets := map[string]map[int32]kgo.EpochOffset{}
 	for _, r := range records {
@@ -744,12 +746,10 @@ func commitConfirmed(ctx context.Context, cl *kgo.Client, records []*kgo.Record)
 		}
 		for _, rt := range req.Topics {
 			for _, rp := range rt.Partitions {
-				code, ok := confirmed(resp, rt, rp.Partition)
-				if !ok {
-					rerr = fmt.Errorf("%s/%d: %w", rt.Topic, rp.Partition, errNoResult)
-					return
-				}
-				if e := kerr.ErrorForCode(code); e != nil {
+				if e := confirmed(resp, rt, rp.Partition); e != nil {
+					if errors.Is(e, errNoResult) {
+						e = fmt.Errorf("%s/%d: %w", rt.Topic, rp.Partition, e)
+					}
 					rerr = e
 					return
 				}
@@ -759,20 +759,30 @@ func commitConfirmed(ctx context.Context, cl *kgo.Client, records []*kgo.Record)
 	return rerr
 }
 
-// confirmed finds the response's code for reqTopic's partition: a response
-// names its topics by id when the request did, else by name.
-func confirmed(resp *kmsg.OffsetCommitResponse, reqTopic kmsg.OffsetCommitRequestTopic, partition int32) (int16, bool) {
+// confirmed is the response's verdict for reqTopic's partition: a response
+// names its topics by id when the request did, else by name. A response may
+// repeat a partition, so any nonzero code among its results for the partition
+// is the verdict, even one after a code 0; a partition the response leaves out
+// entirely is errNoResult.
+func confirmed(resp *kmsg.OffsetCommitResponse, reqTopic kmsg.OffsetCommitRequestTopic, partition int32) error {
+	var found bool
 	for _, t := range resp.Topics {
 		if t.TopicID != noID && t.TopicID != reqTopic.TopicID || t.TopicID == noID && t.Topic != reqTopic.Topic {
 			continue
 		}
 		for _, p := range t.Partitions {
 			if p.Partition == partition {
-				return p.ErrorCode, true
+				found = true
+				if e := kerr.ErrorForCode(p.ErrorCode); e != nil {
+					return e
+				}
 			}
 		}
 	}
-	return 0, false
+	if !found {
+		return errNoResult
+	}
+	return nil
 }
 
 // commitClockContext composes kgo's pre-commit context callback with one the
