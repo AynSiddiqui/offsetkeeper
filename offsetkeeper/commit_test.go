@@ -53,9 +53,18 @@ type live struct {
 type liveOpts struct {
 	zeroIDs bool
 	g       *gated // nil: every record settles at once
+	bp      bool   // ByPartition instead of the ByKey default
 	mut     func(*Config)
 	opts    []kgo.Opt
 	hook    func(CommitEvent)
+}
+
+// streamOrder names the ordering liveOpts.bp selects, for a subtest name.
+func streamOrder(bp bool) string {
+	if bp {
+		return orderingName(ByPartition)
+	}
+	return orderingName(ByKey)
 }
 
 // consume starts a streaming consumer of topic and waits for its assignment.
@@ -65,6 +74,9 @@ func consume(t *testing.T, brokers []string, topic, group string, o liveOpts) *l
 	opts := append([]kgo.Opt{kgo.WithHooks(l.sent), kgo.HeartbeatInterval(100 * time.Millisecond)}, o.opts...)
 	cfg := streamConfig(brokers, topic, group, opts...)
 	cfg.MaxAttempts = 1
+	if o.bp {
+		cfg.Ordering = ByPartition
+	}
 	if o.g != nil {
 		cfg.Handler = o.g.handle
 	}
@@ -325,9 +337,15 @@ func TestCommitTimerNotArmedForGap(t *testing.T) {
 }
 
 func TestStaleSnapshotCommitFenced(t *testing.T) {
+	for _, bp := range []bool{false, true} {
+		t.Run(streamOrder(bp), func(t *testing.T) { testStaleSnapshotCommitFenced(t, bp) })
+	}
+}
+
+func testStaleSnapshotCommitFenced(t *testing.T, bp bool) {
 	brokers := testenv.Brokers(t)
 	topic, group := testenv.Topic(t, brokers, 2), testenv.Group(t)
-	l := consume(t, brokers, topic, group, liveOpts{opts: []kgo.Opt{kgo.InstanceID("fence-" + group)}})
+	l := consume(t, brokers, topic, group, liveOpts{opts: []kgo.Opt{kgo.InstanceID("fence-" + group)}, bp: bp})
 	l.assigned(2)
 	l.produce(0, "a0", "a1", "a2")
 	l.settled(0, 3, 3)
@@ -488,10 +506,16 @@ func TestStreamingStaticMembershipFenced(t *testing.T) {
 }
 
 func TestCommitDoesNotCrossTopicRecreation(t *testing.T) {
+	for _, bp := range []bool{false, true} {
+		t.Run(streamOrder(bp), func(t *testing.T) { testCommitDoesNotCrossTopicRecreation(t, bp) })
+	}
+}
+
+func testCommitDoesNotCrossTopicRecreation(t *testing.T, bp bool) {
 	brokers := testenv.Brokers(t)
 	topic, group := testenv.Topic(t, brokers, 1), testenv.Group(t)
 	answered := &commitResponder{}
-	l := consume(t, brokers, topic, group, liveOpts{opts: []kgo.Opt{kgo.WithHooks(answered)}})
+	l := consume(t, brokers, topic, group, liveOpts{opts: []kgo.Opt{kgo.WithHooks(answered)}, bp: bp})
 	l.assigned(1)
 	l.produce(0, "a0", "a1")
 	l.settled(0, 2, 2)
@@ -798,40 +822,50 @@ func TestZeroIDAdoptsOnlyOnEmptyLedger(t *testing.T) {
 }
 
 func TestPartialCommitResponsePopsOnlyConfirmed(t *testing.T) {
-	for name, zero := range map[string]bool{"by topic id": false, "by name": true} {
-		t.Run(name, func(t *testing.T) {
-			c, brokers, topic := faults(t, 3)
-			l := consume(t, brokers, topic, testenv.Group(t), liveOpts{zeroIDs: zero})
-			l.assigned(3)
-			for p := range int32(3) {
-				l.produce(p, "a0")
-				l.settled(p, 1, 1)
-			}
-			c.ControlKey(int16(kmsg.OffsetCommit), func(r kmsg.Request) (kmsg.Response, error, bool) {
-				return respond(r.(*kmsg.OffsetCommitRequest), map[int32]int16{0: 0, 1: kerr.RebalanceInProgress.Code}), nil, true
-			})
-			if !l.w.commitBackground() {
-				t.Error("nothing to retry")
-			}
-			for p, want := range map[int32]int{0: 0, 1: 1, 2: 1} {
-				if _, n := l.state(p); n != want {
-					t.Errorf("partition %d window %d, want %d", p, n, want)
-				}
-			}
-			failed := map[int32]bool{}
-			for _, e := range l.commits() {
-				failed[e.Partition] = e.Err != nil
-			}
-			if want := map[int32]bool{0: false, 1: true, 2: true}; !maps.Equal(failed, want) {
-				t.Errorf("failed partitions %v, want %v (%+v)", failed, want, l.commits())
-			}
-		})
+	for _, bp := range []bool{false, true} {
+		for name, zero := range map[string]bool{"by topic id": false, "by name": true} {
+			t.Run(streamOrder(bp)+"/"+name, func(t *testing.T) { testPartialCommitResponsePopsOnlyConfirmed(t, bp, zero) })
+		}
+	}
+}
+
+func testPartialCommitResponsePopsOnlyConfirmed(t *testing.T, bp, zero bool) {
+	c, brokers, topic := faults(t, 3)
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{zeroIDs: zero, bp: bp})
+	l.assigned(3)
+	for p := range int32(3) {
+		l.produce(p, "a0")
+		l.settled(p, 1, 1)
+	}
+	c.ControlKey(int16(kmsg.OffsetCommit), func(r kmsg.Request) (kmsg.Response, error, bool) {
+		return respond(r.(*kmsg.OffsetCommitRequest), map[int32]int16{0: 0, 1: kerr.RebalanceInProgress.Code}), nil, true
+	})
+	if !l.w.commitBackground() {
+		t.Error("nothing to retry")
+	}
+	for p, want := range map[int32]int{0: 0, 1: 1, 2: 1} {
+		if _, n := l.state(p); n != want {
+			t.Errorf("partition %d window %d, want %d", p, n, want)
+		}
+	}
+	failed := map[int32]bool{}
+	for _, e := range l.commits() {
+		failed[e.Partition] = e.Err != nil
+	}
+	if want := map[int32]bool{0: false, 1: true, 2: true}; !maps.Equal(failed, want) {
+		t.Errorf("failed partitions %v, want %v (%+v)", failed, want, l.commits())
 	}
 }
 
 func TestAckGateSuspendsCommit(t *testing.T) {
+	for _, bp := range []bool{false, true} {
+		t.Run(streamOrder(bp), func(t *testing.T) { testAckGateSuspendsCommit(t, bp) })
+	}
+}
+
+func testAckGateSuspendsCommit(t *testing.T, bp bool) {
 	brokers := testenv.Brokers(t)
-	l := consume(t, brokers, testenv.Topic(t, brokers, 1), testenv.Group(t), liveOpts{})
+	l := consume(t, brokers, testenv.Topic(t, brokers, 1), testenv.Group(t), liveOpts{bp: bp})
 	l.assigned(1)
 	l.produce(0, "a0")
 	l.settled(0, 1, 1)
@@ -885,8 +919,14 @@ func TestCommitSkipsEmptyMember(t *testing.T) {
 }
 
 func TestLostCommitsNothing(t *testing.T) {
+	for _, bp := range []bool{false, true} {
+		t.Run(streamOrder(bp), func(t *testing.T) { testLostCommitsNothing(t, bp) })
+	}
+}
+
+func testLostCommitsNothing(t *testing.T, bp bool) {
 	brokers := testenv.Brokers(t)
-	l := consume(t, brokers, testenv.Topic(t, brokers, 2), testenv.Group(t), liveOpts{})
+	l := consume(t, brokers, testenv.Topic(t, brokers, 2), testenv.Group(t), liveOpts{bp: bp})
 	l.assigned(2)
 	l.produce(0, "a0")
 	l.produce(1, "b0")
@@ -1017,9 +1057,15 @@ func TestCommitFatalErrorStopsRun(t *testing.T) {
 }
 
 func TestCommitTimeoutPopsNothing(t *testing.T) {
+	for _, bp := range []bool{false, true} {
+		t.Run(streamOrder(bp), func(t *testing.T) { testCommitTimeoutPopsNothing(t, bp) })
+	}
+}
+
+func testCommitTimeoutPopsNothing(t *testing.T, bp bool) {
 	shortCommits(t, 300*time.Millisecond)
 	c, brokers, topic := faults(t, 1)
-	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{})
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{bp: bp})
 	l.assigned(1)
 	l.produce(0, "a0")
 	l.settled(0, 1, 1)
@@ -1039,12 +1085,13 @@ func TestCommitTimeoutPopsNothing(t *testing.T) {
 
 // pending starts a commit that the broker holds until release and lets its local
 // wait expire.
-func pending(t *testing.T) (*live, func()) {
+func pending(t *testing.T, bp bool) (*live, func()) {
 	t.Helper()
 	shortCommits(t, 500*time.Millisecond)
 	c, brokers, topic := faults(t, 1)
 	var settled atomic.Int64
 	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{
+		bp:  bp,
 		mut: func(c *Config) { c.Hooks.OnSettled = func(SettleEvent) { settled.Add(1) } },
 	})
 	l.assigned(1)
@@ -1059,7 +1106,7 @@ func pending(t *testing.T) (*live, func()) {
 }
 
 func TestNoSecondCommitWhileFirstOutstanding(t *testing.T) {
-	l, release := pending(t)
+	l, release := pending(t, false)
 	l.produce(0, "a1")
 	l.settled(0, 2, 2)
 	if again := l.w.commitBackground(); !again || l.sent.n.Load() != 1 {
@@ -1089,7 +1136,13 @@ func TestNoBackgroundCommitAfterCancel(t *testing.T) {
 }
 
 func TestFinalCommitDuringOutstandingBackground(t *testing.T) {
-	l, release := pending(t)
+	for _, bp := range []bool{false, true} {
+		t.Run(streamOrder(bp), func(t *testing.T) { testFinalCommitDuringOutstandingBackground(t, bp) })
+	}
+}
+
+func testFinalCommitDuringOutstandingBackground(t *testing.T, bp bool) {
+	l, release := pending(t, bp)
 	done := make(chan error, 1)
 	go func() { done <- l.w.commitFinal(l.parts()) }()
 	eventually(t, "the final request on the wire", func() bool { return l.sent.n.Load() == 2 })
@@ -1103,7 +1156,7 @@ func TestFinalCommitDuringOutstandingBackground(t *testing.T) {
 }
 
 func TestLateCommitSuccessPopsNothing(t *testing.T) {
-	l, release := pending(t)
+	l, release := pending(t, false)
 	select {
 	case <-l.w.kick: // the settle's
 	default:
@@ -1186,7 +1239,7 @@ func TestRetriedCommitEarlierAttemptLandsLate(t *testing.T) {
 }
 
 func TestRunWaitsOutstandingCommitCall(t *testing.T) {
-	l, _ := pending(t)
+	l, _ := pending(t, false)
 	l.w.cancel()
 	done := make(chan struct{})
 	go func() { defer close(done); l.w.wg.Wait() }()

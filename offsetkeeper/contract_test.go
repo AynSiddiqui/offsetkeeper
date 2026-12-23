@@ -760,40 +760,50 @@ func TestRetryBackoffStopsOnShutdown(t *testing.T) {
 }
 
 // A failed OffsetCommit makes Run return that error. Needs fault injection, so kfake only.
+// Both paths: the batch path commits once per poll; streaming commits as
+// records settle and keeps the first fatal error.
 func TestCommitErrorStopsRun(t *testing.T) {
 	if os.Getenv("OFFSETKEEPER_BROKERS") != "" {
 		t.Skip("injects an OffsetCommit failure with kfake's ControlKey; a real broker cannot be told to fail")
 	}
-	cluster, ctx := testenv.Kfake(t), harness.Ctx(t)
-	brokers := cluster.ListenAddrs()
-	e := harness.Env{Brokers: brokers, Topic: testenv.Topic(t, brokers, 1), Group: testenv.Group(t), Partitions: 1}
-	e.Produce(t, "r", 3)
+	for name, fallback := range map[string]bool{"batch": true, "streaming": false} {
+		t.Run(name, func(t *testing.T) {
+			cluster, ctx := testenv.Kfake(t), harness.Ctx(t)
+			brokers := cluster.ListenAddrs()
+			e := harness.Env{Brokers: brokers, Topic: testenv.Topic(t, brokers, 1), Group: testenv.Group(t), Partitions: 1}
+			e.Produce(t, "r", 3)
 
-	// Non-retriable, so kgo hands it to Run instead of retrying it away.
-	cluster.ControlKey(int16(kmsg.OffsetCommit), func(req kmsg.Request) (kmsg.Response, error, bool) {
-		cluster.KeepControl()
-		resp := req.ResponseKind().(*kmsg.OffsetCommitResponse)
-		for _, rt := range req.(*kmsg.OffsetCommitRequest).Topics {
-			st := kmsg.NewOffsetCommitResponseTopic()
-			st.Topic = rt.Topic
-			for _, rp := range rt.Partitions {
-				sp := kmsg.NewOffsetCommitResponseTopicPartition()
-				sp.Partition = rp.Partition
-				sp.ErrorCode = kerr.OffsetMetadataTooLarge.Code
-				st.Partitions = append(st.Partitions, sp)
+			// Non-retriable, so kgo hands it to Run instead of retrying it away.
+			cluster.ControlKey(int16(kmsg.OffsetCommit), func(req kmsg.Request) (kmsg.Response, error, bool) {
+				cluster.KeepControl()
+				resp := req.ResponseKind().(*kmsg.OffsetCommitResponse)
+				for _, rt := range req.(*kmsg.OffsetCommitRequest).Topics {
+					st := kmsg.NewOffsetCommitResponseTopic()
+					st.Topic, st.TopicID = rt.Topic, rt.TopicID // v10 names a topic by id only
+					for _, rp := range rt.Partitions {
+						sp := kmsg.NewOffsetCommitResponseTopicPartition()
+						sp.Partition = rp.Partition
+						sp.ErrorCode = kerr.OffsetMetadataTooLarge.Code
+						st.Partitions = append(st.Partitions, sp)
+					}
+					resp.Topics = append(resp.Topics, st)
+				}
+				return resp, nil, true
+			})
+
+			var c harness.Calls
+			cfg := e.Cfg(func(_ context.Context, rec *kgo.Record) error { c.Add(rec, ""); return nil })
+			if fallback {
+				cfg.ClientOpts = append(cfg.ClientOpts, kgo.OnPartitionsRevoked(func(context.Context, *kgo.Client, map[string][]int32) {}))
 			}
-			resp.Topics = append(resp.Topics, st)
-		}
-		return resp, nil, true
-	})
-
-	var c harness.Calls
-	err := harness.Start(t, ctx, e.Cfg(func(_ context.Context, rec *kgo.Record) error { c.Add(rec, ""); return nil })).Wait(t, harness.WaitFor)
-	if !errors.Is(err, kerr.OffsetMetadataTooLarge) {
-		t.Fatalf("Run returned %v, want the commit error", err)
-	}
-	if got := e.Committed(t); len(got) != 0 {
-		t.Errorf("committed %v though every commit failed", got)
+			err := harness.Start(t, ctx, cfg).Wait(t, harness.WaitFor)
+			if !errors.Is(err, kerr.OffsetMetadataTooLarge) {
+				t.Fatalf("Run returned %v, want the commit error", err)
+			}
+			if got := e.Committed(t); len(got) != 0 {
+				t.Errorf("committed %v though every commit failed", got)
+			}
+		})
 	}
 }
 

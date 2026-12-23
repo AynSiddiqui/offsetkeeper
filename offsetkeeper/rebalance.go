@@ -10,7 +10,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// The group callbacks of a ByKey client. They can run inside kgo.NewClient, so
+// The group callbacks of a streaming client. They can run inside kgo.NewClient, so
 // they use their cl argument, never w.cl. Each does nothing off the streaming
 // path. While one runs, kgo lets no poll return.
 

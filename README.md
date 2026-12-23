@@ -89,7 +89,7 @@ Runnable programs in [examples/](examples/), each with sample output:
 | Use offsetkeeper when | Look elsewhere when |
 |---|---|
 | Losing a record is worse than handling it twice | You need exactly-once processing: delivery is at-least-once, so side effects must be idempotent |
-| Records must be handled in order per partition, or per key with distinct keys of a partition concurrent ([`Ordering: ByKey`](#key-ordered-concurrency)) | One slow record must never delay its partition: with `ByPartition` the next poll waits for the whole batch, and with `ByKey` a stuck key pauses the partition once `PartitionWindow` records wait to be committed |
+| Records must be handled in order per partition, or per key with distinct keys of a partition concurrent ([`Ordering: ByKey`](#key-ordered-concurrency)) | One slow record must never delay its partition: a held record pauses only its partition, once `PartitionWindow` records wait to be committed |
 | A bad record should be retried, then parked in a DLQ | You need non-blocking retry topics: retries here block their partition (only their key with `ByKey`) |
 | You run Kafka or a wire-compatible broker such as Redpanda | You use Pulsar, RabbitMQ or another protocol |
 | Handlers take one record at a time | You need a batch handler API |
@@ -123,22 +123,24 @@ Both are Java; notes checked 2026-12-02.
 [docs/CONTRACT.md](docs/CONTRACT.md) is the full contract; each guarantee there names the test that proves it.
 
 - **At-least-once delivery.** Handlers may see a record more than once and must be idempotent.
-- **Per-partition order.** With the default `Ordering: ByPartition`, records are handled sequentially in offset order within a partition; with `ByKey`, order is per key instead. There is no order across partitions.
+- **Per-partition order.** With the default `Ordering: ByPartition`, records are handled sequentially in offset order within a partition, and a held record blocks only its own partition; with `ByKey`, order is per key instead. There is no order across partitions.
 - **Confirmed DLQ before commit.** A record that still fails after its retries goes to the DLQ, and its source offset is committed only after the broker acks the DLQ write. `ClientOpts` that weaken acks or disable idempotence void this.
 - **No commit past failure.** Offsets never advance beyond an unsettled record (a record that failed without a DLQ, or whose DLQ write failed).
 - **Rebalance timeout.** On the batch paths, handlers and retries must finish within the rebalance timeout if a rebalance begins mid-batch. Streaming `ByKey` drains a revoke for at most `DrainTimeout`.
 
-**Plan for these limits.** The default ordering finishes one poll before the next, so under a backlog a member may work through its partitions one at a time. It also returns an error when a commit fails or takes over 10 seconds: run it under a supervisor. `Run` does not report records that retention deleted unread; with default reset and client logging such cases can be silent, and no dedicated alert is guaranteed. On brokers without `OffsetCommit` v10 (Apache Kafka 3.9, Redpanda v26.2), stop consumers before you delete and recreate a topic: a late commit can skip records of the new one. With v10 too, before the coordinator applies a recreation, guarantee 17 does not establish whether a commit can move the recreated topic's offset.
+**Plan for these limits.** Streaming returns an error when a commit fails or takes over 10 seconds: run it under a supervisor. `Run` does not report records that retention deleted unread; with default reset and client logging such cases can be silent, and no dedicated alert is guaranteed. On brokers without `OffsetCommit` v10 (Apache Kafka 3.9, Redpanda v26.2), stop consumers before you delete and recreate a topic: a late commit can skip records of the new one. With v10 too, before the coordinator applies a recreation, guarantee 17 does not establish whether a commit can move the recreated topic's offset.
 
 ## Key-ordered concurrency
 
 By default each partition is handled in order. With `Ordering: offsetkeeper.ByKey`, distinct keys of a partition run concurrently, and records with the same key run one at a time in offset order while this member owns the partition. Records with a nil key share one lane, and `MaxConcurrency` (default 64) bounds handler calls at once in a `Run`.
 
-`ByKey` streams: a slow key holds back neither other keys nor later polls, and settled prefixes are committed while records are handled. At most `PartitionWindow` (default 1000) records of a partition wait to be committed; then its fetch is paused. A revoke or a shutdown drains for at most `DrainTimeout`, and a handler still running then is abandoned and its record redelivered. With an eager balancer, `kgo.ServerSideBalancer` or a partition callback of your own in `ClientOpts`, `ByKey` keeps the v0.4 behaviour: the next batch starts after the whole batch has settled and committed ([guarantees 15 to 18](docs/CONTRACT.md#streaming)).
+Both orderings stream: a held record holds back neither other partitions nor later polls, and settled prefixes are committed while records are handled. At most `PartitionWindow` (default 1000) records of a partition wait to be committed; then its fetch is paused. A revoke or a shutdown drains for at most `DrainTimeout`, and a handler still running then is abandoned and its record redelivered. With an eager balancer, `kgo.ServerSideBalancer` or a partition callback of your own in `ClientOpts`, the consumer keeps the batch behaviour: the next batch starts after the whole batch has settled and committed ([guarantees 15 to 18](docs/CONTRACT.md#streaming)).
 
 The commit is still the contiguous settled prefix, so a record settled beyond an unsettled one is handled again after a restart: keep handlers [idempotent](docs/IDEMPOTENCY.md). `Config.Hooks` observes settlements, retries and commits; its errors can include user data, so do not export them as metric labels.
 
 Measured with v0.3.0 (batch `ByKey`, before streaming) on an in-process kfake broker (not a real one), 5 ms handler, uniform keys, `MaxConcurrency` 64: `ByKey` had 12.1× the throughput of v0.2.2 on 4 partitions and 3.37× on 16. With a 0 ms handler `ByKey` was 6–9% slower than v0.2.2. Settings: Intel i5-10500H, GOMAXPROCS 12, Linux amd64, Go 1.27.4, 1000 keys, 400 records of 256 B per iteration, `MaxAttempts` 3, 10 runs of `BenchmarkKeyLanes`. One machine, not a promise.
+
+Measured with v0.7 (streaming `ByPartition`) with 12 partitions × 1000 records of 256 B preloaded behind a gate, 2 ms handler, `MaxConcurrency` 64, time to commit the whole backlog: batch `ByPartition` drained at 405 records/s with a mean of 6.5 active partitions; streaming `ByPartition` reached 4624 records/s on an in-process kfake broker and 4816 records/s on Apache Kafka 4.4.0 (11.4× and 11.9×, mean ~12 active partitions), and streaming `ByKey` the same workload reached 20339 records/s on kfake. A single partition with a 2 ms handler stays serial (398 records/s, one active partition); with a 0 ms handler `ByPartition` matches `ByKey` (~140000 records/s). Settings: aarch64, 20 CPUs, Linux, Go 1.27.4, 10 runs of `BenchmarkSustained` with `-benchtime=1x`. One machine, not a promise.
 
 ## Operating
 

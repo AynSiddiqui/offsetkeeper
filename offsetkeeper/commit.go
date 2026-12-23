@@ -15,7 +15,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
-// Streaming ByKey commits raw OffsetCommit requests that carry the member and
+// Streaming commits raw OffsetCommit requests that carry the member and
 // generation read together with the prefix, so the broker refuses one that a
 // rebalance has overtaken. commitMu is held from that read until the result is
 // applied, or until the local wait for it ends.

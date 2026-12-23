@@ -46,21 +46,22 @@ type Ordering int
 
 const (
 	// ByPartition handles one record of a partition at a time, in offset order.
+	//
+	// Both orderings stream (see ByKey for when they cannot): a held record
+	// blocks no other partition that finds room in the partition's
+	// PartitionWindow and a free MaxConcurrency slot, and no later poll,
+	// offsets are committed while records are handled, and a revoke or a
+	// shutdown drains for at most Config.DrainTimeout (docs/CONTRACT.md,
+	// guarantees 15 to 18).
 	ByPartition Ordering = iota
 	// ByKey handles records of one partition in parallel across keys, and one
 	// at a time in offset order within a key.
-	//
-	// ByKey streams: a held key blocks no other key that finds room in the
-	// partition's PartitionWindow and a free MaxConcurrency slot, and no later
-	// poll, offsets are committed while records are handled, and a revoke or a
-	// shutdown drains for at most Config.DrainTimeout (docs/CONTRACT.md,
-	// guarantees 15 to 18).
 	//
 	// It does not stream when ClientOpts sets an eager balancer,
 	// kgo.ServerSideBalancer, any of kgo.OnPartitionsAssigned,
 	// kgo.OnPartitionsRevoked and kgo.OnPartitionsLost, or options replayed from
 	// another Run's client. Records are then handled and committed one poll
-	// batch at a time, as with ByPartition, and Run logs why once at Info. A
+	// batch at a time, and Run logs why once at Info. A
 	// custom balancer is trusted to report whether it is cooperative.
 	// kgo.ServerSideBalancer keeps the batch path even on a broker without
 	// KIP-848. A classic member of a group that other members moved to KIP-848
@@ -84,7 +85,7 @@ const (
 // rebalance before its commit, a replay), so make the handler idempotent.
 //
 // Handlers must honour ctx. On the batch paths Run waits for in-flight handlers
-// to return, with no timeout of its own. Where ByKey streams, ctx is cancelled
+// to return, with no timeout of its own. Where the consumer streams, ctx is cancelled
 // at shutdown, when the partition is lost, and shortly before DrainTimeout ends
 // in a revoke. A handler still running when DrainTimeout ends is abandoned: Run
 // stops waiting for it and the record is redelivered, but the goroutine, the
@@ -98,10 +99,11 @@ type Config struct {
 	Topics  []string // required
 	Handler Handler  // required
 	// MaxAttempts is the total attempts per record; 0 means 3; 1 means no retries.
-	// Where ByKey streams, a retrying record holds back only its own key and its
-	// partition's commit; other keys go on while the partition's PartitionWindow
-	// has room and a MaxConcurrency slot is free. On the batch paths (ByPartition, and ByKey where it
-	// does not stream) retries run inside the poll batch: a batch is up to 500
+	// Where the consumer streams, a retrying record holds back only its own key
+	// or partition and that partition's commit; other lanes go on while the
+	// partition's PartitionWindow
+	// has room and a MaxConcurrency slot is free. On the batch paths retries run
+	// inside the poll batch: a batch is up to 500
 	// records per poll, handled in order per partition, and the worst-case time of
 	// all its retries (the sum of the backoffs, per failing record) should stay
 	// under the group rebalance timeout (kgo default 60s). The timeout applies
@@ -121,8 +123,9 @@ type Config struct {
 	Logger   *slog.Logger // nil means slog.Default()
 	// ClientOpts are extra kgo options (TLS, SASL, tuning). offsetkeeper appends
 	// its own group, commit and rebalance opts last, so those cannot be undone.
-	// Setting a partition callback or an eager balancer keeps ByKey on the batch
-	// path (see ByKey). Where ByKey streams, a commit that fails as franz-go
+	// Setting a partition callback or an eager balancer keeps the consumer on
+	// the batch path (see ByKey). Where the consumer streams, a commit that fails
+	// as franz-go
 	// would not retry stops Run: for example an EOF on a connection's first read,
 	// often a TLS or SASL misconfiguration (kgo.AlwaysRetryEOF retries it), or a
 	// dial that cannot succeed (no such host, permission denied). A refused or
@@ -142,30 +145,30 @@ type Config struct {
 	// concurrently for different keys of one partition.
 	Ordering Ordering
 	// MaxConcurrency bounds how many Handler calls run at once in the whole Run
-	// (ByKey only; only the Handler call holds a slot, not a retry backoff, the
+	// (both orderings; only the Handler call holds a slot, not a retry backoff, the
 	// failure log or a DLQ produce). 0 means 64.
-	// Negative, or nonzero with ByPartition, is rejected. If one poll spans more
+	// If one poll spans more
 	// partitions than MaxConcurrency, Run logs a Warn once (docs/CONTRACT.md,
 	// guarantee 10).
 	MaxConcurrency int
-	// PartitionWindow (streaming ByKey only, see ByKey) is the most records of
+	// PartitionWindow (streaming, see ByPartition) is the most records of
 	// one partition that may be queued, running, or settled and not yet confirmed
 	// committed; the partition's fetch is paused when it is full. It bounds how
 	// many started records a crash redelivers. It counts records, not bytes: a
 	// held record keeps its whole fetch batch in memory (at worst one batch per
-	// record of the window, plus the separately held poll). 0 means 1000. Negative,
-	// or nonzero with ByPartition, is rejected. Ignored on the batch path.
+	// record of the window, plus the separately held poll). 0 means 1000. Negative
+	// is rejected. Ignored on the batch path.
 	PartitionWindow int
-	// DrainTimeout (streaming ByKey only) bounds how long a revoke or a shutdown
+	// DrainTimeout (streaming) bounds how long a revoke or a shutdown
 	// waits for running handlers and dead-letter produces, and how long a
 	// partition assigned again to this member waits for those of the ownership it
 	// lost. 0 means kgo.RebalanceTimeout minus 20s (two 10s
-	// commits), at least 1s: 40s with kgo's default. Where ByKey streams, an
-	// explicit value above RebalanceTimeout minus 20s makes Run return an error
+	// commits), at least 1s: 40s with kgo's default. Where the consumer streams,
+	// an explicit value above RebalanceTimeout minus 20s makes Run return an error
 	// without handling anything, so with a RebalanceTimeout of 20s or less only 0
 	// (1s) is accepted. If the 1s floor plus one commit reaches RebalanceTimeout,
-	// Run logs a Warn: the group may evict the member first. Negative, or nonzero
-	// with ByPartition, is rejected. Ignored like PartitionWindow on the batch
+	// Run logs a Warn: the group may evict the member first. Negative is
+	// rejected. Ignored like PartitionWindow on the batch
 	// path.
 	DrainTimeout time.Duration
 	// Hooks are optional observers; the zero value observes nothing.
@@ -195,12 +198,6 @@ func (c Config) withDefaults() (Config, error) {
 		return c, fmt.Errorf("offsetkeeper: Config.PartitionWindow must be >= 0, got %d", c.PartitionWindow)
 	case c.DrainTimeout < 0:
 		return c, fmt.Errorf("offsetkeeper: Config.DrainTimeout must be >= 0, got %s", c.DrainTimeout)
-	case c.MaxConcurrency != 0 && c.Ordering == ByPartition:
-		return c, fmt.Errorf("offsetkeeper: Config.MaxConcurrency %d needs Config.Ordering ByKey", c.MaxConcurrency)
-	case c.PartitionWindow != 0 && c.Ordering == ByPartition:
-		return c, fmt.Errorf("offsetkeeper: Config.PartitionWindow %d needs Config.Ordering ByKey", c.PartitionWindow)
-	case c.DrainTimeout != 0 && c.Ordering == ByPartition:
-		return c, fmt.Errorf("offsetkeeper: Config.DrainTimeout %s needs Config.Ordering ByKey", c.DrainTimeout)
 	case c.DLQTopic != "" && slices.Contains(c.Topics, c.DLQTopic):
 		// A dead letter would be consumed again, fail again and be re-dead-lettered forever.
 		return c, fmt.Errorf("offsetkeeper: Config.DLQTopic %q must not be in Config.Topics", c.DLQTopic)
@@ -223,7 +220,7 @@ func (c Config) withDefaults() (Config, error) {
 	if c.Backoff == 0 {
 		c.Backoff = defaultBackoff
 	}
-	if c.Ordering == ByKey && c.MaxConcurrency == 0 {
+	if c.MaxConcurrency == 0 {
 		c.MaxConcurrency = defaultMaxConcurrency
 	}
 	if c.Logger == nil {
@@ -236,13 +233,13 @@ func (c Config) withDefaults() (Config, error) {
 type worker struct {
 	cfg    Config
 	cl     *kgo.Client
-	sem    chan struct{}              // MaxConcurrency handler slots; nil means no bound (ByPartition)
+	sem    chan struct{}              // MaxConcurrency handler slots; nil means no bound (raw test workers only)
 	closed atomic.Bool                // set when Run is returning: no hook starts after it
 	warned bool                       // MaxConcurrency Warn logged; set on the batch and streaming paths
-	path   path                       // ByKey path, selected while the client is created
+	path   path                       // streaming path, selected while the client is created
 	owner  atomic.Pointer[kgo.Client] // the client path was selected on
 
-	// Streaming ByKey only; set by startStream. mu guards parts, draining,
+	// Streaming state; set by startStream. mu guards parts, draining,
 	// firstErr and every part, and is never held across a handler, produce or hook.
 	mu       sync.Mutex
 	parts    map[topicPart]*part              // the current era of each owned partition
@@ -321,9 +318,9 @@ func prefixLen(items []*item) int {
 // newWorker returns the worker for cfg, which withDefaults has validated.
 func newWorker(cfg Config, cl *kgo.Client) *worker {
 	w := &worker{cfg: cfg, cl: cl}
-	if cfg.Ordering == ByKey {
-		w.sem = make(chan struct{}, cfg.MaxConcurrency)
-	}
+	// Both orderings bound the Handler calls; raw test workers may skip this and
+	// leave sem nil for no bound.
+	w.sem = make(chan struct{}, cfg.MaxConcurrency)
 	return w
 }
 
@@ -366,8 +363,8 @@ type partBatch struct {
 // v1 to it): v0 carries no member or generation (docs/CONTRACT.md, guarantee 20).
 // It also stops on a log reset that kgo reports with *kgo.ErrDataLoss, and its
 // error wraps that. On the batch paths this is a reset with ResetTo below
-// ConsumedTo, and nothing of that poll is handled or committed. Where ByKey
-// streams, a backward reset is ResetTo below the larger of ConsumedTo and the
+// ConsumedTo, and nothing of that poll is handled or committed. Where the
+// consumer streams, a backward reset is ResetTo below the larger of ConsumedTo and the
 // next offset after the last record received; Run stops on one (for a partition
 // it no longer owns: ResetTo below ConsumedTo), on any reset of a partition
 // whose records are uncommitted when the poll is inspected, and on a record
@@ -377,7 +374,7 @@ type partBatch struct {
 // group's committed offsets with the log before you restart Run (guarantee 19); a
 // commit that landed before kgo noticed the reset is not undone.
 //
-// Where ByKey streams (see ByKey), a shutdown starts no new record, cancels the
+// Where the consumer streams (see ByKey), a shutdown starts no new record, cancels the
 // handler contexts, drains every partition under one DrainTimeout, commits the
 // settled prefixes and leaves the group. The leave is best effort: a dynamic
 // member sends LeaveGroup; a static member (kgo.InstanceID) skips it and stays
@@ -408,11 +405,9 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	w := newWorker(cfg, nil)
-	if cfg.Ordering == ByKey {
-		// Before the client: kgo can call onAssigned inside NewClient.
-		w.startStream(ctx)
-		defer w.stopStream()
-	}
+	// Before the client: kgo can call onAssigned inside NewClient.
+	w.startStream(ctx)
+	defer w.stopStream()
 	cl, err := w.newClient()
 	if err != nil {
 		return fmt.Errorf("offsetkeeper: create client: %w", err)
@@ -545,11 +540,9 @@ func (w *worker) newClient() (*kgo.Client, error) {
 	floor := &kversion.Versions{}
 	floor.SetMaxKeyVersion(int16(kmsg.OffsetCommit), 1)
 	opts := []kgo.Opt{kgo.MinVersions(floor)}
-	if cfg.Ordering == ByKey {
-		// Ours go first: a ClientOpts callback replaces ours, never the reverse, and
-		// our hook (WithHooks appends) runs before a caller's can see this client.
-		opts = append(opts, kgo.WithHooks(selectHook{w}), kgo.OnPartitionsAssigned(w.onAssigned), kgo.OnPartitionsRevoked(w.onRevoked), kgo.OnPartitionsLost(w.onLost))
-	}
+	// Ours go first: a ClientOpts callback replaces ours, never the reverse, and
+	// our hook (WithHooks appends) runs before a caller's can see this client.
+	opts = append(opts, kgo.WithHooks(selectHook{w}), kgo.OnPartitionsAssigned(w.onAssigned), kgo.OnPartitionsRevoked(w.onRevoked), kgo.OnPartitionsLost(w.onLost))
 	opts = append(opts, cfg.ClientOpts...)
 	// These go last: later options win, so a ClientOpts value cannot turn
 	// auto-commit back on or drop the rebalance gate the commit path relies on.
@@ -578,7 +571,7 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 	defer cancel()
 
 	byPart := byPartition(fetches) // one lane per key (or per partition) holds by construction
-	if w.cfg.Ordering == ByKey && len(byPart) > w.cfg.MaxConcurrency && !w.warned {
+	if w.sem != nil && len(byPart) > w.cfg.MaxConcurrency && !w.warned {
 		w.warned = true
 		w.cfg.Logger.Warn("offsetkeeper: Config.MaxConcurrency is below the partitions of one poll", "max_concurrency", w.cfg.MaxConcurrency, "partitions", len(byPart))
 	}

@@ -495,66 +495,137 @@ func TestEdgeOffsetCommitRetriableOnce(t *testing.T) {
 // docs/CONTRACT.md Guarantee 4 & offsetkeeper.go commitTimeout const (10s):
 // Review fix: Uses SleepControl with request-seen and cleanup release gates;
 // keeps response withheld until Run reports the commit deadline.
+//
+// The batch path treats a timed out commit as fatal (G4). Streaming treats it
+// as one attempt of many: the reply held past the local deadline retried, the
+// window not popped and Run live until the reply lands (G17).
 func TestEdgeCommitTimeout(t *testing.T) {
 	if os.Getenv("OFFSETKEEPER_BROKERS") != "" {
 		t.Skip("delays OffsetCommit with kfake's SleepControl; a real broker cannot be delayed")
 	}
-	cluster, ctx := testenv.Kfake(t), testCtx(t)
-	brokers := cluster.ListenAddrs()
-	e := env{brokers, testenv.Topic(t, brokers, 1), testenv.Group(t), 1}
-	e.produce(t, "r", 2)
+	t.Run("batch", func(t *testing.T) {
+		cluster, ctx := testenv.Kfake(t), testCtx(t)
+		brokers := cluster.ListenAddrs()
+		e := env{brokers, testenv.Topic(t, brokers, 1), testenv.Group(t), 1}
+		e.produce(t, "r", 2)
 
-	release := make(chan struct{})
-	t.Cleanup(func() {
+		release := make(chan struct{})
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		})
+
+		reqSeen := make(chan struct{}, 1)
+		cluster.ControlKey(int16(kmsg.OffsetCommit), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			cluster.KeepControl()
+			select {
+			case reqSeen <- struct{}{}:
+			default:
+			}
+			cluster.SleepControl(func() {
+				<-release
+			})
+			return nil, nil, false
+		})
+
+		cfg := e.cfg(func(_ context.Context, _ *kgo.Record) error {
+			return nil
+		})
+		cfg.ClientOpts = append(cfg.ClientOpts, noopRevoked()) // the batch path's timeout is fatal (G4)
+		r := start(t, ctx, cfg)
+
+		select {
+		case <-reqSeen:
+		case <-time.After(5 * time.Second):
+			t.Fatal("OffsetCommit request never arrived at broker")
+		}
+
+		err := r.wait(t, 20*time.Second)
 		select {
 		case <-release:
 		default:
 			close(release)
 		}
-	})
 
-	reqSeen := make(chan struct{}, 1)
-	cluster.ControlKey(int16(kmsg.OffsetCommit), func(req kmsg.Request) (kmsg.Response, error, bool) {
-		cluster.KeepControl()
-		select {
-		case reqSeen <- struct{}{}:
-		default:
+		if err == nil {
+			t.Fatal("expected error on commit timeout, got nil")
 		}
-		cluster.SleepControl(func() {
-			<-release
-		})
-		return nil, nil, false
+		mustContain(t, "Run error", err.Error(), "offsetkeeper: commit:")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("error %v should wrap context.DeadlineExceeded", err)
+		}
 	})
+	t.Run("streaming retries past the local deadline", func(t *testing.T) {
+		cluster, ctx := testenv.Kfake(t), testCtx(t)
+		brokers := cluster.ListenAddrs()
+		e := env{brokers, testenv.Topic(t, brokers, 1), testenv.Group(t), 1}
+		e.produce(t, "r", 2)
 
-	r := start(t, ctx, e.cfg(func(_ context.Context, _ *kgo.Record) error {
-		return nil
-	}))
+		release := make(chan struct{})
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		})
 
-	select {
-	case <-reqSeen:
-	case <-time.After(5 * time.Second):
-		t.Fatal("OffsetCommit request never arrived at broker")
-	}
+		reqSeen := make(chan struct{}, 1)
+		var attempts atomic.Int32
+		cluster.ControlKey(int16(kmsg.OffsetCommit), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			cluster.KeepControl()
+			attempts.Add(1)
+			select {
+			case reqSeen <- struct{}{}:
+			default:
+			}
+			cluster.SleepControl(func() {
+				<-release
+			})
+			return nil, nil, false
+		})
 
-	err := r.wait(t, 20*time.Second)
-	select {
-	case <-release:
-	default:
+		shortCommits(t, 500*time.Millisecond)
+		var handled atomic.Int32
+		cfg := e.cfg(func(_ context.Context, _ *kgo.Record) error {
+			handled.Add(1)
+			return nil
+		})
+		r := start(t, ctx, cfg) // ByPartition streams by default
+		select {
+		case <-reqSeen:
+		case <-time.After(5 * time.Second):
+			t.Fatal("OffsetCommit request never arrived at broker")
+		}
+		r.until(t, "both records handled", func() bool { return handled.Load() == 2 })
+		// Negative window: with the reply held past the local deadline, Run is
+		// live, nothing is popped and the one request in flight is not resent.
+		select {
+		case <-time.After(2 * time.Second):
+		case <-r.exited:
+			t.Fatalf("Run exited while the commit reply was held: %v", r.err)
+		}
+		if got := e.committed(t); len(got) != 0 {
+			t.Errorf("committed %v while the commit reply is held, want nothing", got)
+		}
+		if n := attempts.Load(); n != 1 {
+			t.Errorf("%d commit attempts while the first reply is held, want 1", n)
+		}
 		close(release)
-	}
-
-	if err == nil {
-		t.Fatal("expected error on commit timeout, got nil")
-	}
-	mustContain(t, "Run error", err.Error(), "offsetkeeper: commit:")
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("error %v should wrap context.DeadlineExceeded", err)
-	}
+		r.until(t, "the retry to commit", func() bool { return e.committed(t)[0] == 2 })
+		if n := attempts.Load(); n < 2 {
+			t.Errorf("%d commit attempts after the release, want the retry", n)
+		}
+	})
 }
 
-// A broker that goes silent (black hole) must not stall shutdown: Run returns
-// within commitTimeout + leaveTimeout (+ about 2s of kgo's own Close waits,
-// client.go:1424 and :1446) of the cancel, not after kgo's unbounded
+// A broker that goes silent (black hole) must not stall shutdown: the batch
+// Run returns within commitTimeout + leaveTimeout (+ about 2s of kgo's own
+// Close waits, client.go:1424 and :1446) of the cancel, and the streaming Run
+// within its DrainTimeout plus 27s (G18), not after kgo's unbounded
 // LeaveGroup retries (52-72s measured).
 func TestRun_BrokerBlackholeBoundedShutdown(t *testing.T) {
 	if testing.Short() {
@@ -563,44 +634,61 @@ func TestRun_BrokerBlackholeBoundedShutdown(t *testing.T) {
 	if os.Getenv("OFFSETKEEPER_BROKERS") != "" {
 		t.Skip("black-holes the broker with kfake's Control; a real broker cannot be told to")
 	}
-	cluster, ctx := testenv.Kfake(t), testCtx(t)
-	brokers := cluster.ListenAddrs()
-	e := env{brokers, testenv.Topic(t, brokers, 1), testenv.Group(t), 1}
-	e.produce(t, "r", 1)
+	for name, streaming := range map[string]bool{"batch": false, "streaming": true} {
+		t.Run(name, func(t *testing.T) {
+			cluster, ctx := testenv.Kfake(t), testCtx(t)
+			brokers := cluster.ListenAddrs()
+			e := env{brokers, testenv.Topic(t, brokers, 1), testenv.Group(t), 1}
+			e.produce(t, "r", 1)
 
-	// From the first OffsetCommit on, every request goes unanswered.
-	var silent atomic.Bool
-	seen := make(chan struct{}, 1)
-	cluster.ControlKey(int16(kmsg.OffsetCommit), func(kmsg.Request) (kmsg.Response, error, bool) {
-		cluster.KeepControl()
-		silent.Store(true)
-		select {
-		case seen <- struct{}{}:
-		default:
-		}
-		return nil, nil, true
-	})
-	cluster.Control(func(kmsg.Request) (kmsg.Response, error, bool) {
-		cluster.KeepControl()
-		return nil, nil, silent.Load()
-	})
+			// From the first OffsetCommit on, every request goes unanswered.
+			var silent atomic.Bool
+			seen := make(chan struct{}, 1)
+			cluster.ControlKey(int16(kmsg.OffsetCommit), func(kmsg.Request) (kmsg.Response, error, bool) {
+				cluster.KeepControl()
+				silent.Store(true)
+				select {
+				case seen <- struct{}{}:
+				default:
+				}
+				return nil, nil, true
+			})
+			cluster.Control(func(kmsg.Request) (kmsg.Response, error, bool) {
+				cluster.KeepControl()
+				return nil, nil, silent.Load()
+			})
 
-	r := start(t, ctx, e.cfg(func(context.Context, *kgo.Record) error { return nil }))
-	select {
-	case <-seen:
-	case <-time.After(10 * time.Second):
-		t.Fatal("OffsetCommit never reached the broker")
-	}
-	t0 := time.Now()
-	r.cancel()
-	err := r.wait(t, 2*(commitTimeout+leaveTimeout)+30*time.Second)
-	d := time.Since(t0)
-	t.Logf("Run returned %v after the cancel; err=%v", d.Round(100*time.Millisecond), err)
-	if limit := commitTimeout + leaveTimeout + 3*time.Second; d > limit {
-		t.Errorf("Run took %v after cancel, want <= %v", d, limit)
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("error %v should wrap context.DeadlineExceeded", err)
+			cfg := e.cfg(func(context.Context, *kgo.Record) error { return nil })
+			limit := commitTimeout + leaveTimeout + 3*time.Second
+			if streaming {
+				cfg.DrainTimeout = time.Second // the small explicit drain of G18
+				// G18 bounds a streaming shutdown at drain plus 27s including close;
+				// the wait may outlive testCtx, so this subtest bounds its own.
+				limit = time.Second + 27*time.Second + 2*time.Second
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(context.Background(), 2*time.Minute)
+				t.Cleanup(cancel)
+			} else {
+				cfg.ClientOpts = append(cfg.ClientOpts, noopRevoked())
+			}
+			r := start(t, ctx, cfg)
+			select {
+			case <-seen:
+			case <-time.After(10 * time.Second):
+				t.Fatal("OffsetCommit never reached the broker")
+			}
+			t0 := time.Now()
+			r.cancel()
+			err := r.wait(t, 2*(commitTimeout+leaveTimeout)+30*time.Second)
+			d := time.Since(t0)
+			t.Logf("Run returned %v after the cancel; err=%v", d.Round(100*time.Millisecond), err)
+			if d > limit {
+				t.Errorf("Run took %v after cancel, want <= %v", d, limit)
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("error %v should wrap context.DeadlineExceeded", err)
+			}
+		})
 	}
 }
 
@@ -810,61 +898,70 @@ func TestEdgePublisherMixedBatchAcceptedAndRejected(t *testing.T) {
 
 // Missing Case (b): Cancel while a settled-prefix commit is pending and inject non-retriable OffsetCommit failure.
 // docs/CONTRACT.md Guarantees 4 & 6: The commit error wins over clean shutdown, and actual group offsets reflect failure.
+// Both paths keep the typed error; the streaming fixture answers the id the
+// v10 request carried, or the response matches nothing.
 func TestEdgeCommitErrorWinsOverShutdown(t *testing.T) {
 	if os.Getenv("OFFSETKEEPER_BROKERS") != "" {
 		t.Skip("injects OffsetCommit error with kfake's ControlKey; a real broker cannot be told to fail")
 	}
-	cluster, ctx := testenv.Kfake(t), testCtx(t)
-	brokers := cluster.ListenAddrs()
-	e := env{brokers, testenv.Topic(t, brokers, 1), testenv.Group(t), 1}
-	e.produce(t, "r", 3)
+	for name, fallback := range map[string]bool{"batch": true, "streaming": false} {
+		t.Run(name, func(t *testing.T) {
+			cluster, ctx := testenv.Kfake(t), testCtx(t)
+			brokers := cluster.ListenAddrs()
+			e := env{brokers, testenv.Topic(t, brokers, 1), testenv.Group(t), 1}
+			e.produce(t, "r", 3)
 
-	runCtx, cancel := context.WithCancel(ctx)
+			runCtx, cancel := context.WithCancel(ctx)
 
-	var intercepted atomic.Int32
-	cluster.ControlKey(int16(kmsg.OffsetCommit), func(req kmsg.Request) (kmsg.Response, error, bool) {
-		cluster.KeepControl()
-		intercepted.Add(1)
-		// Cancel the run context while OffsetCommit is pending
-		cancel()
+			var intercepted atomic.Int32
+			cluster.ControlKey(int16(kmsg.OffsetCommit), func(req kmsg.Request) (kmsg.Response, error, bool) {
+				cluster.KeepControl()
+				intercepted.Add(1)
+				// Cancel the run context while OffsetCommit is pending
+				cancel()
 
-		resp := req.ResponseKind().(*kmsg.OffsetCommitResponse)
-		for _, rt := range req.(*kmsg.OffsetCommitRequest).Topics {
-			st := kmsg.NewOffsetCommitResponseTopic()
-			st.Topic = rt.Topic
-			for _, rp := range rt.Partitions {
-				sp := kmsg.NewOffsetCommitResponseTopicPartition()
-				sp.Partition = rp.Partition
-				sp.ErrorCode = kerr.GroupAuthorizationFailed.Code
-				st.Partitions = append(st.Partitions, sp)
+				resp := req.ResponseKind().(*kmsg.OffsetCommitResponse)
+				for _, rt := range req.(*kmsg.OffsetCommitRequest).Topics {
+					st := kmsg.NewOffsetCommitResponseTopic()
+					st.Topic, st.TopicID = rt.Topic, rt.TopicID // v10 names a topic by id only
+					for _, rp := range rt.Partitions {
+						sp := kmsg.NewOffsetCommitResponseTopicPartition()
+						sp.Partition = rp.Partition
+						sp.ErrorCode = kerr.GroupAuthorizationFailed.Code
+						st.Partitions = append(st.Partitions, sp)
+					}
+					resp.Topics = append(resp.Topics, st)
+				}
+				return resp, nil, true
+			})
+
+			var handled atomic.Int32
+			cfg := e.cfg(func(_ context.Context, _ *kgo.Record) error {
+				handled.Add(1)
+				return nil
+			})
+			if fallback {
+				cfg.ClientOpts = append(cfg.ClientOpts, noopRevoked())
 			}
-			resp.Topics = append(resp.Topics, st)
-		}
-		return resp, nil, true
-	})
 
-	var handled atomic.Int32
-	cfg := e.cfg(func(_ context.Context, _ *kgo.Record) error {
-		handled.Add(1)
-		return nil
-	})
+			r := start(t, runCtx, cfg)
+			err := r.wait(t, 10*time.Second)
 
-	r := start(t, runCtx, cfg)
-	err := r.wait(t, 10*time.Second)
+			// 1. Commit error must win over clean shutdown (err is non-nil)
+			if err == nil {
+				t.Fatal("Run returned nil, want commit error to win over clean shutdown")
+			}
+			if !errors.Is(err, kerr.GroupAuthorizationFailed) {
+				t.Errorf("expected GroupAuthorizationFailed, got %v", err)
+			}
+			mustContain(t, "Run error", err.Error(), "offsetkeeper: commit:")
 
-	// 1. Commit error must win over clean shutdown (err is non-nil)
-	if err == nil {
-		t.Fatal("Run returned nil, want commit error to win over clean shutdown")
-	}
-	if !errors.Is(err, kerr.GroupAuthorizationFailed) {
-		t.Errorf("expected GroupAuthorizationFailed, got %v", err)
-	}
-	mustContain(t, "Run error", err.Error(), "offsetkeeper: commit:")
-
-	// 2. Check actual group offsets: nothing committed
-	committed := e.committed(t)
-	if len(committed) != 0 && committed[0] > 0 {
-		t.Errorf("committed offset = %v, want nothing committed", committed)
+			// 2. Check actual group offsets: nothing committed
+			committed := e.committed(t)
+			if len(committed) != 0 && committed[0] > 0 {
+				t.Errorf("committed offset = %v, want nothing committed", committed)
+			}
+		})
 	}
 }
 

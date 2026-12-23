@@ -420,39 +420,47 @@ func TestResetNoticeSealsBeforeLogging(t *testing.T) {
 }
 
 // The poll that returns a notice is inspected even when the ctx ended during it.
+// Both orderings stream, so both see the overlap of the cancel and the notice.
 func TestResetInCancelledPoll(t *testing.T) {
-	c, brokers, topic := faults(t, 1)
-	h := &pollHooks{release: make(chan struct{})}
-	cfg := streamConfig(brokers, topic, testenv.Group(t), resetOpts(kgo.WithHooks(h))...)
-	w := startEngine(t, cfg, nil)
-	h.onSecond = w.cancel
-	done := make(chan struct{})
-	go func() { defer close(done); w.pollStream() }()
-	t.Cleanup(func() { w.cancel(); <-done })
-	eventually(t, "the assignment", func() bool {
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		_, _, ok := w.gate(false)
-		return ok && len(w.parts) == 1
-	})
-	injectReset(c, 1)
-	testenv.Produce(t, brokers, &kgo.Record{Topic: topic, Value: []byte("a0")})
-	eventually(t, "a0 settled and the replay buffered", func() bool {
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		return prefixLen(w.parts[topicPart{topic, 0}].window) == 1 && w.cl.BufferedFetchRecords() > 0
-	})
-	close(h.release)
-	eventually(t, "the poller to end", func() bool { return isClosed(done) })
-	if _, ok := errors.AsType[*kgo.ErrDataLoss](w.shutdown()); !ok {
-		t.Errorf("shutdown = %v, want the notice of the last poll", w.failure())
-	}
-	if at := testenv.Committed(t, brokers, cfg.Group, topic)[0]; at != 0 {
-		t.Errorf("shutdown committed %d after kgo returned the notice", at)
+	for _, o := range []Ordering{ByPartition, ByKey} {
+		t.Run(orderingName(o), func(t *testing.T) {
+			c, brokers, topic := faults(t, 1)
+			h := &pollHooks{release: make(chan struct{})}
+			cfg := streamConfig(brokers, topic, testenv.Group(t), resetOpts(kgo.WithHooks(h))...)
+			cfg.Ordering = o
+			w := startEngine(t, cfg, nil)
+			h.onSecond = w.cancel
+			done := make(chan struct{})
+			go func() { defer close(done); w.pollStream() }()
+			t.Cleanup(func() { w.cancel(); <-done })
+			eventually(t, "the assignment", func() bool {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				_, _, ok := w.gate(false)
+				return ok && len(w.parts) == 1
+			})
+			injectReset(c, 1)
+			testenv.Produce(t, brokers, &kgo.Record{Topic: topic, Value: []byte("a0")})
+			eventually(t, "a0 settled and the replay buffered", func() bool {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				return prefixLen(w.parts[topicPart{topic, 0}].window) == 1 && w.cl.BufferedFetchRecords() > 0
+			})
+			close(h.release)
+			eventually(t, "the poller to end", func() bool { return isClosed(done) })
+			if _, ok := errors.AsType[*kgo.ErrDataLoss](w.shutdown()); !ok {
+				t.Errorf("shutdown = %v, want the notice of the last poll", w.failure())
+			}
+			if at := testenv.Committed(t, brokers, cfg.Group, topic)[0]; at != 0 {
+				t.Errorf("shutdown committed %d after kgo returned the notice", at)
+			}
+		})
 	}
 }
 
-// The batch paths too check the poll that a cancel interrupted.
+// The batch paths too check the poll that a cancel interrupted. The timing that
+// makes the cancel the last word is the batch path's; a streaming Run fails on
+// the notice itself (TestResetInCancelledPoll).
 func TestBatchResetInCancelledPoll(t *testing.T) {
 	c, brokers, topic := faults(t, 1)
 	testenv.Produce(t, brokers, records(topic, 1)...)
@@ -461,7 +469,7 @@ func TestBatchResetInCancelledPoll(t *testing.T) {
 	defer cancel()
 	var client atomic.Pointer[kgo.Client]
 	h := &pollHooks{onSecond: cancel}
-	cfg := streamConfig(brokers, topic, testenv.Group(t), resetOpts(kgo.WithHooks(h, newClientHook(client.Store)))...)
+	cfg := streamConfig(brokers, topic, testenv.Group(t), resetOpts(kgo.WithHooks(h, newClientHook(client.Store)), noopRevoked())...)
 	cfg.Ordering = ByPartition
 	buf := &syncBuf{}
 	logTo(buf)(&cfg)
@@ -493,14 +501,22 @@ type newClientHook func(*kgo.Client)
 
 func (f newClientHook) OnNewClient(cl *kgo.Client) { f(cl) }
 
+// noopRevoked is a caller partition callback: any of them keeps the client on
+// the batch path, which is how the batch-only tests below pin their path.
+func noopRevoked() kgo.Opt {
+	return kgo.OnPartitionsRevoked(func(context.Context, *kgo.Client, map[string][]int32) {})
+}
+
 // twoPolls returns a worker that admitted a0, and the next poll: the record
 // refetched after kgo reset to reset, followed by the notice.
-func twoPolls(t *testing.T, reset kgo.Offset, replay bool) (*worker, kgo.Fetches) {
+func twoPolls(t *testing.T, o Ordering, reset kgo.Offset, replay bool) (*worker, kgo.Fetches) {
 	t.Helper()
 	c, brokers, topic := faults(t, 1)
 	testenv.Produce(t, brokers, records(topic, 1)...)
 	injectReset(c, 1)
-	w := startEngine(t, streamConfig(brokers, topic, testenv.Group(t), resetOpts(kgo.ConsumeStartOffset(kgo.NewOffset().AtStart()), kgo.ConsumeResetOffset(reset))...), nil)
+	cfg := streamConfig(brokers, topic, testenv.Group(t), resetOpts(kgo.ConsumeStartOffset(kgo.NewOffset().AtStart()), kgo.ConsumeResetOffset(reset))...)
+	cfg.Ordering = o
+	w := startEngine(t, cfg, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	t.Cleanup(cancel)
 	w.admit(w.cl.PollRecords(ctx, maxPollRecords))
@@ -527,19 +543,27 @@ func twoPolls(t *testing.T, reset kgo.Offset, replay bool) (*worker, kgo.Fetches
 }
 
 func TestNoticeAtCursorWithNewRecordContinues(t *testing.T) {
-	w, f := twoPolls(t, kgo.NewOffset().At(1), false)
-	w.admit(f)
-	if err := w.failure(); err != nil {
-		t.Errorf("Run failed with nothing uncommitted and a reset to the cursor: %v", err)
+	for _, o := range []Ordering{ByPartition, ByKey} {
+		t.Run(orderingName(o), func(t *testing.T) {
+			w, f := twoPolls(t, o, kgo.NewOffset().At(1), false)
+			w.admit(f)
+			if err := w.failure(); err != nil {
+				t.Errorf("Run failed with nothing uncommitted and a reset to the cursor: %v", err)
+			}
+		})
 	}
 }
 
 func TestReplayWithNoticeWrapsIt(t *testing.T) {
-	w, f := twoPolls(t, kgo.NewOffset().AtStart(), true)
-	w.admit(f)
-	var dl *kgo.ErrDataLoss
-	if err := w.failure(); !errors.As(err, &dl) {
-		t.Errorf("failure %v, want it to wrap the poll's notice", err)
+	for _, o := range []Ordering{ByPartition, ByKey} {
+		t.Run(orderingName(o), func(t *testing.T) {
+			w, f := twoPolls(t, o, kgo.NewOffset().AtStart(), true)
+			w.admit(f)
+			var dl *kgo.ErrDataLoss
+			if err := w.failure(); !errors.As(err, &dl) {
+				t.Errorf("failure %v, want it to wrap the poll's notice", err)
+			}
+		})
 	}
 }
 
@@ -569,8 +593,14 @@ func TestCommittedReplayWithNoticeFails(t *testing.T) {
 }
 
 func TestFetchResetKeepsOtherPartitions(t *testing.T) {
+	for _, bp := range []bool{false, true} {
+		t.Run(streamOrder(bp), func(t *testing.T) { testFetchResetKeepsOtherPartitions(t, bp) })
+	}
+}
+
+func testFetchResetKeepsOtherPartitions(t *testing.T, bp bool) {
 	_, brokers, topic := faults(t, 2)
-	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{})
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{bp: bp})
 	l.assigned(2)
 	l.produce(0, "a0")
 	l.produce(1, "b0")
@@ -648,9 +678,15 @@ func injectReset(c *kfake.Cluster, at int64) {
 }
 
 func TestFetchResetWhileCommitOutstanding(t *testing.T) {
+	for _, bp := range []bool{false, true} {
+		t.Run(streamOrder(bp), func(t *testing.T) { testFetchResetWhileCommitOutstanding(t, bp) })
+	}
+}
+
+func testFetchResetWhileCommitOutstanding(t *testing.T, bp bool) {
 	c, brokers, topic := faults(t, 1)
 	release := hold(t, c)
-	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{})
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{bp: bp})
 	l.assigned(1)
 	l.produce(0, "a0", "b1")
 	l.settled(0, 2, 2)
@@ -951,14 +987,17 @@ func TestAppendDistinct(t *testing.T) {
 	}
 }
 
-// The batch paths warn of a reset that does not go backward and carry on.
+// The batch paths warn of a reset that does not go backward and carry on. A
+// streaming Run with an uncommitted ledger fails on it instead (G19); the
+// streaming warn-only case with an empty ledger is
+// TestNoticeAtCursorWithNewRecordContinues.
 func TestBatchWarnOnlyNoticeLogged(t *testing.T) {
 	c, brokers, topic := faults(t, 1)
 	testenv.Produce(t, brokers, records(topic, 2)...)
 	var handled atomic.Int64
 	buf := &syncBuf{}
 	// Start at the beginning; reset to the cursor.
-	cfg := streamConfig(brokers, topic, testenv.Group(t), resetOpts(kgo.ConsumeStartOffset(kgo.NewOffset().AtStart()), kgo.ConsumeResetOffset(kgo.NewOffset().At(2)))...)
+	cfg := streamConfig(brokers, topic, testenv.Group(t), resetOpts(kgo.ConsumeStartOffset(kgo.NewOffset().AtStart()), kgo.ConsumeResetOffset(kgo.NewOffset().At(2)), noopRevoked())...)
 	cfg.Ordering = ByPartition
 	logTo(buf)(&cfg)
 	cfg.Handler = func(context.Context, *kgo.Record) error {
