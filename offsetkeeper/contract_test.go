@@ -819,6 +819,7 @@ func TestCommitErrorStopsRun(t *testing.T) {
 		for _, rt := range req.(*kmsg.OffsetCommitRequest).Topics {
 			st := kmsg.NewOffsetCommitResponseTopic()
 			st.Topic = rt.Topic
+			st.TopicID = rt.TopicID // the commit is matched by the id it was sent under
 			for _, rp := range rt.Partitions {
 				sp := kmsg.NewOffsetCommitResponseTopicPartition()
 				sp.Partition = rp.Partition
@@ -837,6 +838,36 @@ func TestCommitErrorStopsRun(t *testing.T) {
 	}
 	if got := e.Committed(t); len(got) != 0 {
 		t.Errorf("committed %v though every commit failed", got)
+	}
+}
+
+// A success-shaped response that names no partition makes Run return an error,
+// not a clean commit: franz-go's own scan only sees the codes a response
+// carries, so a response leaving every requested partition out used to pass.
+// Needs fault injection, so kfake only.
+func TestCommitMustConfirmEveryPartition(t *testing.T) {
+	if os.Getenv("OFFSETKEEPER_BROKERS") != "" {
+		t.Skip("injects an OffsetCommit response with kfake's ControlKey; a real broker cannot be told to")
+	}
+	cluster, ctx := testenv.Kfake(t), harness.Ctx(t)
+	brokers := cluster.ListenAddrs()
+	e := harness.Env{Brokers: brokers, Topic: testenv.Topic(t, brokers, 1), Group: testenv.Group(t), Partitions: 1}
+	e.Produce(t, "r", 2)
+
+	// Success-shaped, version v1 or above, no topics: every partition left out.
+	cluster.ControlKey(int16(kmsg.OffsetCommit), func(req kmsg.Request) (kmsg.Response, error, bool) {
+		cluster.KeepControl()
+		return req.ResponseKind().(*kmsg.OffsetCommitResponse), nil, true
+	})
+
+	r := harness.Start(t, ctx, e.Cfg(func(_ context.Context, _ *kgo.Record) error { return nil }))
+	err := r.Wait(t, 5*time.Second) // without the fix Run polls on: it must not outwait the bound
+	if err == nil {
+		t.Fatal("Run returned nil, want the unconfirmed-commit error")
+	}
+	harness.MustContain(t, "Run error", err.Error(), "no result for the partition")
+	if got := e.Committed(t); len(got) != 0 {
+		t.Errorf("committed %v though no partition was confirmed", got)
 	}
 }
 

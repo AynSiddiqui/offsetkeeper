@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 	"github.com/twmb/franz-go/pkg/kversion"
@@ -667,7 +668,7 @@ func (w *worker) commitBatch(ctx context.Context, records []*kgo.Record, stoppin
 		// The settled prefix still commits on shutdown or a processing error.
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
 		defer cancel()
-		return w.cl.CommitRecords(cctx, records...)
+		return commitConfirmed(cctx, w.cl, records)
 	}
 
 	rebalance := w.cl.OptValue(kgo.RebalanceTimeout).(time.Duration)
@@ -691,11 +692,67 @@ func (w *worker) commitBatch(ctx context.Context, records []*kgo.Record, stoppin
 		start()
 		return nil
 	})
-	err := w.cl.CommitRecords(commitClockContext{cctx, hook}, records...)
+	err := commitConfirmed(commitClockContext{cctx, hook}, w.cl, records)
 	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(cctx), context.DeadlineExceeded) {
 		return context.DeadlineExceeded
 	}
 	return err
+}
+
+// commitConfirmed commits records like kgo.CommitRecords, which reports only
+// the errors a response carries: a response may leave a requested partition
+// out, and that partition is then not confirmed. Here every requested
+// partition must come back with code 0, or the error names the first left out.
+func commitConfirmed(ctx context.Context, cl *kgo.Client, records []*kgo.Record) error {
+	offsets := map[string]map[int32]kgo.EpochOffset{}
+	for _, r := range records {
+		ps := offsets[r.Topic]
+		if ps == nil {
+			ps = map[int32]kgo.EpochOffset{}
+			offsets[r.Topic] = ps
+		}
+		if at, ok := ps[r.Partition]; ok && at.Offset >= r.Offset+1 {
+			continue // the highest offset per partition wins, as CommitRecords does
+		}
+		ps[r.Partition] = kgo.EpochOffset{Epoch: r.LeaderEpoch, Offset: r.Offset + 1}
+	}
+	var rerr error
+	cl.CommitOffsetsSync(ctx, offsets, func(_ *kgo.Client, req *kmsg.OffsetCommitRequest, resp *kmsg.OffsetCommitResponse, err error) {
+		if err != nil {
+			rerr = err
+			return
+		}
+		for _, rt := range req.Topics {
+			for _, rp := range rt.Partitions {
+				code, ok := confirmed(resp, rt, rp.Partition)
+				if !ok {
+					rerr = fmt.Errorf("%s/%d: %w", rt.Topic, rp.Partition, errNoResult)
+					return
+				}
+				if e := kerr.ErrorForCode(code); e != nil {
+					rerr = e
+					return
+				}
+			}
+		}
+	})
+	return rerr
+}
+
+// confirmed finds the response's code for reqTopic's partition: a response
+// names its topics by id when the request did, else by name.
+func confirmed(resp *kmsg.OffsetCommitResponse, reqTopic kmsg.OffsetCommitRequestTopic, partition int32) (int16, bool) {
+	for _, t := range resp.Topics {
+		if t.TopicID != noID && t.TopicID != reqTopic.TopicID || t.TopicID == noID && t.Topic != reqTopic.Topic {
+			continue
+		}
+		for _, p := range t.Partitions {
+			if p.Partition == partition {
+				return p.ErrorCode, true
+			}
+		}
+	}
+	return 0, false
 }
 
 // commitClockContext composes kgo's pre-commit context callback with one the

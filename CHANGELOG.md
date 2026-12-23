@@ -16,6 +16,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ### Fixed
 
+- A batch commit now counts as successful only when the broker confirms every requested partition: a response that leaves a partition out makes `Run` return an error instead of reporting success. Contract guarantee 4.
 - A handler error whose `Is` method matches every target no longer impersonates the internal revoked-or-lost sentinel: the record now fails with the handler's error (or dead-letters), instead of being left unsettled while `Run` polls on with no progress and no failure.
 - A live batch can wait up to its rebalance timeout (at least 10s) for a cooperative rejoin before the 10s commit clock starts. Cancellation starts that clock if it has not started yet. This avoids restarting a member solely because a healthy rejoin outlasts 10s. Contract guarantee 5.
 - CLI: `dlq list` refuses a swallowed `-dry-run` with its own fixed message pointing at `dlq replay -dry-run`; the refusal it shared with replay told the user to pass `-dry-run` on its own, which `dlq list` does not have. Contract guarantee 7.

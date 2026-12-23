@@ -36,13 +36,15 @@ cluster, Apache Kafka and Redpanda.
    `TestDLQProduceTimeoutStopsRun` (kfake only).
 4. **Commit.** Offsets are committed synchronously after each poll batch, at the
    highest contiguous settled offset per partition (offset plus one). Never past an
-   unsettled record. When `Run` stops on an error, the settled prefix of every
+   unsettled record. A commit succeeds only when the broker confirms every
+   requested partition: a response that leaves one out makes `Run` return an
+   error. When `Run` stops on an error, the settled prefix of every
    partition is committed first, not only the failing one's. A commit error makes
    `Run` return it. Handlers cannot change the committed offset by modifying
    their record.
    Proof: `TestNoCommitPastFailedRecord`, `TestHandlerReturnOwnsSettlement`,
    `TestErrorExitCommitsOtherPartitions`, `TestBatchErrorCommitsOtherPartitions` (internal),
-   `TestCommitErrorStopsRun` (kfake only), `TestHandlerCannotMoveCommit`.
+   `TestCommitErrorStopsRun`, `TestCommitMustConfirmEveryPartition` (kfake only), `TestHandlerCannotMoveCommit`.
    Where `ByKey` streams (see "Streaming"), commits do not wait for a poll batch:
    guarantee 17 replaces "after each poll batch" and "A commit error makes `Run`
    return it"; the prefix rules stand.
