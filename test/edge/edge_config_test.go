@@ -350,6 +350,26 @@ func TestEdge_ClientOptsConsumeRegex(t *testing.T) {
 	if _, err := adm.CreateTopics(tctx, 1, 1, nil, topicA, topicB); err != nil {
 		t.Fatalf("create topics: %v", err)
 	}
+	// Delete the two topics this test created when it ends (testenv deletes the
+	// base topic): a reused broker must not accumulate topics. Its own client:
+	// cl is closed by the defer before cleanups run.
+	t.Cleanup(func() {
+		ccl, err := kgo.NewClient(kgo.SeedBrokers(e.Brokers...))
+		if err != nil {
+			t.Logf("cleanup client: %v", err)
+			return
+		}
+		defer ccl.Close()
+		cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer ccancel()
+		resp, err := kadm.NewClient(ccl).DeleteTopics(cctx, topicA, topicB)
+		if err == nil {
+			err = resp.Error()
+		}
+		if err != nil {
+			t.Logf("delete topics %s %s: %v", topicA, topicB, err)
+		}
+	})
 
 	testenv.Produce(t, e.Brokers,
 		&kgo.Record{Topic: topicA, Partition: 0, Key: []byte("k-a"), Value: []byte("val-a")},

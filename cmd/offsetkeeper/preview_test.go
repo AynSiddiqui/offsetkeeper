@@ -342,6 +342,15 @@ func TestPreviewSwallowedDryRun(t *testing.T) {
 		if code := run(ctx, args, &stdout, &stderr); code != 2 {
 			t.Fatalf("run(%v) = %d, want 2; stderr: %s", args, code, stderr.String())
 		}
+		// list has no -dry-run flag: the refusal must be list's own message,
+		// not replay's advice to pass -dry-run on its own.
+		got := stderr.String()
+		if !strings.Contains(got, "dlq list") {
+			t.Errorf("list refusal lacks its own message: %q", got)
+		}
+		if strings.Contains(got, "-dry-run=true") {
+			t.Errorf("list refusal tells the user to pass -dry-run, which list does not have: %q", got)
+		}
 		if n := len(log.snapshot()); n != 0 {
 			t.Errorf("swallowed -dry-run in list observed %d requests, want 0 before any connection", n)
 		}
@@ -1150,6 +1159,87 @@ func TestPreviewRanges(t *testing.T) {
 	if got := recordRowOffsets(t, stdout.String()); len(got) != 2 || got[0] != 4 || got[1] != 5 {
 		t.Errorf("preview rows = %v, want offsets 4 and 5", got)
 	}
+}
+
+// TestPreviewMaxRows proves -max-rows bounds the rows one preview prints:
+// it applies only with -dry-run, must be positive, and a bad use exits 2
+// before any connection. With -dry-run it replaces the 10,000-row default.
+func TestPreviewMaxRows(t *testing.T) {
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(2, "dlq", "src"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cluster.Close)
+	var log wireLog
+	cluster.Control(log.observe)
+	brokers := strings.Join(cluster.ListenAddrs(), ",")
+	seedReplayRecords(t, cluster.ListenAddrs(), "dlq", "src", 0, 5)
+
+	t.Run("without -dry-run exits 2 before connecting", func(t *testing.T) {
+		log.reset()
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", brokers, "-topic", "dlq", "-max-rows", "5"}
+		if code := run(ctx, args, &stdout, &stderr); code != 2 {
+			t.Fatalf("run(%v) = %d, want 2; stderr: %s", args, code, stderr.String())
+		}
+		if n := len(log.snapshot()); n != 0 {
+			t.Errorf("-max-rows without -dry-run observed %d requests, want 0 before any connection", n)
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{"zero", "0"},
+		{"negative", "-1"},
+	} {
+		t.Run(tc.name+" exits 2", func(t *testing.T) {
+			log.reset()
+			ctx, cancel := previewCtx(t)
+			defer cancel()
+			var stdout, stderr bytes.Buffer
+			args := []string{"dlq", "replay", "-brokers", brokers, "-topic", "dlq", "-dry-run", "-max-rows", tc.value}
+			if code := run(ctx, args, &stdout, &stderr); code != 2 {
+				t.Fatalf("run(%v) = %d, want 2; stderr: %s", args, code, stderr.String())
+			}
+			if n := len(log.snapshot()); n != 0 {
+				t.Errorf("-max-rows %s observed %d requests, want 0 before any connection", tc.value, n)
+			}
+		})
+	}
+
+	t.Run("caps the rows", func(t *testing.T) {
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", brokers, "-topic", "dlq", "-dry-run", "-max-rows", "2"}
+		if code := run(ctx, args, &stdout, &stderr); code != 1 {
+			t.Fatalf("preview = %d, want 1; stderr: %s", code, stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "row cap of 2") {
+			t.Errorf("stdout does not report the cap of 2:\n%s", out)
+		}
+		if got := recordRowOffsets(t, out); len(got) != 2 {
+			t.Errorf("preview printed %d rows, want the cap of 2:\n%s", len(got), out)
+		}
+	})
+
+	t.Run("above the record count previews clean", func(t *testing.T) {
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", brokers, "-topic", "dlq", "-dry-run", "-max-rows", "6"}
+		if code := run(ctx, args, &stdout, &stderr); code != 0 {
+			t.Fatalf("preview = %d, want 0; stderr: %s", code, stderr.String())
+		}
+		if got := recordRowOffsets(t, stdout.String()); len(got) != 5 {
+			t.Errorf("preview printed %d rows, want all 5:\n%s", len(got), stdout.String())
+		}
+	})
 }
 
 // TestPreviewIncomplete covers the bounded and broken paths: the row cap, the
