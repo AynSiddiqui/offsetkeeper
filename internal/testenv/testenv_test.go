@@ -1,6 +1,7 @@
 package testenv
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"testing"
@@ -9,6 +10,32 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
+
+// TestTopicDeletedOnCleanup proves Topic deletes the topic it created when
+// the test that created it ends, so a reused real broker (Redpanda has a topic
+// limit) does not accumulate topics from earlier runs.
+func TestTopicDeletedOnCleanup(t *testing.T) {
+	brokers := Brokers(t)
+	topic := ""
+	t.Run("create", func(t *testing.T) {
+		topic = Topic(t, brokers, 1)
+	})
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cl.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	Eventually(t, 30*time.Second, func() bool {
+		names, err := kadm.NewClient(cl).ListTopics(ctx)
+		if err != nil {
+			return false
+		}
+		_, ok := names[topic]
+		return !ok
+	}, "topic "+topic+" to be deleted after its test ended")
+}
 
 func TestHelpersRoundTrip(t *testing.T) {
 	brokers := Brokers(t)

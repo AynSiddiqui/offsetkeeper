@@ -112,7 +112,10 @@ cluster, Apache Kafka and Redpanda.
    `inconsistent`), then the records the replay would publish with their
    decoded route — `source=partition/offset`, or `?` when a coordinate is not
    valid — never payloads, keys or raw broker errors. A 30-second
-   deadline and a 10,000-row cap bound the scan; a cap, deadline, cancellation,
+   deadline and a row cap bound the scan: the cap is 10,000 rows by default,
+   adjustable with `-max-rows N` (positive, `-dry-run` only; `-max-rows`
+   without `-dry-run` is a usage error, exit 2 before any connection);
+   a cap, deadline, cancellation,
    past-end checkpoint, inconsistent observation, missing route or any other
    anomaly exits 1 and is labelled incomplete; a runtime failure also exits 1,
    and may print only on stderr; a completed scan with no anomaly exits 0; a
@@ -131,7 +134,9 @@ cluster, Apache Kafka and Redpanda.
    or `dlq list`, as another flag's value (an exact `-dry-run`/`--dry-run`, or a `-dry-run=`/`--dry-run=`
    prefix) is a usage error: exit 2 before any connection, with a fixed message
    that echoes no value, instead of a live replay; `-topic=-dry-run` still
-   names a topic literally. Exit 1 means incomplete or failed; a failure may
+   names a topic literally. The `dlq list` refusal is its own message pointing
+   at `dlq replay -dry-run`: list has no `-dry-run` flag, so replay's advice to
+   pass it on its own does not apply. Exit 1 means incomplete or failed; a failure may
    print only on stderr.
 
    Proof: `TestDLQWriteConfirmedBeforeSourceCommit`,

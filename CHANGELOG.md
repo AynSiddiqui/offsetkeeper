@@ -6,6 +6,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ### Added
 
+- CLI: `offsetkeeper dlq replay -dry-run` takes `-max-rows N` (positive, `-dry-run` only, default 10,000) to bound the rows the preview prints, so a DLQ larger than the default cap can preview clean; `-max-rows` without `-dry-run` is a usage error and exits 2 before connecting. Contract guarantee 7.
+
 - CLI: `offsetkeeper dlq replay -dry-run` previews a bulk replay read-only. It accepts only the bare `-dry-run` or `-dry-run=true`, once, and refuses `-partition`/`-offset` before connecting. The preview sends no produce, offset commit, topic creation or group membership request, and every Metadata request uses v4 or above with auto-creation disabled. It prints each partition's retained start, saved checkpoint, exclusive end and effective range with a status, then the records the replay would publish with their decoded route, never payloads, keys or raw errors, bounded by a 30-second deadline and a 10,000-row cap. A completed scan with no anomaly exits 0; a cap, deadline, cancellation, past-end or inconsistent checkpoint, a missing route or any anomaly exits non-zero as incomplete. The preview is advisory, not a reservation. Contract guarantee 7.
 
 ### Changed
@@ -15,6 +17,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ### Fixed
 
+- CLI: `dlq list` refuses a swallowed `-dry-run` with its own fixed message pointing at `dlq replay -dry-run`; the refusal it shared with replay told the user to pass `-dry-run` on its own, which `dlq list` does not have. Contract guarantee 7.
 - CLI: `dlq replay` and `dlq list` refuse a `-dry-run` that the flag package would take as another flag's value (an exact `-dry-run`/`--dry-run`, or a `-dry-run=`/`--dry-run=` prefix) with exit 2 before connecting, instead of running a live replay; `-topic=-dry-run` still replays a topic literally named `-dry-run`. Contract guarantee 7.
 - `dlq replay -dry-run` prints one line per partition for which no checkpoint was reported and whose offset range is nonempty, saying a bulk replay starts at the retained start and may republish all retained visible records. Contract guarantee 7.
 
