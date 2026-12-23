@@ -131,6 +131,7 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	over := w.ctx.Err() != nil
 	ids, mixed, fatal := w.sealResets(fetches) // first: see there
 	w.logFetchErrors(fetches, over, fatal)
+	w.warnSkips(fetches, mixed)
 	if !over {
 		w.suspectRecreated(fetches)
 	}

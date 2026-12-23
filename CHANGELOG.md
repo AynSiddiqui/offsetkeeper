@@ -7,6 +7,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 ### Added
 
 - CLI: `offsetkeeper dlq replay -dry-run` previews a bulk replay read-only. It accepts only the bare `-dry-run` or `-dry-run=true`, once, and refuses `-partition`/`-offset` before connecting. The preview sends no produce, offset commit, topic creation or group membership request, and every Metadata request uses v4 or above with auto-creation disabled. It prints each partition's retained start, saved checkpoint, exclusive end and effective range with a status, then the records the replay would publish with their decoded route, never payloads, keys or raw errors, bounded by a 30-second deadline and a 10,000-row cap. A completed scan with no anomaly exits 0; a cap, deadline, cancellation, past-end or inconsistent checkpoint, a missing route or any anomaly exits non-zero as incomplete. The preview is advisory, not a reservation. Contract guarantee 7.
+- `Run` warns when records were deleted before they were handled: a poll that resumes a partition above the log's start, past the offset the member expected its next record at (the last offset it received for the partition, or the group's committed offset for a partition new to the run), logs one `Warn` naming the topic, partition, expected offset and new start. A compaction gap, a first start and a normal resume do not warn, and nothing else about `Run` changes.
 
 ### Changed
 
@@ -24,7 +25,7 @@ Not new, now documented:
 
 - With `ByPartition`, one poll (up to 500 records) is finished before the next. Under a backlog a poll can hold records of one partition only, so a member may work through its partitions one at a time.
 - With `ByPartition`, and with `ByKey` where it does not stream, `Run` returns an error when a commit fails or takes more than 10 seconds, for example while the group coordinator is down. Streaming `ByKey` can also stop `Run` on a commit failure (guarantees 16 and 17). Run it under a supervisor that restarts it.
-- With default reset and client logging, `Run` can be silent when retention deleted records before they were handled, when a topic does not exist, or when no broker is reachable at the start, and no dedicated alert is guaranteed. Alert on consumer group lag as well.
+- With default reset and client logging, `Run` can be silent when a topic does not exist, or when no broker is reachable at the start, and no dedicated alert is guaranteed. Records retention deleted before they were handled now log a warning (see *Added* above). Alert on consumer group lag as well.
 
 ## [v0.5.0] - 2026-12-11
 
