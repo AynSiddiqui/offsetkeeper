@@ -15,6 +15,10 @@ import (
 	"github.com/AynSiddiqui/offsetkeeper/offsetkeeper"
 )
 
+// maxPartitions caps the distinct partitions counts and reads retain; a
+// partition past the cap is refused and counted by Dropped.
+const maxPartitions = 1024
+
 // Tracker wraps an offsetkeeper.Handler and counts hook events so a caller
 // can see what a stalled consumer is doing. It owns no goroutine: the caller
 // runs offsetkeeper.Run and calls Snapshot from its own loop. Safe for
@@ -22,7 +26,7 @@ import (
 // body, a broker read or any output.
 type Tracker struct {
 	// MaxOpen bounds the open attempts tracked at once; 0 means 1024.
-	// Attempts past the bound still run; Dropped counts them.
+	// Attempts past the bound still run and are counted by Dropped.
 	MaxOpen int
 
 	topics  []string
@@ -30,17 +34,18 @@ type Tracker struct {
 	brokers []string
 	opts    []kgo.Opt // the caller's ClientOpts, applied to every read
 
-	mu      sync.Mutex
-	open    map[attemptKey]time.Time
-	dropped int
-	counts  map[partKey]counts
-	reads   map[partKey]readPair
+	mu          sync.Mutex
+	open        map[uint64]attempt
+	nextAttempt uint64 // the next attempt id, incremented under mu
+	dropped     int    // facts the bounds refused to record
+	counts      map[partKey]counts
+	reads       map[partKey]readPair
 }
 
-// attemptKey identifies one handler attempt; the start time makes a
-// redelivery or superseded owner's attempt of the same record distinct, so
-// ending one never removes another's entry.
-type attemptKey struct {
+// attempt is one handler attempt. The map key is its id: an incrementing
+// counter under the mutex, so two attempts of one record never collide,
+// even when their clocks read the same time.
+type attempt struct {
 	topic     string
 	partition int32
 	offset    int64
@@ -53,9 +58,10 @@ type partKey struct {
 }
 
 // counts are facts the events prove; a failed commit is counted, never
-// judged: its outcome is ambiguous.
+// judged: its outcome is ambiguous. dropped counts handler attempts the
+// bound refused for this partition.
 type counts struct {
-	settled, retried, committed, commitFailed int
+	settled, retried, committed, commitFailed, dropped int
 }
 
 // NewTracker returns a tracker for the config's topics and group; the reads
@@ -66,7 +72,7 @@ func NewTracker(cfg offsetkeeper.Config) *Tracker {
 		group:   cfg.Group,
 		brokers: slices.Clone(cfg.Brokers),
 		opts:    slices.Clone(cfg.ClientOpts),
-		open:    map[attemptKey]time.Time{},
+		open:    map[uint64]attempt{},
 		counts:  map[partKey]counts{},
 		reads:   map[partKey]readPair{},
 	}
@@ -78,16 +84,19 @@ func NewTracker(cfg offsetkeeper.Config) *Tracker {
 // its error.
 func (t *Tracker) Wrap(h offsetkeeper.Handler) offsetkeeper.Handler {
 	return func(ctx context.Context, r *kgo.Record) error {
-		key := attemptKey{r.Topic, r.Partition, r.Offset, time.Now()}
-		if !t.begin(key) {
+		id, ok := t.begin(r)
+		if !ok {
 			return h(ctx, r)
 		}
-		defer t.end(key)
+		defer t.end(id)
 		return h(ctx, r)
 	}
 }
 
-func (t *Tracker) begin(key attemptKey) bool {
+// begin registers one attempt and returns its id. The bound refuses the
+// attempt without tracking it; the id increments under the mutex, so it is
+// unique per attempt whatever the clock reads.
+func (t *Tracker) begin(r *kgo.Record) (uint64, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	max := t.MaxOpen
@@ -95,20 +104,35 @@ func (t *Tracker) begin(key attemptKey) bool {
 		max = 1024
 	}
 	if len(t.open) >= max {
-		t.dropped++
-		return false
+		t.countDropped(partKey{r.Topic, r.Partition})
+		return 0, false
 	}
-	t.open[key] = key.start
-	return true
+	t.nextAttempt++
+	t.open[t.nextAttempt] = attempt{r.Topic, r.Partition, r.Offset, time.Now()}
+	return t.nextAttempt, true
 }
 
-func (t *Tracker) end(key attemptKey) {
+func (t *Tracker) end(id uint64) {
 	t.mu.Lock()
-	delete(t.open, key)
+	delete(t.open, id)
 	t.mu.Unlock()
 }
 
-// Dropped reports how many handler attempts the bound refused to track.
+// countDropped records one fact a bound refused: the total always, and the
+// partition's own count when that partition fits in counts. The mutex is
+// held.
+func (t *Tracker) countDropped(k partKey) {
+	t.dropped++
+	c, ok := t.counts[k]
+	c.dropped++
+	if ok || len(t.counts) < maxPartitions {
+		t.counts[k] = c
+	}
+}
+
+// Dropped reports how many facts the bounds refused to record: handler
+// attempts past MaxOpen and partitions past maxPartitions. Attempt drops
+// also count per partition in the facts' dropped.
 func (t *Tracker) Dropped() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -152,6 +176,10 @@ func (t *Tracker) bump(topic string, partition int32, f func(*counts)) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	k := partKey{topic, partition}
+	if _, ok := t.counts[k]; !ok && len(t.counts) >= maxPartitions {
+		t.countDropped(k)
+		return
+	}
 	c := t.counts[k]
 	f(&c)
 	t.counts[k] = c
@@ -189,9 +217,10 @@ const snapshotTimeout = 5 * time.Second
 
 // Snapshot reads the end offsets and the group's checkpoints with its own
 // 5s timeout and a client built from the config's brokers and ClientOpts,
-// and returns one facts per partition the tracker or the reads have seen.
-// The mutex is held only to copy state and record last-good times; no
-// output happens under it.
+// and returns one facts per partition with a known fact: hook counts, read
+// history or an open attempt. Hook-only partitions are included even when
+// no read ever succeeded for them. The mutex is held only to copy state and
+// record last-good times; no output happens under it.
 func (t *Tracker) Snapshot(ctx context.Context) map[partKey]facts {
 	ctx, cancel := context.WithTimeout(ctx, snapshotTimeout)
 	defer cancel()
@@ -208,19 +237,32 @@ func (t *Tracker) Snapshot(ctx context.Context) map[partKey]facts {
 	defer t.mu.Unlock()
 	// Store only last-good values; a partition's presence in ends/cks is
 	// this round's freshness, so a failed or missing read keeps the last.
+	// A partition past the cap is refused and counted.
 	for pk, v := range ends {
-		rp := t.reads[pk]
+		rp, ok := t.reads[pk]
+		if !ok && len(t.reads) >= maxPartitions {
+			t.countDropped(pk)
+			continue
+		}
 		rp.end = readFact{value: v, last: now}
 		t.reads[pk] = rp
 	}
 	for pk, v := range cks {
-		rp := t.reads[pk]
+		rp, ok := t.reads[pk]
+		if !ok && len(t.reads) >= maxPartitions {
+			t.countDropped(pk)
+			continue
+		}
 		rp.checkpoint = readFact{value: v, last: now}
 		t.reads[pk] = rp
 	}
 	out := make(map[partKey]facts)
+	for pk, c := range t.counts {
+		out[pk] = facts{counts: c}
+	}
 	for pk, rp := range t.reads {
-		f := facts{counts: t.counts[pk], end: rp.end, checkpoint: rp.checkpoint}
+		f := out[pk]
+		f.end, f.checkpoint = rp.end, rp.checkpoint
 		_, f.end.fresh = ends[pk]
 		_, f.checkpoint.fresh = cks[pk]
 		f.hasLag = f.end.fresh && f.checkpoint.fresh && f.checkpoint.value >= 0
@@ -229,10 +271,10 @@ func (t *Tracker) Snapshot(ctx context.Context) map[partKey]facts {
 		}
 		out[pk] = f
 	}
-	for id, start := range t.open {
-		pk := partKey{id.topic, id.partition}
+	for _, a := range t.open {
+		pk := partKey{a.topic, a.partition}
 		f := out[pk]
-		f.open = append(f.open, openFact{id.offset, now.Sub(start)})
+		f.open = append(f.open, openFact{a.offset, now.Sub(a.start)})
 		out[pk] = f
 	}
 	return out
@@ -269,8 +311,9 @@ func readBroker(ctx context.Context, cl *kgo.Client, group string, topics []stri
 }
 
 // formatFacts renders one partition's facts as one line: no cause, no
-// promise, no key, value or error text. An unknown read ages with the time
-// of its last good read. The caller prints the line outside any lock.
+// promise, no key, value or error text. committed is a count of commit
+// events, never an offset. An unknown read ages with the time of its last
+// good read. The caller prints the line outside any lock.
 func formatFacts(now time.Time, pk partKey, f facts) string {
 	open := "none"
 	if len(f.open) > 0 {
@@ -296,8 +339,8 @@ func formatFacts(now time.Time, pk partKey, f facts) string {
 			return "unknown(no good read)"
 		}
 	}
-	return fmt.Sprintf("%s %s/%d: open=%s checkpoint=%s end=%s lag=%s settled=%d retried=%d committed=%d commit-failed=%d",
+	return fmt.Sprintf("%s %s/%d: open=%s checkpoint=%s end=%s lag=%s settled=%d retried=%d commit-events=%d commit-failed=%d dropped=%d",
 		now.Format(time.RFC3339), pk.topic, pk.partition, open,
 		read(f.checkpoint, true), read(f.end, false), lag,
-		f.counts.settled, f.counts.retried, f.counts.committed, f.counts.commitFailed)
+		f.counts.settled, f.counts.retried, f.counts.committed, f.counts.commitFailed, f.counts.dropped)
 }

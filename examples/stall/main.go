@@ -5,7 +5,8 @@
 // never causes and never promises about redelivery; the stall table in
 // README.md maps each symptom to its facts. Record keys, values, error text
 // and panic values never reach a line: the library gets a logger that drops
-// the err and panic attributes, and main reports failure without err text.
+// the err and panic attributes at every handler entry point, and main
+// reports failure without err text.
 package main
 
 import (
@@ -27,7 +28,6 @@ const (
 	tick         = 500 * time.Millisecond
 	releaseAfter = 2 * time.Second
 	demoTicks    = 6
-	stallAfter   = time.Second // an open attempt younger than this is not a signal
 )
 
 func main() {
@@ -46,24 +46,38 @@ func failureLine(_ error) string {
 
 // redactHandler drops the err and panic attributes before they reach the
 // underlying handler: the library logs handler errors and recovered panic
-// values there, and both can carry record data. Everything else passes.
+// values there, and both can carry record data. Everything else passes, at
+// every entry point: records, attributes bound with With and groups.
 type redactHandler struct{ slog.Handler }
 
-func (h redactHandler) Handle(ctx context.Context, r slog.Record) error {
+// keepAttrs drops the err and panic attributes; both can carry record data.
+func keepAttrs(attrs []slog.Attr) []slog.Attr {
 	var keep []slog.Attr
-	r.Attrs(func(a slog.Attr) bool {
+	for _, a := range attrs {
 		if a.Key != "err" && a.Key != "panic" {
 			keep = append(keep, a)
 		}
+	}
+	return keep
+}
+
+func (h redactHandler) Handle(ctx context.Context, r slog.Record) error {
+	var all []slog.Attr
+	r.Attrs(func(a slog.Attr) bool {
+		all = append(all, a)
 		return true
 	})
 	out := slog.NewRecord(r.Time, r.Level, r.Message, r.PC)
-	out.AddAttrs(keep...)
+	out.AddAttrs(keepAttrs(all)...)
 	return h.Handler.Handle(ctx, out)
 }
 
 func (h redactHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return redactHandler{h.Handler.WithAttrs(attrs)}
+	return redactHandler{h.Handler.WithAttrs(keepAttrs(attrs))}
+}
+
+func (h redactHandler) WithGroup(name string) slog.Handler {
+	return redactHandler{h.Handler.WithGroup(name)}
 }
 
 func redactingLogger(w io.Writer) *slog.Logger {
@@ -119,22 +133,31 @@ func demo(ctx context.Context, out io.Writer) error {
 	if err := <-done; err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	fmt.Fprintf(out, "run ended; untracked attempts: %d\n", tr.Dropped())
+	fmt.Fprintf(out, "run ended; dropped facts: %d\n", tr.Dropped())
 	return nil
 }
 
-// printSnapshots writes one line per partition with a stall signal: an open
-// handler attempt older than stallAfter. A partition without one prints
-// nothing: absence of events is not a stall.
+// printSnapshots writes one line per partition with a relevant fact: an
+// open attempt, a failed commit, facts the bounds refused, a read that aged
+// past its last good read, or a checkpoint behind the end. A partition
+// without one prints nothing: absence of events is not a stall.
 func printSnapshots(out io.Writer, snap map[partKey]facts, now time.Time) {
 	for pk, f := range snap {
-		for _, o := range f.open {
-			if o.age >= stallAfter {
-				fmt.Fprintln(out, formatFacts(now, pk, f))
-				break
-			}
+		if relevant(f) {
+			fmt.Fprintln(out, formatFacts(now, pk, f))
 		}
 	}
+}
+
+// relevant reports whether a partition's facts name something to look at.
+func relevant(f facts) bool {
+	return len(f.open) > 0 || f.counts.commitFailed > 0 || f.counts.dropped > 0 ||
+		agedRead(f.end) || agedRead(f.checkpoint) || (f.hasLag && f.lag > 0)
+}
+
+// agedRead reports a read that was good before and is not fresh now.
+func agedRead(r readFact) bool {
+	return !r.fresh && !r.last.IsZero()
 }
 
 // produce writes one record per value to the partition, for the demo and

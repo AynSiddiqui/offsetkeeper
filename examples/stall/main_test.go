@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"runtime"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -115,6 +117,11 @@ func TestHungHandler(t *testing.T) {
 	if len(f.open) != 1 || f.open[0].offset != 7 || f.open[0].age <= 0 {
 		t.Errorf("Snapshot open = %+v, want one attempt at offset 7 with an age", f.open)
 	}
+	var out bytes.Buffer
+	printSnapshots(&out, tr.Snapshot(ctx), time.Now())
+	if line := out.String(); strings.Count(line, "\n") != 1 || !strings.Contains(line, "open=offset 7") {
+		t.Errorf("printed %q, want one line with the open attempt at offset 7", line)
+	}
 	unhang()
 	if err := <-done; err != nil {
 		t.Errorf("handler = %v, want nil", err)
@@ -191,9 +198,38 @@ func TestOverlappingAttempts(t *testing.T) {
 	await(t, "the second to end", func() bool { return openCount(tr) == 0 })
 }
 
+// Attempt identity is the counter, not the clock: two attempts of one record
+// get distinct, incrementing ids even when their clocks read the same time,
+// and ending one never removes the other's entry. Mutant: keying by start
+// time or reusing one id fails.
+func TestAttemptIdentityCounter(t *testing.T) {
+	tr := NewTracker(offsetkeeper.Config{Topics: []string{"t"}})
+	rec := &kgo.Record{Topic: "t", Partition: 0, Offset: 5}
+	id1, ok1 := tr.begin(rec)
+	id2, ok2 := tr.begin(rec)
+	if !ok1 || !ok2 {
+		t.Fatalf("begin twice = (%v, %v), want both tracked", ok1, ok2)
+	}
+	if id1 == id2 || id2 <= id1 {
+		t.Errorf("ids = %d then %d, want distinct incrementing ids", id1, id2)
+	}
+	if n := openCount(tr); n != 2 {
+		t.Errorf("open attempts = %d, want 2", n)
+	}
+	tr.end(id1)
+	if n := openCount(tr); n != 1 {
+		t.Errorf("open after ending one = %d, want 1", n)
+	}
+	tr.end(id2)
+	if n := openCount(tr); n != 0 {
+		t.Errorf("open after ending both = %d, want 0", n)
+	}
+}
+
 // The bound: three overlapping attempts with MaxOpen 2 - two are tracked,
-// the third is counted as dropped, and every handler still runs. Mutant: an
-// unbounded tracker or a refused handler call fails.
+// the third is counted as dropped, and every handler still runs. The printed
+// line carries the partition's dropped count. Mutant: an unbounded tracker,
+// a refused handler call or a line without dropped fails.
 func TestBoundReached(t *testing.T) {
 	tr := NewTracker(offsetkeeper.Config{Topics: []string{"t"}})
 	tr.MaxOpen = 2
@@ -213,6 +249,15 @@ func TestBoundReached(t *testing.T) {
 	await(t, "the bound", func() bool { return openCount(tr) == 2 })
 	await(t, "the drop", func() bool { return tr.Dropped() == 1 })
 	await(t, "all three handlers to run", func() bool { return ran.Load() == 3 })
+	f := tr.Snapshot(ctx)[partKey{"t", 0}]
+	if f.counts.dropped != 1 {
+		t.Errorf("per-partition dropped = %d, want 1", f.counts.dropped)
+	}
+	var out bytes.Buffer
+	printSnapshots(&out, tr.Snapshot(ctx), time.Now())
+	if line := out.String(); strings.Count(line, "\n") != 1 || !strings.Contains(line, "dropped=1") {
+		t.Errorf("printed %q, want one line with dropped=1", line)
+	}
 	close(hold)
 	await(t, "the entries to close", func() bool { return openCount(tr) == 0 })
 }
@@ -310,6 +355,179 @@ func TestStaleLagUnknown(t *testing.T) {
 	}
 	if len(f.open) != 0 {
 		t.Errorf("open = %+v, want none", f.open)
+	}
+	var out bytes.Buffer
+	printSnapshots(&out, tr.Snapshot(ctx), time.Now())
+	line := out.String()
+	if strings.Count(line, "\n") != 1 || !strings.Contains(line, "checkpoint=unknown(last-good") || !strings.Contains(line, "end=unknown(last-good") {
+		t.Errorf("printed %q, want one line with both reads unknown at their last good times", line)
+	}
+}
+
+// The checkpoint behind the end with no open attempt: the consumer commits
+// what it has, stops, and the end moves ahead. The printed line carries the
+// lag, the counters and open=none. Mutant: dropping the lag trigger prints
+// nothing.
+func TestPrintedCheckpointBehindEnd(t *testing.T) {
+	topic, group := names(t)
+	_, brokers := newCluster(t, topic, 1)
+	if err := produce(brokers, topic, 0, "a0"); err != nil {
+		t.Fatal(err)
+	}
+	tr := NewTracker(offsetkeeper.Config{Brokers: brokers, Group: group, Topics: []string{topic}})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() {
+		done <- offsetkeeper.Run(ctx, offsetkeeper.Config{
+			Brokers: brokers, Group: group, Topics: []string{topic},
+			Handler: func(context.Context, *kgo.Record) error { return nil },
+			Hooks:   tr.Hooks(offsetkeeper.Hooks{}),
+			Logger:  redactingLogger(io.Discard),
+		})
+	}()
+	pk := partKey{topic, 0}
+	await(t, "the commit to catch up", func() bool {
+		f := tr.Snapshot(ctx)[pk]
+		return f.hasLag && f.lag == 0
+	})
+	cancel()
+	awaitRunNil(t, done)
+	// The end moves ahead while no consumer runs: the checkpoint stays.
+	if err := produce(brokers, topic, 0, "a1"); err != nil {
+		t.Fatal(err)
+	}
+	// A fresh context: the Run context is cancelled now.
+	sctx, scancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer scancel()
+	f := tr.Snapshot(sctx)[pk]
+	if !f.hasLag || f.lag != 1 || len(f.open) != 0 {
+		t.Errorf("facts = lag %d hasLag %v open %d, want lag 1 and no open attempt", f.lag, f.hasLag, len(f.open))
+	}
+	var out bytes.Buffer
+	printSnapshots(&out, tr.Snapshot(sctx), time.Now())
+	line := out.String()
+	if strings.Count(line, "\n") != 1 || !strings.Contains(line, "lag=1") || !strings.Contains(line, "open=none") {
+		t.Errorf("printed %q, want one line with lag=1 and open=none", line)
+	}
+}
+
+// A failed commit is a printed fact: the group's first OffsetCommit fails
+// with a retriable error and the count shows on the partition's line. The
+// outcome stays ambiguous - the broker may have stored it - so the test only
+// claims the count. Mutant: printing a zero commit-failed count fails.
+func TestPrintedCommitFailed(t *testing.T) {
+	topic, group := names(t)
+	c, brokers := newCluster(t, topic, 1)
+	if err := produce(brokers, topic, 0, "a0", "a1"); err != nil {
+		t.Fatal(err)
+	}
+	c.Fault(kfake.Fault{
+		Keys:  []kmsg.Key{kmsg.OffsetCommit},
+		Group: group,
+		Err:   &kerr.Error{Message: "REQUEST_TIMED_OUT", Code: kerr.RequestTimedOut.Code, Retriable: true, Description: "injected"},
+		Count: 1,
+	})
+	tr := NewTracker(offsetkeeper.Config{Brokers: brokers, Group: group, Topics: []string{topic}})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() {
+		done <- offsetkeeper.Run(ctx, offsetkeeper.Config{
+			Brokers: brokers, Group: group, Topics: []string{topic},
+			Handler: func(context.Context, *kgo.Record) error { return nil },
+			Hooks:   tr.Hooks(offsetkeeper.Hooks{}),
+			Logger:  redactingLogger(io.Discard),
+		})
+	}()
+	pk := partKey{topic, 0}
+	await(t, "the first commit to fail", func() bool {
+		return countsOf(tr, pk).commitFailed >= 1
+	})
+	cancel()
+	// The failed commit is ambiguous: the broker may have stored it, and
+	// Run's shutdown verdict can carry that error. The test claims the
+	// printed fact, not a clean shutdown.
+	if err := <-done; err != nil {
+		t.Logf("Run = %v", err)
+	}
+	// A fresh context: the Run context is cancelled now.
+	sctx, scancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer scancel()
+	snap := tr.Snapshot(sctx)
+	f := snap[pk]
+	if f.counts.commitFailed < 1 {
+		t.Errorf("commit-failed = %d, want at least 1", f.counts.commitFailed)
+	}
+	var out bytes.Buffer
+	printSnapshots(&out, snap, time.Now())
+	line := out.String()
+	if strings.Count(line, "\n") != 1 || !strings.Contains(line, fmt.Sprintf("commit-failed=%d", f.counts.commitFailed)) {
+		t.Errorf("printed %q, want one line carrying commit-failed=%d", line, f.counts.commitFailed)
+	}
+}
+
+// Hook-only partitions survive the snapshot: with both broker reads failing
+// before any good read and no handler open, a commit failure is still known,
+// and both reads read as unknown with no last-good time. Mutant: building
+// the result from reads and open only drops the partition.
+func TestHookOnlyPartitionInSnapshot(t *testing.T) {
+	topic, _ := names(t)
+	c, brokers := newCluster(t, topic, 1)
+	failBrokerReads(c)
+	tr := NewTracker(offsetkeeper.Config{Brokers: brokers, Group: topic + "-group", Topics: []string{topic}})
+	tr.Hooks(offsetkeeper.Hooks{}).OnCommit(offsetkeeper.CommitEvent{
+		Topic: topic, Partition: 0, Offset: 1, Err: errors.New("injected"),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	f, ok := tr.Snapshot(ctx)[partKey{topic, 0}]
+	if !ok {
+		t.Fatal("Snapshot dropped the hook-only partition")
+	}
+	if f.counts.commitFailed != 1 {
+		t.Errorf("commit-failed = %d, want 1", f.counts.commitFailed)
+	}
+	if f.end.fresh || f.checkpoint.fresh || !f.end.last.IsZero() || !f.checkpoint.last.IsZero() || f.hasLag {
+		t.Errorf("reads reported known without any good read: %+v %+v lag %v", f.end, f.checkpoint, f.hasLag)
+	}
+}
+
+// The partition bound holds under churn: partitions past maxPartitions are
+// refused and counted by Dropped, and the counts map stops at the cap.
+// Mutant: an uncapped map grows past the cap and Dropped stays 0.
+func TestPartitionCapChurn(t *testing.T) {
+	tr := NewTracker(offsetkeeper.Config{Topics: []string{"t"}})
+	h := tr.Hooks(offsetkeeper.Hooks{})
+	for p := int32(0); p < maxPartitions+10; p++ {
+		h.OnSettled(offsetkeeper.SettleEvent{Topic: "t", Partition: p})
+	}
+	tr.mu.Lock()
+	n := len(tr.counts)
+	tr.mu.Unlock()
+	if n != maxPartitions {
+		t.Errorf("counts partitions = %d, want %d", n, maxPartitions)
+	}
+	if got := tr.Dropped(); got != 10 {
+		t.Errorf("Dropped = %d, want 10", got)
+	}
+}
+
+// Redaction covers every handler entry point: attributes bound with With and
+// handlers under a group drop err and panic like record attributes do.
+// Mutant: forwarding bound attributes or an unwrapped group leaks the marker.
+func TestRedactionBoundAndGrouped(t *testing.T) {
+	const marker = "secret-marker-42"
+	var buf bytes.Buffer
+	log := redactingLogger(&buf).With("err", marker, "safe-bound", "bound")
+	log = log.WithGroup("grp")
+	log.Error("msg", "panic", marker, "safe-record", "record")
+	out := buf.String()
+	if strings.Contains(out, marker) {
+		t.Errorf("the log leaked a bound or grouped attribute: %s", out)
+	}
+	if !strings.Contains(out, "safe-bound") || !strings.Contains(out, "safe-record") {
+		t.Errorf("the log dropped a safe attribute: %s", out)
 	}
 }
 
