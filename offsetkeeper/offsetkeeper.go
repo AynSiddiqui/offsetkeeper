@@ -36,9 +36,9 @@ const (
 	maxTopicLen = 249
 )
 
-// commitTimeout bounds every commit. A commit must survive the cancel that ended
-// the handlers (shutdown, error exit), so it ignores ctx and needs its own
-// limit. A var only so tests can shorten it.
+// commitTimeout bounds actual commits and commits on shutdown or error exit.
+// A live batch may wait separately for a cooperative rejoin. The commit must
+// survive the cancel that ended handlers. A var only so tests can shorten it.
 var commitTimeout = 10 * time.Second
 
 // Ordering is how records of one partition are scheduled.
@@ -392,6 +392,10 @@ type partBatch struct {
 // time or ClientOpts OnPartitionsRevoked/Lost callbacks, which are unbounded
 // like handlers.
 //
+// A live batch's commit can wait for a rejoin for up to the larger of
+// RebalanceTimeout and 10s before the 10s commit clock starts. Cancelling Run
+// starts that clock if the commit has not already started.
+//
 // On either path, while a group join or sync is in flight (for example in a slow
 // rebalance), Run also waits for it: an unanswered join takes about 70s (10s
 // RequestTimeoutOverhead + 60s RebalanceTimeout). An unanswered join is retried
@@ -639,12 +643,9 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 		}
 	}
 	if len(toCommit) > 0 {
-		// WithoutCancel: the commit must survive the cancel that ended the handlers.
-		cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
-		defer ccancel()
 		// CommitRecords commits offset+1 of the highest record per partition with
 		// no contiguity check, so we pass only the last record of each settled prefix.
-		cerr := w.cl.CommitRecords(cctx, toCommit...)
+		cerr := w.commitBatch(ctx, toCommit, len(errs) != 0)
 		if cerr != nil {
 			errs = append(errs, fmt.Errorf("offsetkeeper: commit: %w", cerr))
 		}
@@ -657,6 +658,66 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// commitBatch gives a live batch a separate, bounded wait for kgo to finish
+// joining and syncing before starting the ordinary commit timeout.
+func (w *worker) commitBatch(ctx context.Context, records []*kgo.Record, stopping bool) error {
+	if stopping || ctx.Err() != nil {
+		// The settled prefix still commits on shutdown or a processing error.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+		defer cancel()
+		return w.cl.CommitRecords(cctx, records...)
+	}
+
+	rebalance := w.cl.OptValue(kgo.RebalanceTimeout).(time.Duration)
+	cctx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+	defer cancel(nil)
+	expire := func() { cancel(context.DeadlineExceeded) }
+	timer := time.AfterFunc(max(rebalance, commitTimeout), expire)
+	var once sync.Once
+	start := func() {
+		once.Do(func() { timer.Reset(commitTimeout) })
+	}
+	// Either sending the commit or cancelling Run starts the 10s clock,
+	// whichever happens first. A later pre-commit cannot extend shutdown.
+	stop := context.AfterFunc(ctx, start)
+	defer func() {
+		stop()
+		once.Do(func() {})
+		timer.Stop()
+	}()
+	hook := kgo.PreCommitFnContext(context.Background(), func(*kmsg.OffsetCommitRequest) error {
+		start()
+		return nil
+	})
+	err := w.cl.CommitRecords(commitClockContext{cctx, hook}, records...)
+	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(cctx), context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
+// commitClockContext composes kgo's pre-commit context callback with one the
+// caller may have provided, using kgo's own context to identify its key.
+type commitClockContext struct {
+	context.Context
+	clock context.Context
+}
+
+func (c commitClockContext) Value(key any) any {
+	if start, ok := c.clock.Value(key).(func(*kmsg.OffsetCommitRequest) error); ok {
+		return func(req *kmsg.OffsetCommitRequest) error {
+			if err := start(req); err != nil {
+				return err
+			}
+			if fn, ok := c.Context.Value(key).(func(*kmsg.OffsetCommitRequest) error); ok {
+				return fn(req)
+			}
+			return nil
+		}
+	}
+	return c.Context.Value(key)
 }
 
 // commitEvent describes the commit attempt of items[:k], k > 0, of one partition.

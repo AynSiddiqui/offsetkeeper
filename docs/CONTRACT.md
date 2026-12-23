@@ -51,9 +51,12 @@ cluster, Apache Kafka and Redpanda.
    is evicted only if the remaining batch work exceeds the rebalance timeout.
    With the default cooperative balancer a member also keeps consuming while its
    rejoin is in flight, and the commit of such a batch waits for the join and
-   sync to end. If that takes more than the 10s commit limit, even on a healthy
-   cluster, `Run` returns a `commit: context deadline exceeded` error and the
-   batch is redelivered.
+   sync to end. A live batch has up to the larger of `RebalanceTimeout` and 10s
+   for that wait, then 10s for the commit itself. If either wait expires,
+   `Run` returns a `commit: context deadline exceeded` error and uncommitted
+   records are redelivered. Cancelling `Run` starts the 10s clock if the commit
+   has not started yet. A batch ending on a handler error has the original 10s
+   combined limit.
    Proof: `TestRebalanceDuringHandler`, `TestCommitDuringSlowRebalance` (kfake only).
    Where `ByKey` streams, guarantee 16 replaces this one.
 6. **Shutdown.** On context cancel, cancellation is observed between records:
@@ -502,11 +505,10 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
   for in-flight partition handlers to return (`wg.Wait`) before committing
   settled offsets and returning; there is no internal drain timeout. Handlers
   must honour `ctx.Done()`.
-- **A commit that outwaits a rebalance.** In the batch paths, with the default
-  cooperative balancer, a batch committed while the member's rejoin is in flight
-  waits for the join and sync. Past 10s, `Run` returns `commit: context deadline
-  exceeded`, even on a healthy cluster; the batch is redelivered (guarantee 5).
-  Supervise `Run` and restart it.
+- **A commit that outwaits every rebalance.** In the batch paths, a live batch
+  waits at most the larger of `RebalanceTimeout` and 10s for the join and sync.
+  A wait that expires returns `commit: context deadline exceeded`; uncommitted
+  records are redelivered (guarantee 5). Supervise `Run` and restart it.
 - **Termination on topic deletion.** If a consumed topic is deleted while
   `Run` is active, franz-go reports fetch errors which `Run` logs at `Warn`, and
   `Run` continues running without crashing or terminating.
