@@ -90,7 +90,7 @@ Runnable programs in [examples/](examples/), each with sample output:
 | Use offsetkeeper when | Look elsewhere when |
 |---|---|
 | Losing a record is worse than handling it twice | You need exactly-once processing: delivery is at-least-once, so side effects must be idempotent |
-| Records must be handled in order per partition, or per key with distinct keys of a partition concurrent ([`Ordering: ByKey`](#key-ordered-concurrency)) | One slow record must never delay its partition: with `ByPartition` the records behind it wait (on the default batch path, so does the rest of the poll). With streaming `ByKey` only its key waits, until `PartitionWindow` records wait to be committed and the partition pauses, or every `MaxConcurrency` slot is held |
+| Records must be handled in order per partition, or per key with distinct keys of a partition concurrent ([`Ordering: ByKey`](#key-ordered-concurrency)) | One slow record must never delay its partition: with `ByPartition` the records behind it wait (on the default batch path, so does the next poll). With streaming `ByKey` only its key waits, until `PartitionWindow` records wait to be committed and the partition pauses, or every `MaxConcurrency` slot is held |
 | A bad record should be retried, then parked in a DLQ | You need non-blocking retry topics: retries here block their partition (only their key with `ByKey`) |
 | You run Kafka or a wire-compatible broker such as Redpanda | You use Pulsar, RabbitMQ or another protocol |
 | Handlers take one record at a time | You need a batch handler API |
