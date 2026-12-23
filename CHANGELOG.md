@@ -11,6 +11,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ### Changed
 
+- Streaming `ByKey` now sets `kgo.FetchMaxWait` to 500ms, the Java client's default, instead of franz-go's 5s: a partition whose full window emptied resumes fetching about ten times sooner when idle partitions sit beside it. A `ClientOpts` `kgo.FetchMaxWait` still wins. Contract guarantee 15.
 - The `MaxConcurrency` warning on the batch path no longer ends with a stale claim about one handler per partition.
 - `CONTRACT.md` guarantee 17 and `COMPATIBILITY.md` now claim only what was observed for an `OffsetCommit` v10 commit across a topic recreation: after the group coordinator has applied the recreation, the tested broker rejects the old topic id; before then a coordinator may accept the commit, and whether it can move the recreated topic's offset is not established.
 

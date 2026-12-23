@@ -292,7 +292,11 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
 15. **Window.** At most `PartitionWindow` records (default 1000) of a partition
     are queued, running or settled and not yet confirmed committed. A full
     partition's fetch is paused; it resumes once the records held beyond the
-    window have entered it and at most half of it is in use. Beyond the window
+    window have entered it and at most half of it is in use. A resumed
+    partition is fetched only after the broker answers the fetch in flight,
+    which with idle partitions beside it lasts up to `kgo.FetchMaxWait`: where
+    `ByKey` streams, offsetkeeper bounds that wait at 500ms, the Java client's
+    default, and a `ClientOpts` value wins. Beyond the window
     `Run` holds at most one poll (500 records) per paused partition; franz-go's
     own fetch buffers are separate. franz-go drops a paused partition's buffered
     fetch and fetches it again after the resume, which costs memory and fetch
@@ -308,7 +312,7 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     at worst `PartitionWindow` batches per partition for the admitted ledger,
     plus the batches of the separately held poll (up to 500 records, so up to 500
     batches, per paused partition).
-    Proof: `TestWindowBound`, `TestWindowResumesAfterCommit`,
+    Proof: `TestWindowBound`, `TestWindowResumesAfterCommit`, `TestFetchMaxWaitDefault`,
     `TestResumeAfterRevokeWhilePaused`, `TestHeldBoundManyPartitions`,
     `TestDeadEraDropsQueued`, `TestRepeatedLossStuckDLQRetention`,
     `TestCrashRedeliversBeyondPrefix`, `TestCrashReplayWithinWindow`,

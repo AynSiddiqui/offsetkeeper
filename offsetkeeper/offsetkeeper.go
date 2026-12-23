@@ -27,6 +27,11 @@ const (
 	// batch must not be unbounded.
 	maxPollRecords        = 500
 	defaultMaxConcurrency = 64
+	// fetchMaxWait bounds how long the broker may hold a fetch before answering:
+	// a resumed partition is fetched only after the fetch in flight ends, so a
+	// full window beside idle partitions moves about one window per FetchMaxWait.
+	// The Java client's default; kgo's is 5s.
+	fetchMaxWait = 500 * time.Millisecond
 	// leaveTimeout bounds the LeaveGroup at shutdown. kgo's own Close leaves with
 	// a ctx that never expires, so an unreachable broker would stall Run for a minute.
 	leaveTimeout = 5 * time.Second
@@ -554,6 +559,9 @@ func (w *worker) newClient() (*kgo.Client, error) {
 		// Ours go first: a ClientOpts callback replaces ours, never the reverse, and
 		// our hook (WithHooks appends) runs before a caller's can see this client.
 		opts = append(opts, kgo.WithHooks(selectHook{w}), kgo.OnPartitionsAssigned(w.onAssigned), kgo.OnPartitionsRevoked(w.onRevoked), kgo.OnPartitionsLost(w.onLost))
+		// After the callbacks, which a test replays by index; a ClientOpts value
+		// later still wins.
+		opts = append(opts, kgo.FetchMaxWait(fetchMaxWait))
 	}
 	opts = append(opts, cfg.ClientOpts...)
 	// These go last: later options win, so a ClientOpts value cannot turn
