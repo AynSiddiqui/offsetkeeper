@@ -253,6 +253,64 @@ func (s *slowWriter) Write(b []byte) (int, error) {
 	return s.w.Write(b)
 }
 
+// TestPreviewSwallowedDryRun proves a swallowed -dry-run exits 2 before any
+// connection: Go's flag package accepts -dry-run as the value of any string
+// flag, so -topic -dry-run -topic dlq would otherwise run a live replay.
+// -topic=-dry-run, which names a topic literally, must still replay.
+func TestPreviewSwallowedDryRun(t *testing.T) {
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(3, "dlq", "src", "-dry-run"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cluster.Close)
+	var log wireLog
+	cluster.Control(log.observe)
+	brokers := strings.Join(cluster.ListenAddrs(), ",")
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"swallowed by -topic", []string{"-brokers", brokers, "-topic", "-dry-run", "-topic", "dlq"}},
+		{"swallowed by --topic", []string{"-brokers", brokers, "--topic", "-dry-run", "--topic", "dlq"}},
+		{"swallowed with =true", []string{"-brokers", brokers, "-topic", "-dry-run=true", "-topic", "dlq"}},
+		{"swallowed double dash", []string{"-brokers", brokers, "-topic", "--dry-run", "-topic", "dlq"}},
+		{"swallowed double dash value", []string{"-brokers", brokers, "-topic", "--dry-run=true", "-topic", "dlq"}},
+		{"swallowed by -sasl-user", []string{"-brokers", brokers, "-topic", "dlq", "-sasl-user", "-dry-run"}},
+		{"single record", []string{"-brokers", brokers, "-topic", "-dry-run", "-partition", "0", "-offset", "5", "-topic", "dlq"}},
+		{"after -- terminator", []string{"-brokers", brokers, "-topic", "dlq", "--", "-dry-run"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			log.reset()
+			ctx, cancel := previewCtx(t)
+			defer cancel()
+			var stdout, stderr bytes.Buffer
+			if code := run(ctx, append([]string{"dlq", "replay"}, tc.args...), &stdout, &stderr); code != 2 {
+				t.Fatalf("run(%v) = %d, want 2; stderr: %s", tc.args, code, stderr.String())
+			}
+			if n := len(log.snapshot()); n != 0 {
+				t.Errorf("swallowed -dry-run observed %d requests, want 0 before any connection", n)
+			}
+		})
+	}
+
+	t.Run("-topic=-dry-run still replays", func(t *testing.T) {
+		log.reset()
+		seedReplayRecords(t, cluster.ListenAddrs(), "-dry-run", "src", 0, 1)
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", brokers, "-topic=-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 0 {
+			t.Fatalf("run(%v) = %d, want 0; stderr: %s", args, code, stderr.String())
+		}
+		if got := stdout.String(); !strings.HasPrefix(got, "replayed ") {
+			t.Errorf("stdout = %q, want a replay result", got)
+		}
+	})
+}
+
 // TestPreviewFlagsAndWire drives run(...) against kfake: the flag forms that
 // must fail before any connection, the read-only wire a preview may use, the
 // state it must leave alone, and a live positive control.

@@ -121,7 +121,12 @@ cluster, Apache Kafka and Redpanda.
    past-end: one at End is caught up, and a fully replayed DLQ previews clean
    and exits 0. The flag accepts only the bare `-dry-run` or
    `-dry-run=true`, once, and rejects `-partition`/`-offset` with it before any
-   connection.
+   connection. A `-dry-run` that the flag package would consume as another
+   flag's value (an exact `-dry-run`/`--dry-run`, or a `-dry-run=`/`--dry-run=`
+   prefix, including after a `--` terminator) is a usage error: exit 2 before
+   any connection, with a fixed message that echoes no value, instead of a
+   live replay; `-topic=-dry-run` still names a topic literally. Exit 1 means
+   incomplete or failed; a failure may print only on stderr.
 
    Proof: `TestDLQWriteConfirmedBeforeSourceCommit`,
    `TestReplayedRecordIsProcessedOnceMore`, `TestDLQNamesOriginalSource`,
@@ -129,7 +134,7 @@ cluster, Apache Kafka and Redpanda.
    Preview proof: `TestPreviewRanges`, `TestPreviewDecodeAgreement`,
    `TestPreviewUncertainty`, `TestPreviewIncomplete`, `TestPreviewFrozenParity`,
    `TestPreviewFlagsAndWire`, `TestPreviewMetadataFloor`,
-   `TestPreviewMultiBrokerFetchStall`.
+   `TestPreviewMultiBrokerFetchStall`, `TestPreviewSwallowedDryRun`.
    A stop between the DLQ ack and the source commit writes the dead letter again
    on redelivery.
 8. **Publish.** `Publisher.Publish` returns nil only after the broker has

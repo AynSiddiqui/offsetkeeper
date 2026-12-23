@@ -235,6 +235,19 @@ func runDLQList(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	return 0
 }
 
+// swallowedDryRun reports whether a raw argument spells the preview flag in a
+// form Go's flag package may have consumed as another flag's value instead:
+// the exact spellings, and the -dry-run=<value> prefix. -topic=-dry-run does
+// not match: it names a topic literally.
+func swallowedDryRun(args []string) bool {
+	for _, a := range args {
+		if a == "-dry-run" || a == "--dry-run" || strings.HasPrefix(a, "-dry-run=") || strings.HasPrefix(a, "--dry-run=") {
+			return true
+		}
+	}
+	return false
+}
+
 func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := initFlagSet("dlq replay", "offsetkeeper dlq replay -brokers <brokers> -topic <topic> [-partition <partition> -offset <offset>] [-dry-run] "+connUsage+"\n\n"+
 		"-dry-run previews a bulk replay without publishing, committing or joining anything. It accepts only the bare -dry-run or -dry-run=true, once, and rejects -partition and -offset with it. It prints the per-partition ranges and the records the replay would publish; a completed scan with no anomaly exits 0, anything else is incomplete and exits 1, and a usage error exits 2.", stderr)
@@ -246,6 +259,14 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	var dry dryRun
 	fs.Var(&dry, "dry-run", "preview a bulk replay, read-only: accepts only -dry-run or -dry-run=true, once; bulk only")
 	if !parseFlags(fs, args) {
+		return 2
+	}
+	// Go's flag package accepts -dry-run as the value of any string flag, so
+	// `-topic -dry-run -topic t` would swallow the preview request and run a
+	// live replay. Refuse the swallowed spellings before connecting; the
+	// message is fixed so no swallowed value is echoed.
+	if !dry.seen && swallowedDryRun(args) {
+		fmt.Fprintln(stderr, "error: -dry-run was taken as another flag's value; pass it on its own, as -dry-run or -dry-run=true")
 		return 2
 	}
 	brokerList, ok := validateCommon(fs, *brokers, *topic, stderr)

@@ -13,6 +13,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 - The `MaxConcurrency` warning on the batch path no longer ends with a stale claim about one handler per partition.
 - `CONTRACT.md` guarantee 17 and `COMPATIBILITY.md` now claim only what was observed for an `OffsetCommit` v10 commit across a topic recreation: after the group coordinator has applied the recreation, the tested broker rejects the old topic id; before then a coordinator may accept the commit, and whether it can move the recreated topic's offset is not established.
 
+### Fixed
+
+- CLI: `dlq replay` refuses a `-dry-run` that the flag package would take as another flag's value (an exact `-dry-run`/`--dry-run`, or a `-dry-run=`/`--dry-run=` prefix, including after a `--` terminator) with exit 2 before connecting, instead of running a live replay; `-topic=-dry-run` still replays a topic literally named `-dry-run`. Contract guarantee 7.
+
 ## [v0.5.0] - 2026-12-11
 
 Pre-1.0 behaviour change: no exported identifier was removed or changed, but `Run` can now stop with an error where v0.4 continued (a log reset, an `OffsetCommit` cap below v1), and `ByKey` streams by default, which changes when commits happen, when and where `OnCommit` runs, and how a revoke or a shutdown ends a handler. See *Changed*.
