@@ -41,10 +41,17 @@ func TestMain(m *testing.M) {
 			fmt.Fprintf(os.Stderr, "cluster.sh down: %v\n", err)
 		}
 	}
-	down() // start from a clean slate; it removes only okw-fo-* names
-	if err := run("up"); err != nil {
-		fmt.Fprintf(os.Stderr, "cluster.sh up: %v\n", err)
-		down() // a partial start can still leave containers behind
+	// up refuses to start over an existing okw-fo-* name and records only what
+	// it created, so a second run on a shared host never removes the first
+	// run's cluster; down removes only the recorded, token-checked IDs. A
+	// refused up (exit 2) wrote no state: the names belong to another run, and
+	// running down now would remove that run's cluster.
+	err := run("up")
+	if err != nil {
+		if _, ok := err.(*exec.ExitError); !ok || err.(*exec.ExitError).ExitCode() != 2 {
+			fmt.Fprintf(os.Stderr, "cluster.sh up: %v\n", err)
+			down() // a partial start can still leave containers behind
+		}
 		os.Exit(1)
 	}
 	if !waitBrokers() {
@@ -57,7 +64,10 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// waitBrokers polls ListTopics until the cluster answers metadata.
+// waitBrokers polls until the cluster answers metadata and every one of the
+// three registered brokers answers on its own. Waiting for the first answer
+// alone is not enough: a topic created against metadata that is still missing
+// a broker can fail with INVALID_REPLICATION_FACTOR under RF 3.
 func waitBrokers() bool {
 	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
 	if err != nil {
@@ -67,12 +77,29 @@ func waitBrokers() bool {
 	adm := kadm.NewClient(cl)
 	deadline := time.Now().Add(3 * time.Minute)
 	for time.Now().Before(deadline) {
-		if _, err := adm.ListTopics(context.Background()); err == nil {
+		if _, err := adm.ListTopics(context.Background()); err == nil && allBrokersAnswer() {
 			return true
 		}
 		time.Sleep(time.Second)
 	}
 	return false
+}
+
+// allBrokersAnswer reports whether every registered broker serves metadata on
+// its own published address.
+func allBrokersAnswer() bool {
+	for _, b := range brokers {
+		cl, err := kgo.NewClient(kgo.SeedBrokers(b))
+		if err != nil {
+			return false
+		}
+		_, err = kadm.NewClient(cl).ListTopics(context.Background())
+		cl.Close()
+		if err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func logf(f string, a ...any) {

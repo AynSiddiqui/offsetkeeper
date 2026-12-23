@@ -157,11 +157,19 @@ func committed(ctx context.Context, b *testing.B, adm *kadm.Client, group, topic
 }
 
 const (
-	// sustainedParts and sustainedPerPart are the backlog of BenchmarkSustained:
-	// 12 partitions with 1000 records each, preloaded behind the gate.
+	// sustainedParts and sustainedPerPart are the backlog of the BenchmarkSustained
+	// baseline: 12 partitions with 1000 records each, preloaded behind the gate.
 	sustainedParts   = 12
 	sustainedPerPart = 1000
 	sustainedHandle  = 2 * time.Millisecond
+	// The restored pre-streaming case: 40k records over four partitions, ten
+	// thousand per partition, many partition windows deep, with the original
+	// 5ms handler. It is the fast-handler and multi-window counterexample the
+	// single-window 12 x 1000 case cannot be: a regression that only shows once
+	// the backlog outlives the window is invisible there.
+	wideParts   = 4
+	widePerPart = 10000
+	wideHandle  = 5 * time.Millisecond
 )
 
 // BenchmarkSustained is the backlog capacity gate, matched across orderings:
@@ -174,30 +182,32 @@ const (
 // backlog drains at one handler per partition; ByKey spreads each partition
 // over its keys. Run both with -benchtime=1x -count=10 and benchstat them; the
 // 0 ms and single-partition cases below check the fast-handler and serial
-// regressions.
+// regressions, and the 4-partition 40k case restores the multi-window backlog
+// the streaming change replaced.
 func BenchmarkSustained(b *testing.B) {
 	for _, o := range []struct {
 		name string
 		ord  offsetkeeper.Ordering
 	}{{"ByPartition", offsetkeeper.ByPartition}, {"ByKey", offsetkeeper.ByKey}} {
-		b.Run(o.name, func(t *testing.B) { benchSustained(t, o.ord, sustainedParts, sustainedHandle) })
+		b.Run(o.name, func(t *testing.B) { benchSustained(t, o.ord, sustainedParts, sustainedPerPart, sustainedHandle) })
 	}
 	for _, tc := range []struct {
 		parts  int32
+		per    int32
 		handle time.Duration
-	}{{1, sustainedHandle}, {sustainedParts, 0}} {
+	}{{1, sustainedPerPart, sustainedHandle}, {sustainedParts, sustainedPerPart, 0}, {wideParts, widePerPart, wideHandle}} {
 		for _, o := range []struct {
 			name string
 			ord  offsetkeeper.Ordering
 		}{{"ByPartition", offsetkeeper.ByPartition}, {"ByKey", offsetkeeper.ByKey}} {
 			b.Run(fmt.Sprintf("%s/p%d/handle%s", o.name, tc.parts, tc.handle), func(t *testing.B) {
-				benchSustained(t, o.ord, tc.parts, tc.handle)
+				benchSustained(t, o.ord, tc.parts, tc.per, tc.handle)
 			})
 		}
 	}
 }
 
-func benchSustained(b *testing.B, ord offsetkeeper.Ordering, parts int32, handle time.Duration) {
+func benchSustained(b *testing.B, ord offsetkeeper.Ordering, parts, perPart int32, handle time.Duration) {
 	brokers := testenv.Brokers(b)
 	topic, group := testenv.Topic(b, brokers, parts), testenv.Group(b)
 	var gate atomic.Pointer[chan struct{}]
@@ -227,6 +237,9 @@ func benchSustained(b *testing.B, ord offsetkeeper.Ordering, parts int32, handle
 			defer func() {
 				mu.Lock()
 				active[r.Partition]--
+				if active[r.Partition] == 0 {
+					delete(active, r.Partition) // a finished partition is not active
+				}
 				mu.Unlock()
 			}()
 			if handle > 0 {
@@ -277,7 +290,7 @@ func benchSustained(b *testing.B, ord offsetkeeper.Ordering, parts int32, handle
 	}
 	rng := rand.New(rand.NewPCG(1, 2))
 	value := make([]byte, benchSize)
-	records := int(parts) * sustainedPerPart
+	records := int(parts) * int(perPart)
 	warm := make([]*kgo.Record, parts)
 	for i := range warm {
 		warm[i] = &kgo.Record{Topic: topic, Partition: int32(i), Value: value}
@@ -314,9 +327,14 @@ func benchSustained(b *testing.B, ord offsetkeeper.Ordering, parts int32, handle
 		}()
 		b.StartTimer()
 		close(held)
-		wait() // the lag to zero: every record committed
+		// The sampler stops even when wait fails: b.Fatal unwinds this
+		// goroutine, and the deferred close ends the ticker instead of leaving
+		// it accumulating samples for the rest of the run.
+		func() {
+			defer close(stop)
+			wait() // the lag to zero: every record committed
+		}()
 		b.StopTimer()
-		close(stop)
 		<-sampled
 	}
 	mu.Lock()
