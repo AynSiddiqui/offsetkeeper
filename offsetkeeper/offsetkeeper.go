@@ -30,7 +30,8 @@ const (
 	// fetchMaxWait bounds how long the broker may hold a fetch before answering:
 	// a resumed partition is fetched only after the fetch in flight ends, so a
 	// full window beside idle partitions moves about one window per FetchMaxWait.
-	// The Java client's default; kgo's is 5s.
+	// The Java client's default; kgo's is 5s. Every Run sets it, the batch path
+	// of the default ByPartition included.
 	fetchMaxWait = 500 * time.Millisecond
 	// leaveTimeout bounds the LeaveGroup at shutdown. kgo's own Close leaves with
 	// a ctx that never expires, so an unreachable broker would stall Run for a minute.
@@ -159,9 +160,10 @@ type Config struct {
 	// MaxConcurrency bounds how many Handler calls run at once in the whole Run
 	// (only the Handler call holds a slot, not a retry backoff, the
 	// failure log or a DLQ produce). With ByKey, 0 means 64. With
-	// ByPartition it bounds a streaming Run (see PartitionWindow) only: 0 means
-	// no cap, and on the batch path a value other than 0 is rejected, because
-	// the batch path has no cap. If one poll spans more
+	// ByPartition it bounds a streaming Run (see PartitionWindow), and the
+	// batch fallback of such a Run when your ClientOpts make it ineligible for
+	// streaming: 0 means no cap, and a ByPartition Run without a window rejects
+	// any value other than 0, because that batch path has no cap. If one poll spans more
 	// partitions than MaxConcurrency, Run logs a Warn once (docs/CONTRACT.md,
 	// guarantee 10).
 	MaxConcurrency int
@@ -258,17 +260,16 @@ func (c Config) withDefaults() (Config, error) {
 type worker struct {
 	cfg    Config
 	cl     *kgo.Client
-	sem    chan struct{} // MaxConcurrency handler slots; nil means no bound (raw test workers only)
+	sem    chan struct{} // MaxConcurrency handler slots; nil means no bound (the ByPartition batch path, which has none, and raw test workers)
 	closed atomic.Bool   // set when Run is returning: no hook starts after it
 	// proven is set once this Run has confirmed a commit, so its broker
 	// addresses, TLS and SASL worked: a connection error since then is a broker
 	// that died, not a misconfiguration (commit.go, transient).
-	proven     atomic.Bool
-	urgent     chan struct{}              // cap 1: a window just reached half full of settled records, so commit now
-	warned     bool                       // MaxConcurrency Warn logged; set on the batch and streaming paths
-	batchSkips map[topicPart]int64        // batch path: the log start each partition last warned about
-	path       path                       // streaming path, selected while the client is created
-	owner      atomic.Pointer[kgo.Client] // the client path was selected on
+	proven atomic.Bool
+	urgent chan struct{}              // cap 1: a window just reached half full of settled records, or a ByPartition half the byte bound, so commit now
+	warned bool                       // MaxConcurrency Warn logged; set on the batch and streaming paths
+	path   path                       // streaming path, selected while the client is created
+	owner  atomic.Pointer[kgo.Client] // the client path was selected on
 
 	// Streaming state; set by startStream. mu guards parts, draining,
 	// firstErr and every part, and is never held across a handler, produce or hook.
@@ -428,10 +429,6 @@ type partBatch struct {
 // unreachable broker Run returns about 17s after the cancel, not counting
 // handler time, ClientOpts OnPartitionsRevoked/Lost callbacks, Config.Hooks,
 // the log sink or kgo callbacks, which are unbounded like handlers.
-//
-// A live batch's commit can wait for a rejoin for up to the larger of
-// RebalanceTimeout and 10s before the 10s commit clock starts. Cancelling Run
-// starts that clock if the commit has not already started.
 //
 // A live batch's commit can wait for a rejoin for up to the larger of
 // RebalanceTimeout and 10s before the 10s commit clock starts. Cancelling Run
@@ -605,7 +602,7 @@ func (w *worker) warnSkips(fetches kgo.Fetches, mixed map[topicPart]bool) {
 		tp        topicPart
 		start     int64
 		committed int64 // what this Run's era committed; 0 for a fresh era or the batch path
-		p         *part // the era; nil on the batch path, which dedups on the worker
+		p         *part // the era; nil on the batch path, which has no eras
 	}
 	var fresh, received []gap
 	w.mu.Lock()
@@ -647,11 +644,6 @@ func (w *worker) warnSkips(fetches kgo.Fetches, mixed map[topicPart]bool) {
 		}
 		if g.p != nil {
 			g.p.warnedSkip = g.start
-		} else {
-			if w.batchSkips == nil {
-				w.batchSkips = map[topicPart]int64{}
-			}
-			w.batchSkips[g.tp] = g.start
 		}
 		w.warnSkip(g.tp, g.start, want)
 	}
@@ -688,7 +680,8 @@ func (w *worker) newClient() (*kgo.Client, error) {
 	// our hook (WithHooks appends) runs before a caller's can see this client.
 	opts = append(opts, kgo.WithHooks(selectHook{w}), kgo.OnPartitionsAssigned(w.onAssigned), kgo.OnPartitionsRevoked(w.onRevoked), kgo.OnPartitionsLost(w.onLost))
 	// After the callbacks, which a test replays by index; a ClientOpts value
-	// later still wins.
+	// later still wins. Every Run sets the wait, the batch path of the default
+	// ByPartition included.
 	opts = append(opts, kgo.FetchMaxWait(fetchMaxWait))
 	opts = append(opts, cfg.ClientOpts...)
 	// These go last: later options win, so a ClientOpts value cannot turn

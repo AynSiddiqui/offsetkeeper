@@ -40,7 +40,7 @@ From v0.5.0, `Ordering: ByKey` **streams** with the default client options. From
 
 ## Negotiated `OffsetCommit` version and recreated topics
 
-Streaming `ByKey` (from v0.5.0) commits by topic id when `OffsetCommit` v10 is negotiated, and by topic name below that.
+Streaming Runs commit by topic id when `OffsetCommit` v10 is negotiated, and by topic name below that (streaming `ByKey` from v0.5.0; streaming `ByPartition` with `Config.PartitionWindow` from v0.7.0).
 
 | Broker + version | Negotiated `OffsetCommit` | Evidence |
 |---|---|---|

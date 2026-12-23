@@ -25,9 +25,11 @@ import (
 // export them as metric labels.
 type Hooks struct {
 	// OnSettled fires when a record settles: its handler returned nil, or its DLQ
-	// record was acked. The commit follows, at the end of the batch or, where
-	// the consumer streams, soon after; a record settled beyond an unsettled one is not
-	// committed and is redelivered after a restart.
+	// record was acked. On the batch paths the commit follows, at the end of the
+	// batch; where the consumer streams the commit may overtake this hook, a
+	// settled record's offset being committed before its OnSettled fires. A record
+	// settled beyond an unsettled one is not committed and is redelivered after a
+	// restart.
 	OnSettled func(SettleEvent)
 	// OnRetry fires when an attempt failed and another is scheduled.
 	OnRetry func(RetryEvent)
