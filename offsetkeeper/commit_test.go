@@ -500,7 +500,7 @@ func TestStreamingStaticMembershipFenced(t *testing.T) {
 	member, _ := a.w.cl.GroupMetadata()
 	b := consume(t, brokers, topic, group, static) // takes the instance over
 	eventually(t, "b to join", func() bool { m, _ := b.w.cl.GroupMetadata(); return m != "" && m != member })
-	if _, err := a.land(req); !errors.Is(err, kerr.FencedInstanceID) || !ownershipMoved(err) || !transient(err) {
+	if _, err := a.land(req); !errors.Is(err, kerr.FencedInstanceID) || !ownershipMoved(err) || !transient(err, false) {
 		t.Errorf("the replaced instance's commit got %v, want a retried, logged-only FENCED_INSTANCE_ID", err)
 	}
 }
@@ -1054,6 +1054,106 @@ func TestCommitFatalErrorStopsRun(t *testing.T) {
 	answer(c, 1, kerr.GroupAuthorizationFailed.Code)
 	l.w.commitBackground()
 	stopped(t, l.w, "offsetkeeper: commit: "+topic+"/0 offset 1: GROUP_AUTHORIZATION_FAILED")
+}
+
+// killBroker stands for a broker killed mid-connection: the connection carrying
+// an OffsetCommit drops, and no new connection survives api versions
+// negotiation. The returned func lets both through again. The tests using it
+// keep the heartbeat interval above the test window: heartbeats share the
+// commit's connection, and kgo reads a failed group request as a lost
+// assignment, which would tear the era down before the commit is judged.
+func killBroker(t *testing.T, c *kfake.Cluster) (restore func()) {
+	t.Helper()
+	var armed atomic.Bool
+	armed.Store(true)
+	kill := func(kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		if !armed.Load() {
+			return nil, nil, false
+		}
+		return nil, errors.New("broker killed mid-connection"), true // kfake closes the connection
+	}
+	c.ControlKey(int16(kmsg.OffsetCommit), kill)
+	c.ControlKey(int16(kmsg.ApiVersions), kill)
+	return sync.OnceFunc(func() { armed.Store(false) })
+}
+
+// firstReadEOF reports whether any commit event so far died on a connection's
+// first read.
+func firstReadEOF(events []CommitEvent) bool {
+	for _, e := range events {
+		var first *kgo.ErrFirstReadEOF
+		if errors.As(e.Err, &first) {
+			return true
+		}
+	}
+	return false
+}
+
+// A broker killed mid-connection: once this Run has confirmed a commit, its
+// configuration is proven, so the EOF on a new connection's first read is
+// retried like any other transient failure and the record stays uncommitted
+// until the broker answers again.
+func TestFirstReadEOFRetriedAfterProvenCommit(t *testing.T) {
+	c, brokers, topic := faults(t, 1)
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{opts: []kgo.Opt{kgo.HeartbeatInterval(10 * time.Second)}})
+	l.assigned(1)
+	l.produce(0, "a0")
+	l.settled(0, 1, 1)
+	l.w.commitBackground()
+	eventually(t, "the first commit", func() bool { return l.committed(0) == 1 })
+
+	l.produce(0, "a1")
+	l.settled(0, 1, 1)
+	restore := killBroker(t, c)
+	defer restore()
+
+	// An attempt that reuses the live connection fails as a dropped one; the
+	// next dials fresh and dies on api versions. Either way the EOF must not
+	// stop Run, and the record must stay uncommitted.
+	eventually(t, "the commit to die on a first read", func() bool {
+		l.w.commitBackground()
+		return firstReadEOF(l.commits())
+	})
+	if err := l.w.failure(); err != nil {
+		t.Fatalf("Run stopped on a first-read EOF after a proven commit: %v", err)
+	}
+	if _, n := l.state(0); n != 1 {
+		t.Errorf("window %d, want the record kept uncommitted", n)
+	}
+	restore()
+	if got := l.committed(0); got != 1 {
+		t.Fatalf("committed %d while the broker was dead, want the first offset", got)
+	}
+	eventually(t, "the commit to go through", func() bool {
+		l.w.commitBackground()
+		return l.committed(0) == 2
+	})
+	if err := l.w.failure(); err != nil {
+		t.Errorf("Run stopped after the broker recovered: %v", err)
+	}
+}
+
+// Before any commit has succeeded, the same EOF still stops Run: the
+// configuration is unproven, so a first-read EOF is the TLS or SASL
+// misconfiguration it usually is.
+func TestFirstReadEOFBeforeCommitStopsRun(t *testing.T) {
+	c, brokers, topic := faults(t, 1)
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{opts: []kgo.Opt{kgo.HeartbeatInterval(10 * time.Second)}})
+	l.assigned(1)
+	l.produce(0, "a0")
+	l.settled(0, 1, 1)
+	restore := killBroker(t, c)
+	defer restore()
+	eventually(t, "Run to stop on the first-read EOF", func() bool {
+		l.w.commitBackground()
+		return l.w.failure() != nil
+	})
+	err := l.w.failure()
+	var first *kgo.ErrFirstReadEOF
+	if !errors.As(err, &first) || l.w.ctx.Err() == nil {
+		t.Fatalf("failure %v (ctx %v), want a first-read EOF and a cancelled ctx", err, l.w.ctx.Err())
+	}
 }
 
 func TestCommitTimeoutPopsNothing(t *testing.T) {

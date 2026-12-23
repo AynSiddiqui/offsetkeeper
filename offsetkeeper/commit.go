@@ -178,6 +178,9 @@ wait:
 	for i := range cs {
 		c := &cs[i]
 		c.ev.Err = verdict(*c, got[c.route()])
+		if c.ev.Err == nil {
+			w.proven.Store(true) // this Run has confirmed a commit: its config worked
+		}
 		current := w.parts[c.p.tp] == c.p
 		if current && c.ev.Err == nil {
 			// The raw OffsetCommit this path sends updates no kgo cache, so the
@@ -234,15 +237,29 @@ func ownershipMoved(err error) bool {
 // confirms nothing, a failed dial, or a request kgo too would retry. Anything
 // else, such as a protocol or configuration error, would fail the same way each
 // time.
-func transient(err error) bool {
+//
+// proven says this Run has confirmed a commit already, so its broker addresses,
+// TLS and SASL worked at least once. Then an EOF on a connection's first read
+// is a broker that died mid-connection rather than a misconfiguration, and is
+// retried like the other transient connection errors; before any commit, kgo's
+// own verdict decides (kgo.IsRetryableBrokerErr, which kgo.AlwaysRetryEOF
+// changes) and an EOF usually stops Run, as documented. A dial that cannot
+// succeed (no such host, permission denied) and a fatal code the broker
+// reports stay fatal either way: they are configuration problems no amount of
+// retrying mends, unlike a broker killed mid-connection.
+func transient(err error, proven bool) bool {
 	var ke *kerr.Error
 	if errors.As(err, &ke) {
 		return ke.Retriable || ownershipMoved(err)
 	}
-	// A first-read EOF first: it may wrap a dial error, and kgo's policy for it
-	// (kgo.AlwaysRetryEOF) decides, not the dial rule below.
+	// A first-read EOF first: it may wrap a dial error, and before a commit is
+	// proven kgo's policy for it (kgo.AlwaysRetryEOF) decides, not the dial
+	// rule below.
 	var first *kgo.ErrFirstReadEOF
 	if errors.As(err, &first) {
+		if proven {
+			return true
+		}
 		return kgo.IsRetryableBrokerErr(err)
 	}
 	var op *net.OpError
@@ -330,7 +347,7 @@ func (w *worker) report(cs []claim) {
 	for _, c := range cs {
 		switch err := c.ev.Err; {
 		case err == nil:
-		case !transient(err):
+		case !transient(err, w.proven.Load()):
 			w.fail(commitError(c))
 		case errors.Is(err, kerr.UnknownTopicOrPartition) || errors.Is(err, kerr.UnknownTopicID):
 			w.warnOnce(w.unknown, "offsetkeeper: commit for an unknown topic, will retry", c)

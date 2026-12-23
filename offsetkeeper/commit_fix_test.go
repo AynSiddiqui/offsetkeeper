@@ -224,8 +224,13 @@ func TestTransientCommitErrors(t *testing.T) {
 		"version below MinVersions": {errors.New("request key 8 version returned has max version 9 below the user defined min of 10"), false},
 		"anything else":             {errors.New("broker is too old"), false},
 	} {
-		if got := transient(tc.err); got != tc.want {
+		// A first-read EOF is the one error the proven commit changes; kgo's own
+		// classification is what the rest of the table pins, so proven is off.
+		if got := transient(tc.err, false); got != tc.want {
 			t.Errorf("%s: transient(%v) = %v, want %v", name, tc.err, got, tc.want)
+		}
+		if got := transient(tc.err, true); got != tc.want {
+			t.Errorf("%s: transient(%v, proven) = %v, want %v", name, tc.err, got, tc.want)
 		}
 	}
 }
@@ -483,6 +488,8 @@ func TestRecreatedPartitionsStayPaused(t *testing.T) {
 }
 
 // kgo's permanent dial errors are terminal; any other failed dial is retried.
+// A proven commit does not change either: a dial that cannot succeed is a
+// configuration problem, not a broker that died mid-connection.
 func TestPermanentDialClassification(t *testing.T) {
 	dial := func(err error) error { return &net.OpError{Op: "dial", Err: err} }
 	for name, tc := range map[string]struct {
@@ -500,14 +507,18 @@ func TestPermanentDialClassification(t *testing.T) {
 		"read timeout":     {&net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}, true},
 		"closed":           {net.ErrClosed, true},
 	} {
-		if got := transient(tc.err); got != tc.want {
-			t.Errorf("%s: transient(%v) = %v, want %v", name, tc.err, got, tc.want)
+		for _, proven := range []bool{false, true} {
+			if got := transient(tc.err, proven); got != tc.want {
+				t.Errorf("%s: transient(%v, proven %v) = %v, want %v", name, tc.err, proven, got, tc.want)
+			}
 		}
 	}
 }
 
-// An EOF on a connection's first read often means TLS or SASL is wrong: kgo
-// decides whether to retry it, and AlwaysRetryEOF changes that.
+// An EOF on a connection's first read often means TLS or SASL is wrong: before
+// a commit is proven, kgo decides whether to retry it and AlwaysRetryEOF
+// changes that; once one succeeded, the configuration worked, so the EOF is a
+// broker that died mid-connection and is retried whatever kgo says.
 func TestFirstReadEOFClassification(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -532,8 +543,11 @@ func TestFirstReadEOFClassification(t *testing.T) {
 		if !errors.As(err, &first) {
 			t.Fatalf("error %T %v, want a *kgo.ErrFirstReadEOF", err, err)
 		}
-		if got := transient(err); got != always {
-			t.Errorf("AlwaysRetryEOF %v, dialer error %T: transient(%v) = %v", always, tc.dial, err, got)
+		if got := transient(err, false); got != always {
+			t.Errorf("AlwaysRetryEOF %v, dialer error %T: transient(%v, unproven) = %v, want %v", always, tc.dial, err, got, always)
+		}
+		if !transient(err, true) {
+			t.Errorf("AlwaysRetryEOF %v, dialer error %T: transient(%v, proven) = false, want true", always, tc.dial, err)
 		}
 	}
 }
@@ -560,7 +574,7 @@ func TestMissingCoordinatorUsesTypedRetry(t *testing.T) {
 	})
 	req := kmsg.NewPtrOffsetCommitRequest()
 	req.Group = testenv.Group(t)
-	if _, err = req.RequestWith(ctx, cl); err == nil || !transient(err) {
+	if _, err = req.RequestWith(ctx, cl); err == nil || !transient(err, false) {
 		t.Fatalf("error %T %v, want a retried coordinator lookup failure", err, err)
 	}
 }

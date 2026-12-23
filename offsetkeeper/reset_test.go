@@ -1197,8 +1197,8 @@ func TestVerdictRejectsV0Response(t *testing.T) {
 	rt.Partitions = append(rt.Partitions, kmsg.NewOffsetCommitResponseTopicPartition())
 	resp.Topics = append(resp.Topics, rt)
 	err := verdict(c, reply{resp: resp})
-	if err == nil || transient(err) {
-		t.Errorf("verdict = %v (transient %v), want a permanent error", err, err != nil && transient(err))
+	if err == nil || transient(err, false) {
+		t.Errorf("verdict = %v (transient %v), want a permanent error", err, err != nil && transient(err, false))
 	}
 	resp.Version = 1
 	if err := verdict(c, reply{resp: resp}); err != nil {
