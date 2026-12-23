@@ -13,9 +13,46 @@ import (
 
 // TestTopicDeletedOnCleanup proves Topic deletes the topic it created when
 // the test that created it ends, so a reused real broker (Redpanda has a topic
-// limit) does not accumulate topics from earlier runs.
+// limit) does not accumulate topics from earlier runs, and leaves topics it
+// did not create alone.
 func TestTopicDeletedOnCleanup(t *testing.T) {
 	brokers := Brokers(t)
+	// An unrelated topic, created directly: Topic's cleanup must not delete it.
+	unrelated := name(t, "topic")
+	{
+		cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cl.Close)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		resp, err := kadm.NewClient(cl).CreateTopic(ctx, 1, -1, nil, unrelated)
+		cancel()
+		if err == nil {
+			err = resp.Err
+		}
+		if err != nil {
+			t.Fatalf("create topic %s: %v", unrelated, err)
+		}
+	}
+	t.Cleanup(func() { // the test owns unrelated: delete it last
+		cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+		if err != nil {
+			t.Errorf("cleanup client for %s: %v", unrelated, err)
+			return
+		}
+		defer cl.Close()
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 30*time.Second)
+		defer cancel()
+		resp, err := kadm.NewClient(cl).DeleteTopic(ctx, unrelated)
+		if err == nil {
+			err = resp.Err
+		}
+		if err != nil {
+			t.Errorf("delete topic %s: %v", unrelated, err)
+		}
+	})
+
 	topic := ""
 	t.Run("create", func(t *testing.T) {
 		topic = Topic(t, brokers, 1)
@@ -35,6 +72,14 @@ func TestTopicDeletedOnCleanup(t *testing.T) {
 		_, ok := names[topic]
 		return !ok
 	}, "topic "+topic+" to be deleted after its test ended")
+	Eventually(t, 30*time.Second, func() bool {
+		names, err := kadm.NewClient(cl).ListTopics(ctx)
+		if err != nil {
+			return false
+		}
+		_, ok := names[unrelated]
+		return ok
+	}, "topic "+unrelated+" to survive the cleanup")
 }
 
 func TestHelpersRoundTrip(t *testing.T) {
