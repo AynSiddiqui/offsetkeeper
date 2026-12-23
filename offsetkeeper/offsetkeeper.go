@@ -580,7 +580,7 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 	byPart := byPartition(fetches) // one lane per key (or per partition) holds by construction
 	if w.cfg.Ordering == ByKey && len(byPart) > w.cfg.MaxConcurrency && !w.warned {
 		w.warned = true
-		w.cfg.Logger.Warn("offsetkeeper: Config.MaxConcurrency is below the partitions of one poll; each partition still gets one handler", "max_concurrency", w.cfg.MaxConcurrency, "partitions", len(byPart))
+		w.cfg.Logger.Warn("offsetkeeper: Config.MaxConcurrency is below the partitions of one poll", "max_concurrency", w.cfg.MaxConcurrency, "partitions", len(byPart))
 	}
 
 	var (
