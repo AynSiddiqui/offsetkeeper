@@ -40,9 +40,13 @@ type part struct {
 	lanes   map[laneKey]*lane
 	paused  bool
 	next    int64 // offset+1 of the last record received, admitted or held; 0 for a fresh era
+	prev    int64 // next, before the last poll that brought records; 0 until then
+	bytes   int   // key and value bytes of the window and the held
 	settled int   // done records in the window, for the commit at half of it
 
 	committed int64 // the offset the group committed for this era; 0 until its first commit
+
+	warnedSkip int64 // the log start this ownership last warned about; 0 for none
 
 	topicID [16]byte // its records' topic id, zero while it commits by name
 
@@ -179,14 +183,16 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 		}
 		for _, r := range recs {
 			it := &item{rec: r, admitted: now}
+			p.bytes += len(r.Key) + len(r.Value)
 			if len(p.held) == 0 && len(p.window) < w.path.window {
 				w.enqueue(p, it)
 			} else {
 				p.held = append(p.held, it)
 			}
 		}
-		// A paused partition is not polled again, so held is at most one poll.
-		if !p.paused && (len(p.held) > 0 || len(p.window) >= w.path.window) {
+		// A paused partition is not polled again, so held is at most one poll. The
+		// byte bound keeps window x record size x partitions off the heap.
+		if !p.paused && (len(p.held) > 0 || len(p.window) >= w.path.window || p.bytes >= windowBytes) {
 			p.paused = true
 			w.cl.PauseFetchPartitions(map[string][]int32{tp.topic: {tp.partition}})
 			full = append(full, WindowFullEvent{Topic: tp.topic, Partition: tp.partition, Limit: w.path.window})
@@ -262,6 +268,9 @@ func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mi
 		// admit tears this one down: another topic, not a reset (guarantee 17).
 		if mixed[tp] || p.topicID != noID && ids[tp] != noID && ids[tp] != p.topicID {
 			return
+		}
+		if len(fp.Records) > 0 {
+			p.prev = p.next // warnSkips compares with the offsets already received
 		}
 		for _, r := range fp.Records {
 			if r.Offset < p.next {
@@ -360,6 +369,9 @@ func (w *worker) popCommitted(p *part, k int) {
 	if w.parts[p.tp] != p {
 		return
 	}
+	for _, it := range p.window[:k] {
+		p.bytes -= len(it.rec.Key) + len(it.rec.Value)
+	}
 	p.window = slices.Delete(p.window, 0, k)
 	p.settled -= k
 	n := min(len(p.held), w.path.window-len(p.window))
@@ -369,7 +381,7 @@ func (w *worker) popCommitted(p *part, k int) {
 	if p.held = slices.Delete(p.held, 0, n); len(p.held) == 0 {
 		p.held = nil
 	}
-	if p.paused && p.held == nil && len(p.window) <= w.path.window/2 {
+	if p.paused && p.held == nil && len(p.window) <= w.path.window/2 && p.bytes <= windowBytes/2 {
 		p.paused = false
 		w.cl.ResumeFetchPartitions(map[string][]int32{p.tp.topic: {p.tp.partition}})
 	}

@@ -36,15 +36,17 @@ func TestConfigOrderingValidation(t *testing.T) {
 	}
 	for name, tc := range map[string]struct {
 		o        Ordering
+		window   int
 		in, want int
 	}{
-		"ByKey default":        {ByKey, 0, 64},
-		"ByKey explicit":       {ByKey, 5, 5},
-		"ByPartition default":  {ByPartition, 0, 64},
-		"ByPartition explicit": {ByPartition, 5, 5},
+		"ByKey default":              {ByKey, 0, 0, 64},
+		"ByKey explicit":             {ByKey, 0, 5, 5},
+		"ByPartition default":        {ByPartition, 0, 0, 0},    // the batch path has no cap
+		"ByPartition streaming none": {ByPartition, 1000, 0, 0}, // 0 means no cap
+		"ByPartition streaming cap":  {ByPartition, 1000, 5, 5},
 	} {
 		c := validConfig()
-		c.Ordering, c.MaxConcurrency = tc.o, tc.in
+		c.Ordering, c.PartitionWindow, c.MaxConcurrency = tc.o, tc.window, tc.in
 		got, err := c.withDefaults()
 		if err != nil || got.MaxConcurrency != tc.want {
 			t.Errorf("%s: withDefaults MaxConcurrency = %d, %v, want %d", name, got.MaxConcurrency, err, tc.want)
@@ -52,7 +54,9 @@ func TestConfigOrderingValidation(t *testing.T) {
 	}
 }
 
-// Both orderings bound the Handler calls with MaxConcurrency slots.
+// MaxConcurrency bounds the Handler calls with slots for ByKey, and for a
+// ByPartition Run that set one explicitly; the batch path of a ByPartition Run
+// runs uncapped and rejects any value.
 func TestSemaphoreForBothOrderings(t *testing.T) {
 	for _, o := range []Ordering{ByPartition, ByKey} {
 		c := validConfig()
@@ -61,9 +65,15 @@ func TestSemaphoreForBothOrderings(t *testing.T) {
 			t.Errorf("%s worker semaphore has %d slots, want 7", orderingName(o), cap(w.sem))
 		}
 	}
+	c := validConfig() // ByPartition, no window, no cap: the batch path
+	c.Ordering = ByPartition
+	if w := newWorker(c, nil); w.sem != nil {
+		t.Errorf("ByPartition batch worker semaphore has %d slots, want none", cap(w.sem))
+	}
 }
 
-// One Warn per Run, only when a batch spans more partitions than MaxConcurrency.
+// One Warn per Run, only when a batch spans more partitions than an explicit
+// MaxConcurrency.
 func TestMaxConcurrencyWarn(t *testing.T) {
 	brokers := testenv.Brokers(t)
 	topic, group := testenv.Topic(t, brokers, 2), testenv.Group(t)
@@ -77,7 +87,7 @@ func TestMaxConcurrencyWarn(t *testing.T) {
 		ft.Partitions = append(ft.Partitions, kgo.FetchPartition{Partition: p, Records: []*kgo.Record{{Topic: topic, Partition: p, Offset: 0}}})
 	}
 	fetches := kgo.Fetches{{Topics: []kgo.FetchTopic{ft}}}
-	for _, o := range []Ordering{ByPartition, ByKey} {
+	for _, o := range []Ordering{ByKey} { // a ByPartition batch takes no cap from Run
 		for _, tc := range []struct {
 			max  int
 			want int

@@ -57,6 +57,9 @@ func (e Env) Cfg(h offsetkeeper.Handler) offsetkeeper.Config {
 		Brokers: e.Brokers, Group: e.Group, Topics: []string{e.Topic}, Handler: h,
 		MaxAttempts: 3, Backoff: time.Millisecond, ClientOpts: testenv.GroupOpts(),
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		// These tests stream or pin the batch path with their own ClientOpts;
+		// ByPartition streams only with a window set.
+		PartitionWindow: 1000,
 	}
 }
 

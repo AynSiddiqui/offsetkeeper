@@ -77,6 +77,9 @@ func streamConfig(brokers []string, topic, group string, opts ...kgo.Opt) Config
 		Brokers: brokers, Topics: []string{topic}, Group: group, Ordering: ByKey,
 		Handler:    func(context.Context, *kgo.Record) error { return nil },
 		ClientOpts: opts, Logger: quietLogger(),
+		// These tests stream: ByPartition streams only with a window set, and
+		// ByKey streams with the default window anyway.
+		PartitionWindow: defaultPartitionWindow,
 	}
 }
 

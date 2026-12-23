@@ -980,6 +980,9 @@ func (e env) cfg(h Handler) Config {
 	return Config{
 		Brokers: e.brokers, Group: e.group, Topics: []string{e.topic}, Handler: h,
 		MaxAttempts: 3, Backoff: time.Millisecond,
+		// These tests stream, or pin the batch path with their own ClientOpts;
+		// ByPartition streams only with a window set.
+		PartitionWindow: 1000,
 	}
 }
 

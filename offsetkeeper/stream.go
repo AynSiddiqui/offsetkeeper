@@ -12,6 +12,11 @@ import (
 
 const defaultPartitionWindow = 1000
 
+// windowBytes is the other pause bound of a streaming partition: keys and
+// values held beyond it pause the fetch even with window slots left, so a
+// large record cannot grow the heap with the window.
+const windowBytes = 4 << 20
+
 // path is how a streaming-eligible Run consumes, decided once while its client
 // is created. Both orderings select a path; an ineligible client keeps the
 // batch path with why set.
@@ -102,6 +107,11 @@ func (w *worker) ineligible(cl *kgo.Client) string {
 }
 
 func (w *worker) selectPath(cl *kgo.Client) path {
+	if w.cfg.Ordering == ByPartition && w.cfg.PartitionWindow == 0 {
+		// Streaming ByPartition is opt-in: 0 keeps the batch path exactly as
+		// before, with no handler cap.
+		return path{why: "Config.PartitionWindow is 0 (ByPartition streams only when it is set)"}
+	}
 	if why := w.ineligible(cl); why != "" {
 		return path{why: why}
 	}

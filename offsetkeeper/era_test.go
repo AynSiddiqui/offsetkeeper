@@ -382,8 +382,41 @@ func TestStreamSlotBound(t *testing.T) {
 	}
 }
 
-// TestBatchSlotBound: the batch path honours MaxConcurrency too; ByPartition
-// batches used to run uncapped.
+// TestStreamByteBoundPauses: a partition holding 4 MiB of keys and values is
+// paused like a full window, so window x record size x partitions cannot grow
+// the heap without bound. Five 1 MiB records pass the bound with 995 window
+// slots left; a commit that covers them all resumes the fetch.
+func TestStreamByteBoundPauses(t *testing.T) {
+	w := engine(t, newGated(), func(c *Config) { c.PartitionWindow = 1000 })
+	assign(w, 0, 1)
+	big := make([]*kgo.Record, 5)
+	for i := range big {
+		big[i] = &kgo.Record{Topic: "t", Partition: 0, Offset: int64(i), Key: []byte("k"), Value: make([]byte, 1<<20)}
+	}
+	full := w.admit(fetchOf(0, big))
+	if len(full) != 1 || full[0].Partition != 0 {
+		t.Fatalf("admit reported %v, want partition 0 paused", full)
+	}
+	if v := look(w, 0); !v.paused || v.window != 5 || v.held != 0 {
+		t.Errorf("partition 0 = %+v, want paused with the 5 records in the window", v)
+	}
+	// Five small records on another partition are no bytes worth pausing for.
+	feed(w, 1, 0, values("a", 5)...)
+	if v := look(w, 1); v.paused {
+		t.Errorf("partition 1 = %+v, want unpaused", v)
+	}
+	// A commit covering the big records drops their bytes and resumes.
+	w.mu.Lock()
+	p := w.parts[topicPart{"t", 0}]
+	w.popCommitted(p, 5)
+	w.mu.Unlock()
+	if v := look(w, 0); v.paused || v.window != 0 {
+		t.Errorf("partition 0 after the commit = %+v, want resumed and empty", v)
+	}
+}
+
+// TestBatchSlotBound: the batch path honours MaxConcurrency for ByKey; a
+// ByPartition batch runs uncapped, and Run rejects MaxConcurrency with it.
 func TestBatchSlotBound(t *testing.T) {
 	brokers := testenv.Brokers(t)
 	topic, group := testenv.Topic(t, brokers, 4), testenv.Group(t)
@@ -401,7 +434,7 @@ func TestBatchSlotBound(t *testing.T) {
 		gates[i] = make(chan struct{})
 	}
 	cfg := validConfig()
-	cfg.Ordering, cfg.MaxConcurrency = ByPartition, slots
+	cfg.Ordering, cfg.MaxConcurrency = ByKey, slots
 	cfg.MaxAttempts, cfg.Backoff = 1, time.Millisecond
 	cfg.Logger = quietLogger()
 	cfg.Handler = func(_ context.Context, r *kgo.Record) error {
@@ -445,13 +478,14 @@ func TestBatchSlotBound(t *testing.T) {
 }
 
 // TestStreamDefaultSlotCapPublicRun: the default MaxConcurrency bounds handler
-// calls through public Run with more than 64 partitions: nothing sets the cap,
-// the peak reaches the default 64 and never passes it, and the partitions
-// beyond the cap make progress once handlers return.
+// calls through public Run with more than 64 partitions for ByKey: nothing sets
+// the cap, the peak reaches the default 64 and never passes it, and the
+// partitions beyond the cap make progress once handlers return. Streaming
+// ByPartition has no default cap: its partitions are the bound.
 func TestStreamDefaultSlotCapPublicRun(t *testing.T) {
 	const (
 		parts = 66
-		cap   = 64 // the default; nothing here sets it
+		cap   = 64 // the ByKey default; nothing here sets it
 	)
 	brokers := testenv.Brokers(t)
 	topic := testenv.Topic(t, brokers, parts)
@@ -466,7 +500,11 @@ func TestStreamDefaultSlotCapPublicRun(t *testing.T) {
 			active, peak, over := 0, 0, 0
 			release := make(chan struct{})
 			cfg := streamConfig(brokers, topic, testenv.Group(t))
-			cfg.Ordering = o // MaxConcurrency stays 0: the default cap
+			cfg.Ordering = o // MaxConcurrency stays 0: the default cap, or none
+			want := cap
+			if o == ByPartition {
+				want = parts // streaming ByPartition with no cap: 66 partitions, 66 handlers
+			}
 			cfg.Handler = func(ctx context.Context, r *kgo.Record) error {
 				mu.Lock()
 				active++
@@ -489,8 +527,8 @@ func TestStreamDefaultSlotCapPublicRun(t *testing.T) {
 			testenv.Eventually(t, 30*time.Second, func() bool {
 				mu.Lock()
 				defer mu.Unlock()
-				return peak >= cap
-			}, "64 handlers in flight")
+				return peak >= want
+			}, fmt.Sprintf("%d handlers in flight", want))
 			close(release)
 			// Every partition, including the two that waited out the cap, commits
 			// while Run is still going: a cancel starts no new record.
@@ -511,11 +549,11 @@ func TestStreamDefaultSlotCapPublicRun(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if over != 0 {
+			if over != 0 && o == ByKey {
 				t.Errorf("%d handler runs started past the default cap of %d", over, cap)
 			}
-			if peak != cap {
-				t.Errorf("peak %d handlers at once, want the default cap %d", peak, cap)
+			if peak != want {
+				t.Errorf("peak %d handlers at once, want %d", peak, want)
 			}
 		})
 	}

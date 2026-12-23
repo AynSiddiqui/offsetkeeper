@@ -112,6 +112,8 @@ func TestStreamCrossPollProgress(t *testing.T) {
 				MaxAttempts: 3, Backoff: time.Millisecond,
 				Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 				ClientOpts: testenv.GroupOpts(),
+				// The streaming subtest streams; the fallback pins with a callback.
+				PartitionWindow: 1000,
 				Handler: func(_ context.Context, r *kgo.Record) error {
 					log.add(r)
 					if r.Topic == t1 && r.Partition == 0 && r.Offset == 0 {
@@ -213,6 +215,8 @@ func TestStreamDLQHoldBlocksOnlyItsPartition(t *testing.T) {
 		DLQTopic: dlqTopic, MaxAttempts: 1,
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 		ClientOpts: testenv.GroupOpts(),
+		// ByPartition streams only with a window set.
+		PartitionWindow: 1000,
 		Handler: func(_ context.Context, r *kgo.Record) error {
 			c.Add(r, "")
 			if string(r.Value) == "a0" {

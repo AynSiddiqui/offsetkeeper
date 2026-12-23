@@ -19,12 +19,14 @@ import (
 )
 
 // A record deleted before it was handled is warned about: the member expected
-// the next record at the offset it last received, or at the group's committed
-// offset, but the log starts above that, so the records between are gone. A
+// the next record at the last offset it received or at the group's committed
+// offset, but the log starts above that, so the records between are gone and
+// may replay. The warning is one per partition, ownership and log start. A
 // compaction gap, a first start and a normal resume are not losses and must
-// not warn.
+// not warn. A gap that held only transaction control markers can still warn
+// falsely: offsets cannot tell it from deleted user records (docs).
 
-const skipWarn = "records deleted before handled"
+const skipWarn = "log start is past the last known checkpoint"
 
 // deleteTo advances the log's start offset to offset, as retention would.
 func deleteTo(t *testing.T, brokers []string, topic string, offset int64) {
@@ -128,11 +130,12 @@ func TestSkipWhileDownWarns(t *testing.T) {
 	for name, tc := range map[string]struct {
 		ordering Ordering
 		batch    bool
+		window   int
 	}{
-		// batch pins the batch path with a no-op partition callback: both
-		// orderings stream by default.
+		// batch pins the batch path with a no-op partition callback; ByPartition
+		// streams only with Config.PartitionWindow set.
 		"by-partition-batch":     {batch: true},
-		"by-partition-streaming": {},
+		"by-partition-streaming": {window: defaultPartitionWindow},
 		"by-key-streaming":       {ordering: ByKey},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -144,10 +147,11 @@ func TestSkipWhileDownWarns(t *testing.T) {
 			if tc.batch {
 				opts = append(opts, kgo.OnPartitionsRevoked(func(context.Context, *kgo.Client, map[string][]int32) {}))
 			}
+			mut := func(c *Config) { c.PartitionWindow = tc.window }
 			// Run one handles offsets 0..2 and commits them.
 			testenv.Produce(t, brokers, records(topic, 3)...)
 			h1 := newSkipHandler(-1)
-			stop1 := run(t, skipCfg(brokers, topic, group, tc.ordering, h1.handle, &log1, nil, opts...))
+			stop1 := run(t, skipCfg(brokers, topic, group, tc.ordering, h1.handle, &log1, mut, opts...))
 			testenv.Eventually(t, 30*time.Second, func() bool {
 				return testenv.Committed(t, brokers, group, topic)[0] == 3
 			}, "the first commit")
@@ -159,7 +163,7 @@ func TestSkipWhileDownWarns(t *testing.T) {
 			deleteTo(t, brokers, topic, 6)
 			// Run two resumes at the log start, past its committed offset 3.
 			h2 := newSkipHandler(-1)
-			stop2 := run(t, skipCfg(brokers, topic, group, tc.ordering, h2.handle, &log2, nil, opts...))
+			stop2 := run(t, skipCfg(brokers, topic, group, tc.ordering, h2.handle, &log2, mut, opts...))
 			testenv.Eventually(t, 30*time.Second, func() bool { return h2.saw(6, 7, 8, 9) }, "Run two to handle the records above the log start")
 			if err := stop2(); err != nil {
 				t.Fatalf("Run two: %v", err)
@@ -181,8 +185,8 @@ func TestSkipWhileRunningWarns(t *testing.T) {
 		batch    bool
 		window   int
 	}{
-		// batch pins the batch path with a no-op partition callback: both
-		// orderings stream by default.
+		// batch pins the batch path with a no-op partition callback; ByPartition
+		// streams only with Config.PartitionWindow set.
 		"by-partition-batch":     {batch: true},
 		"by-partition-streaming": {window: 1},
 		"by-key-streaming":       {ordering: ByKey, window: 1},
@@ -365,6 +369,43 @@ func awaitGroupMember(t *testing.T, brokers []string, group string) {
 	}, "the group to hold one member")
 }
 
+// Records already in the window are handled from memory: retention passing
+// the committed offset below them is not a loss. The old check compared with
+// the committed offset only and warned five times although every record was
+// handled (major-opus A5).
+func TestNoWarnInMemoryGap(t *testing.T) {
+	var log syncBuf
+	w := engine(t, newGated(), logTo(&log))
+	assign(w, 0)
+	feed(w, 0, 0, values("a", 10)...) // offsets 0..9 received, held in the window
+	setCommitted(w, 0, 3)             // the group only committed through 3
+	// Retention removed 3..9, past the commit, while the member holds them; the
+	// next record it has not seen is 10, at the log's end. The poll admits it;
+	// warnSkips compares with the offsets the previous polls already received.
+	w.admit(fetchAt(0, 5, record(0, 10, "b10")))
+	assertNoSkipWarn(t, &log)
+}
+
+// One warning per partition, ownership and log start: the same gap in later
+// polls stays silent, a higher log start warns again, and a new ownership of
+// the partition warns again.
+func TestSkipWarnOncePerOwnershipAndStart(t *testing.T) {
+	var log syncBuf
+	w := engine(t, newGated(), logTo(&log))
+	assign(w, 0)
+	setCommitted(w, 0, 3)
+	w.warnSkips(fetchAt(0, 5, record(0, 5, "b5")), nil) // committed 3 < 5: warn
+	w.warnSkips(fetchAt(0, 5, record(0, 6, "b6")), nil) // same start: silent
+	w.warnSkips(fetchAt(0, 6, record(0, 7, "b7")), nil) // new start: warn
+	revoke(w, 0)
+	assign(w, 0) // a new ownership of the partition
+	setCommitted(w, 0, 3)
+	w.warnSkips(fetchAt(0, 5, record(0, 8, "b8")), nil) // warns again
+	if n := strings.Count(log.String(), skipWarn); n != 3 {
+		t.Errorf("%d skip warnings, want 3: %q", n, log.String())
+	}
+}
+
 // The check itself, on the streaming admit path: the expectation is the group's
 // committed offset, so a commit below the log start is a loss, a gap within the
 // log is compaction, and a partition's first records have no expectation until
@@ -446,19 +487,22 @@ func TestNoWarnReassignedExpected(t *testing.T) {
 }
 
 // Offset 1 was a transaction control marker: kgo filtered it while advancing its
-// cursor, so the member never saw it and the group holds no commit for it. The
-// next user record is at 2 and the log now starts at 2, past the removed marker,
-// so nothing the member could have handled is gone. The old check expected the
-// member's last record + 1 = 1 and warned on the marker; the check now uses the
-// group's committed offset, which holds no expectation here.
-func TestNoWarnControlMarker(t *testing.T) {
+// cursor, so the member never saw it. The next user record is at 2 and the log
+// now starts at 2, past the removed marker, so nothing the member could have
+// handled is gone — yet the log start is past the last offset the member
+// received, and offsets alone cannot tell a removed marker from deleted user
+// records. A transactional topic can therefore warn falsely; the docs say so
+// (README, "Plan for these limits").
+func TestWarnControlMarkerFalsePositive(t *testing.T) {
 	var log syncBuf
 	w := engine(t, newGated(), func(c *Config) { c.Logger = slog.New(slog.NewTextHandler(&log, nil)) })
 	assign(w, 0)
 	feed(w, 0, 0, "a0") // the member reads offset 0; offset 1 is a filtered marker
-	// The log now starts at 2, past the removed marker at offset 1.
-	w.warnSkips(fetchAt(0, 2, record(0, 2, "b2")), nil)
-	assertNoSkipWarn(t, &log)
+	// The log now starts at 2, past the removed marker at offset 1. The next
+	// poll admits record 2: the log start is past the last offset received, so
+	// the warning fires although nothing handled could be gone.
+	w.admit(fetchAt(0, 2, record(0, 2, "b2")))
+	assertSkipWarned(t, &log, "t", 0, 1, 2)
 }
 
 // produceOne produces one record, so it lands in a batch of its own.

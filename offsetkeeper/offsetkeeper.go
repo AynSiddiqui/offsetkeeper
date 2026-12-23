@@ -151,19 +151,24 @@ type Config struct {
 	// concurrently for different keys of one partition.
 	Ordering Ordering
 	// MaxConcurrency bounds how many Handler calls run at once in the whole Run
-	// (both orderings; only the Handler call holds a slot, not a retry backoff, the
-	// failure log or a DLQ produce). 0 means 64.
-	// If one poll spans more
+	// (only the Handler call holds a slot, not a retry backoff, the
+	// failure log or a DLQ produce). With ByKey, 0 means 64. With
+	// ByPartition it bounds a streaming Run (see PartitionWindow) only: 0 means
+	// no cap, and on the batch path a value other than 0 is rejected, because
+	// the batch path has no cap. If one poll spans more
 	// partitions than MaxConcurrency, Run logs a Warn once (docs/CONTRACT.md,
 	// guarantee 10).
 	MaxConcurrency int
-	// PartitionWindow (streaming, see ByPartition) is the most records of
-	// one partition that may be queued, running, or settled and not yet confirmed
-	// committed; the partition's fetch is paused when it is full. It bounds how
-	// many started records a crash redelivers. It counts records, not bytes: a
-	// held record keeps its whole fetch batch in memory (at worst one batch per
-	// record of the window, plus the separately held poll). 0 means 1000. Negative
-	// is rejected. Ignored on the batch path.
+	// PartitionWindow opts a ByPartition Run into streaming: ByPartition streams
+	// only when it is set, and 0 keeps the batch path of v0.6.0 and before. With
+	// ByKey it is the most records of one partition that may be queued, running,
+	// or settled and not yet confirmed committed; the partition's fetch is
+	// paused when the window is full or the partition holds 4 MiB of keys and
+	// values. It bounds how many started records a crash redelivers, and it
+	// counts records, not bytes: a held record keeps its whole fetch batch in
+	// memory (at worst one batch per record of the window, plus the separately
+	// held poll). With ByKey, 0 means 1000. Negative is rejected. Ignored on the
+	// batch path.
 	PartitionWindow int
 	// DrainTimeout (streaming) bounds how long a revoke or a shutdown
 	// waits for running handlers and dead-letter produces, and how long a
@@ -174,8 +179,8 @@ type Config struct {
 	// without handling anything, so with a RebalanceTimeout of 20s or less only 0
 	// (1s) is accepted. If the 1s floor plus one commit reaches RebalanceTimeout,
 	// Run logs a Warn: the group may evict the member first. Negative is
-	// rejected. Ignored like PartitionWindow on the batch
-	// path.
+	// rejected. A ByPartition Run on the batch path (PartitionWindow 0) rejects
+	// it, and a streaming Run that falls back to the batch path ignores it.
 	DrainTimeout time.Duration
 	// Hooks are optional observers; the zero value observes nothing.
 	Hooks Hooks
@@ -204,6 +209,10 @@ func (c Config) withDefaults() (Config, error) {
 		return c, fmt.Errorf("offsetkeeper: Config.PartitionWindow must be >= 0, got %d", c.PartitionWindow)
 	case c.DrainTimeout < 0:
 		return c, fmt.Errorf("offsetkeeper: Config.DrainTimeout must be >= 0, got %s", c.DrainTimeout)
+	case c.Ordering == ByPartition && c.PartitionWindow == 0 && (c.MaxConcurrency != 0 || c.DrainTimeout != 0):
+		// The batch path has no handler cap and no drain timeout: the combination
+		// would silently do nothing, so refuse it instead.
+		return c, fmt.Errorf("offsetkeeper: Config.MaxConcurrency and Config.DrainTimeout are rejected with ByPartition unless Config.PartitionWindow is set (ByPartition streams only then); set PartitionWindow to stream, or leave them 0 for the batch path")
 	case c.DLQTopic != "" && slices.Contains(c.Topics, c.DLQTopic):
 		// A dead letter would be consumed again, fail again and be re-dead-lettered forever.
 		return c, fmt.Errorf("offsetkeeper: Config.DLQTopic %q must not be in Config.Topics", c.DLQTopic)
@@ -226,7 +235,9 @@ func (c Config) withDefaults() (Config, error) {
 	if c.Backoff == 0 {
 		c.Backoff = defaultBackoff
 	}
-	if c.MaxConcurrency == 0 {
+	if c.Ordering == ByKey && c.MaxConcurrency == 0 {
+		// ByPartition keeps 0: no cap on a streaming Run, and the batch path
+		// rejects any value above (withDefaults, above).
 		c.MaxConcurrency = defaultMaxConcurrency
 	}
 	if c.Logger == nil {
@@ -237,14 +248,15 @@ func (c Config) withDefaults() (Config, error) {
 
 // worker is the state shared by the per-partition goroutines of one Run.
 type worker struct {
-	cfg    Config
-	cl     *kgo.Client
-	sem    chan struct{}              // MaxConcurrency handler slots; nil means no bound (raw test workers only)
-	closed atomic.Bool                // set when Run is returning: no hook starts after it
-	urgent chan struct{}              // cap 1: a window just reached half full of settled records, so commit now
-	warned bool                       // MaxConcurrency Warn logged; set on the batch and streaming paths
-	path   path                       // streaming path, selected while the client is created
-	owner  atomic.Pointer[kgo.Client] // the client path was selected on
+	cfg        Config
+	cl         *kgo.Client
+	sem        chan struct{}              // MaxConcurrency handler slots; nil means no bound (raw test workers only)
+	closed     atomic.Bool                // set when Run is returning: no hook starts after it
+	urgent     chan struct{}              // cap 1: a window just reached half full of settled records, so commit now
+	warned     bool                       // MaxConcurrency Warn logged; set on the batch and streaming paths
+	batchSkips map[topicPart]int64        // batch path: the log start each partition last warned about
+	path       path                       // streaming path, selected while the client is created
+	owner      atomic.Pointer[kgo.Client] // the client path was selected on
 
 	// Streaming state; set by startStream. mu guards parts, draining,
 	// firstErr and every part, and is never held across a handler, produce or hook.
@@ -325,9 +337,12 @@ func prefixLen(items []*item) int {
 // newWorker returns the worker for cfg, which withDefaults has validated.
 func newWorker(cfg Config, cl *kgo.Client) *worker {
 	w := &worker{cfg: cfg, cl: cl, urgent: make(chan struct{}, 1)}
-	// Both orderings bound the Handler calls; raw test workers may skip this and
+	// ByKey always bounds the Handler calls, by default. A ByPartition Run has a
+	// cap only when it set one explicitly; raw test workers may skip this and
 	// leave sem nil for no bound.
-	w.sem = make(chan struct{}, cfg.MaxConcurrency)
+	if cfg.Ordering == ByKey || cfg.MaxConcurrency != 0 {
+		w.sem = make(chan struct{}, cfg.MaxConcurrency)
+	}
 	return w
 }
 
@@ -551,55 +566,99 @@ func (w *worker) logFetchErrors(fetches kgo.Fetches, resetsOnly bool, logged map
 	}
 }
 
-// warnSkips warns when a poll resumes a partition above the offset the group
-// committed for it: the records between that commit and the log's start were
-// deleted before they were handled (retention or truncation). The expectation
-// is the group's committed offset, the highest of what this Run committed for
-// the partition's current era and what the client last read of the group. It
-// is not this member's last record, so a partition another member advanced is
-// not warned about on a rebalance, and a streaming era's own raw commits, which
-// update no kgo cache, are still accounted for. A compaction gap keeps the log's
-// start, and a partition with no commit has no expectation: where it begins is
-// the reset policy. Both are silent. The check is an offset comparison and
-// cannot see inside the gap: a partition kgo stripped for being empty, and a
-// gap that held only transaction control markers, aborted records or records
-// compacted away, are not distinguishable from deleted user records (README,
-// "Plan for these limits"). mixed names the partitions of a changed topic id,
-// which are not this Run's records to account for. Only the poll loops call it.
-// mu guards the era and recreated set read here; the committed offsets and the
-// log run after it is released, so no user handler runs under mu.
+// warnSkips warns when a poll resumes a partition above the offsets already
+// known for it: the records between are gone before they were handled
+// (retention or truncation), and a replay gap is possible. An era that
+// received records compares with the last offset it received: those are
+// handled from memory, so only a gap above them lost anything. A fresh era
+// compares with the group's committed offset, the highest of what this Run
+// committed for the partition and what the client last read of the group, so a
+// partition another member advanced is not warned about on a rebalance, and a
+// streaming era's own raw commits, which update no kgo cache, are still
+// accounted for. A compaction gap keeps the log's start, a partition with no
+// commit has no expectation, and a log start at or below 0 warns nothing: the
+// check is cheap when no partition is a candidate. One warning per partition,
+// ownership and log start. The check is an offset comparison and cannot see
+// inside the gap: a partition kgo stripped for being empty, and a gap that
+// held only transaction control markers, aborted records or records compacted
+// away, are not distinguishable from deleted user records, so a transactional
+// topic can warn falsely (README, "Plan for these limits"). mixed names the
+// partitions of a changed topic id, which are not this Run's records to account
+// for. Only the poll loops call it. mu guards the era and recreated set read
+// here; the committed offsets and the log run after it is released, so no user
+// handler runs under mu.
 func (w *worker) warnSkips(fetches kgo.Fetches, mixed map[topicPart]bool) {
 	type gap struct {
 		tp        topicPart
 		start     int64
 		committed int64 // what this Run's era committed; 0 for a fresh era or the batch path
+		p         *part // the era; nil on the batch path, which dedups on the worker
 	}
-	var gaps []gap
+	var fresh, received []gap
 	w.mu.Lock()
 	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
 		tp := topicPart{fp.Topic, fp.Partition}
-		if len(fp.Records) == 0 || fp.LogStartOffset < 0 || mixed[tp] || w.recreated[fp.Topic] {
+		if len(fp.Records) == 0 || fp.LogStartOffset <= 0 || mixed[tp] || w.recreated[fp.Topic] {
 			return
 		}
-		g := gap{tp: tp, start: fp.LogStartOffset}
-		if p := w.parts[tp]; p != nil {
-			g.committed = p.committed
+		p := w.parts[tp]
+		if p != nil && p.prev > 0 {
+			// Records this member already received are handled from memory: only
+			// a gap above the last offset received could have deleted them.
+			if p.prev < fp.LogStartOffset && fp.LogStartOffset > p.warnedSkip {
+				p.warnedSkip = fp.LogStartOffset
+				received = append(received, gap{tp, fp.LogStartOffset, p.prev, p})
+			}
+			return
 		}
-		gaps = append(gaps, g)
+		if p != nil && fp.LogStartOffset <= p.warnedSkip {
+			return // this ownership already warned about this log start
+		}
+		fresh = append(fresh, gap{tp, fp.LogStartOffset, committedOf(p), p})
 	})
 	w.mu.Unlock()
+	for _, g := range received {
+		w.warnSkip(g.tp, g.start, g.committed)
+	}
+	if len(fresh) == 0 {
+		return // no candidate: no committed-offset map to copy
+	}
 	committed := w.cl.CommittedOffsets()
-	for _, g := range gaps {
+	for _, g := range fresh {
 		want, has := g.committed, g.committed > 0
 		if eo, ok := committed[g.tp.topic][g.tp.partition]; ok {
 			has, want = true, max(want, eo.Offset)
 		}
-		if has && want < g.start {
-			w.cfg.Logger.Warn("offsetkeeper: records deleted before handled",
-				"topic", g.tp.topic, "partition", g.tp.partition,
-				"expected_offset", want, "start_offset", g.start)
+		if !has || want >= g.start {
+			continue
 		}
+		if g.p != nil {
+			g.p.warnedSkip = g.start
+		} else {
+			if w.batchSkips == nil {
+				w.batchSkips = map[topicPart]int64{}
+			}
+			w.batchSkips[g.tp] = g.start
+		}
+		w.warnSkip(g.tp, g.start, want)
 	}
+}
+
+// committedOf is p's committed offset, or 0 for the batch path, which has no
+// eras.
+func committedOf(p *part) int64 {
+	if p == nil {
+		return 0
+	}
+	return p.committed
+}
+
+// warnSkip logs the skip warning: one per partition, ownership and log start,
+// and the callers above have already deduplicated it.
+func (w *worker) warnSkip(tp topicPart, start, expected int64) {
+	w.cfg.Logger.Warn("offsetkeeper: log start is past the last known checkpoint, possible replay gap",
+		"topic", tp.topic, "partition", tp.partition,
+		"expected_offset", expected, "start_offset", start)
 }
 
 // newClient creates Run's client, selects w.path and sets w.cl. It is the only
