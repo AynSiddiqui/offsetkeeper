@@ -43,6 +43,7 @@ type part struct {
 	prev    int64 // next, before the last poll that brought records; 0 until then
 	bytes   int   // key and value bytes of the window and the held
 	settled int   // done records in the window, for the commit at half of it
+	done    int   // their key and value bytes, for the commit at half the byte bound
 
 	committed int64 // the offset the group committed for this era; 0 until its first commit
 
@@ -191,8 +192,9 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 			}
 		}
 		// A paused partition is not polled again, so held is at most one poll. The
-		// byte bound keeps window x record size x partitions off the heap.
-		if !p.paused && (len(p.held) > 0 || len(p.window) >= w.path.window || p.bytes >= windowBytes) {
+		// byte bound, on a ByPartition Run, keeps window x record size x partitions
+		// off the heap; a ByKey window counts records alone.
+		if !p.paused && (len(p.held) > 0 || len(p.window) >= w.path.window || w.cfg.Ordering == ByPartition && p.bytes >= windowBytes) {
 			p.paused = true
 			w.cl.PauseFetchPartitions(map[string][]int32{tp.topic: {tp.partition}})
 			full = append(full, WindowFullEvent{Topic: tp.topic, Partition: tp.partition, Limit: w.path.window})
@@ -371,6 +373,7 @@ func (w *worker) popCommitted(p *part, k int) {
 	}
 	for _, it := range p.window[:k] {
 		p.bytes -= len(it.rec.Key) + len(it.rec.Value)
+		p.done -= len(it.rec.Key) + len(it.rec.Value)
 	}
 	p.window = slices.Delete(p.window, 0, k)
 	p.settled -= k
@@ -381,7 +384,7 @@ func (w *worker) popCommitted(p *part, k int) {
 	if p.held = slices.Delete(p.held, 0, n); len(p.held) == 0 {
 		p.held = nil
 	}
-	if p.paused && p.held == nil && len(p.window) <= w.path.window/2 && p.bytes <= windowBytes/2 {
+	if p.paused && p.held == nil && len(p.window) <= w.path.window/2 && (w.cfg.Ordering == ByKey || p.bytes <= windowBytes/2) {
 		p.paused = false
 		w.cl.ResumeFetchPartitions(map[string][]int32{p.tp.topic: {p.tp.partition}})
 	}
@@ -572,7 +575,12 @@ func (w *worker) runRecord(p *part, it *item) bool {
 		// Once per crossing, so a failing commit is not hammered: the window is
 		// freed by commits, and the floor of an attempt in flight would otherwise
 		// cap a partition at about window/10 records per second.
-		if p.settled++; p.settled == max(1, w.path.window/2) {
+		n := len(it.rec.Key) + len(it.rec.Value)
+		p.settled++
+		p.done += n
+		// Half the byte bound counts too: a partition paused on bytes holds fewer
+		// than half a window of records and would wait out the floor each time.
+		if p.settled == max(1, w.path.window/2) || w.cfg.Ordering == ByPartition && p.done >= windowBytes/2 && p.done-n < windowBytes/2 {
 			select {
 			case w.urgent <- struct{}{}:
 			default:

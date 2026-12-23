@@ -168,13 +168,15 @@ type Config struct {
 	// PartitionWindow opts a ByPartition Run into streaming: ByPartition streams
 	// only when it is set, and 0 keeps the batch path of v0.6.0 and before. With
 	// ByKey it is the most records of one partition that may be queued, running,
-	// or settled and not yet confirmed committed; the partition's fetch is
-	// paused when the window is full or the partition holds 4 MiB of keys and
-	// values. It bounds how many started records a crash redelivers, and it
-	// counts records, not bytes: a held record keeps its whole fetch batch in
-	// memory (at worst one batch per record of the window, plus the separately
-	// held poll). With ByKey, 0 means 1000. Negative is rejected. Ignored on the
-	// batch path.
+	// or settled and not yet confirmed committed; a streaming ByPartition takes
+	// the window you set. A partition's fetch is paused when its window is full;
+	// a streaming ByPartition partition holding 4 MiB of keys and values is
+	// paused too, so window x record size x partitions cannot grow the heap, and
+	// a ByKey window counts records only, never pausing on bytes. It bounds how
+	// many started records a crash redelivers, and it counts records, not bytes:
+	// a held record keeps its whole fetch batch in memory (at worst one batch
+	// per record of the window, plus the separately held poll). With ByKey, 0
+	// means 1000. Negative is rejected. Ignored on the batch path.
 	PartitionWindow int
 	// DrainTimeout (streaming) bounds how long a revoke or a shutdown
 	// waits for running handlers and dead-letter produces, and how long a

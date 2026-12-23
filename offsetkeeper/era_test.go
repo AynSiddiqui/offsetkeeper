@@ -382,12 +382,14 @@ func TestStreamSlotBound(t *testing.T) {
 	}
 }
 
-// TestStreamByteBoundPauses: a partition holding 4 MiB of keys and values is
-// paused like a full window, so window x record size x partitions cannot grow
-// the heap without bound. Five 1 MiB records pass the bound with 995 window
-// slots left; a commit that covers them all resumes the fetch.
+// TestStreamByteBoundPauses: a streaming ByPartition partition holding 4 MiB
+// of keys and values is paused like a full window, so window x record size x
+// partitions cannot grow the heap without bound. Five 1 MiB records pass the
+// bound with 995 window slots left; a commit that covers them all resumes the
+// fetch. The bound pauses a ByPartition fetch only (see
+// TestStreamBytesDoNotPauseKey).
 func TestStreamByteBoundPauses(t *testing.T) {
-	w := engine(t, newGated(), func(c *Config) { c.PartitionWindow = 1000 })
+	w := engine(t, newGated(), func(c *Config) { c.PartitionWindow = 1000; c.Ordering = ByPartition })
 	assign(w, 0, 1)
 	big := make([]*kgo.Record, 5)
 	for i := range big {
@@ -412,6 +414,25 @@ func TestStreamByteBoundPauses(t *testing.T) {
 	w.mu.Unlock()
 	if v := look(w, 0); v.paused || v.window != 0 {
 		t.Errorf("partition 0 after the commit = %+v, want resumed and empty", v)
+	}
+}
+
+// TestStreamBytesDoNotPauseKey: the byte bound pauses a ByPartition fetch
+// only. A ByKey window counts records, so a partition holding 5 MiB of keys
+// and values in 5 windows' worth of slots is not paused and reports no
+// WindowFull: the bound cannot slow the default streaming ordering.
+func TestStreamBytesDoNotPauseKey(t *testing.T) {
+	w := engine(t, newGated(), func(c *Config) { c.PartitionWindow = 1000 })
+	assign(w, 0)
+	big := make([]*kgo.Record, 5)
+	for i := range big {
+		big[i] = &kgo.Record{Topic: "t", Partition: 0, Offset: int64(i), Key: []byte("k"), Value: make([]byte, 1<<20)}
+	}
+	if full := w.admit(fetchOf(0, big)); len(full) != 0 {
+		t.Fatalf("admit reported %v, want no paused partition: ByKey counts records, not bytes", full)
+	}
+	if v := look(w, 0); v.paused || v.window != 5 || v.held != 0 {
+		t.Errorf("partition 0 = %+v, want unpaused with the 5 records in the window", v)
 	}
 }
 

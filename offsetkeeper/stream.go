@@ -12,9 +12,10 @@ import (
 
 const defaultPartitionWindow = 1000
 
-// windowBytes is the other pause bound of a streaming partition: keys and
-// values held beyond it pause the fetch even with window slots left, so a
-// large record cannot grow the heap with the window.
+// windowBytes is the other pause bound of a streaming ByPartition partition:
+// keys and values held beyond it pause the fetch even with window slots left,
+// so a large record cannot grow the heap with the window. A ByKey partition is
+// paused by its window alone; its window counts records, not bytes.
 const windowBytes = 4 << 20
 
 // path is how a streaming-eligible Run consumes, decided once while its client
