@@ -1,55 +1,144 @@
-// Command stall explains a stalled offsetkeeper commit before the gap closes.
-// It wraps the handler in a bounded, concurrency-safe tracker, records the
-// existing Hooks, reads the broker end offset and the group checkpoint with a
-// client independent of the consumer, and prints one diagnosis line per tick
-// per partition that shows a stall signal. A partition with no signal stays
-// quiet: absence of events is not a stall.
-//
-// The example claims only what its observations prove. Where the evidence
-// cannot separate causes it says unknown: no Retry or Settled event does not
-// prove a first attempt is open (it may be queued work, no fetched record, or
-// a DLQ write after MaxAttempts=1 or Permanent); a settle without a commit
-// does not prove a batch barrier (a lower gap or lost ownership fit too); a
-// failed commit is ambiguous on every path and is never called unapplied; a
-// checkpoint ahead of this consumer's last confirmed commit may belong to
-// another member. Record keys, values and error text never reach a line.
-//
-// Run it with no arguments for an in-process kfake demo: one partition whose
-// handler never returns (diagnosed as an open handler) and a second whose
-// settled records wait on the same batch's commit, so the barrier holds the
-// healthy partition's commit with it and it prints a line too. A genuinely
-// quiet healthy run - one that keeps up and prints nothing but its lifecycle
-// lines - is covered by TestQuietHealthyControl. Point the engine at a real
-// broker by changing the seed in demo; the engine itself takes any
-// offsetkeeper.Config.
+// Command stall shows what a stalled offsetkeeper commit looks like from
+// outside the library: a tracker around the handler, counters composed with
+// the caller's hooks, and a Snapshot that reads the broker end offsets and
+// the group checkpoints with the caller's kgo options. It prints facts,
+// never causes and never promises about redelivery; the stall table in
+// README.md maps each symptom to its facts. Record keys, values, error text
+// and panic values never reach a line: the library gets a logger that drops
+// the err and panic attributes, and main reports failure without err text.
 package main
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
-	"sync"
 	"time"
 
-	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/AynSiddiqui/offsetkeeper/offsetkeeper"
 )
 
-// kfakeCluster, createTopic, produce and waitReadable are the demo's and the
-// tests' shared kfake setup: an in-process broker, a topic, seeded records,
-// and a wait until every partition has a leader and lists an end offset.
-func kfakeCluster() (*kfake.Cluster, error) {
-	return kfake.NewCluster(kfake.NumBrokers(1))
+const (
+	tick         = 500 * time.Millisecond
+	releaseAfter = 2 * time.Second
+	demoTicks    = 6
+	stallAfter   = time.Second // an open attempt younger than this is not a signal
+)
+
+func main() {
+	if err := demo(context.Background(), os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, failureLine(err))
+		os.Exit(1)
+	}
 }
 
-func createTopic(c *kfake.Cluster, name string, partitions int32) error {
-	return c.CreateTopic(name, partitions, nil)
+// failureLine is what main prints when the demo fails. It never includes
+// err: Run's errors can wrap handler errors and recovered panic values, and
+// both can carry record data.
+func failureLine(_ error) string {
+	return "stall demo failed; details withheld: they can carry record data"
 }
 
+// redactHandler drops the err and panic attributes before they reach the
+// underlying handler: the library logs handler errors and recovered panic
+// values there, and both can carry record data. Everything else passes.
+type redactHandler struct{ slog.Handler }
+
+func (h redactHandler) Handle(ctx context.Context, r slog.Record) error {
+	var keep []slog.Attr
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key != "err" && a.Key != "panic" {
+			keep = append(keep, a)
+		}
+		return true
+	})
+	out := slog.NewRecord(r.Time, r.Level, r.Message, r.PC)
+	out.AddAttrs(keep...)
+	return h.Handler.Handle(ctx, out)
+}
+
+func (h redactHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return redactHandler{h.Handler.WithAttrs(attrs)}
+}
+
+func redactingLogger(w io.Writer) *slog.Logger {
+	return slog.New(redactHandler{slog.NewTextHandler(w, nil)})
+}
+
+// demo runs one consumer against an in-process kfake broker: partition 0's
+// handler blocks for releaseAfter, so the snapshots show the open attempt
+// aging while the checkpoint stays put. The demo owns the Run goroutine and
+// waits for it before returning, so nothing outlives the demo.
+func demo(ctx context.Context, out io.Writer) error {
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1))
+	if err != nil {
+		return err
+	}
+	defer cluster.Close()
+	brokers := cluster.ListenAddrs()
+	topic := "stall-demo"
+	if err := cluster.CreateTopic(topic, 1, nil); err != nil {
+		return err
+	}
+	if err := produce(brokers, topic, 0, "stalled-0", "stalled-1"); err != nil {
+		return err
+	}
+
+	cfg := offsetkeeper.Config{
+		Brokers: brokers,
+		Group:   "stall-demo-group",
+		Topics:  []string{topic},
+		Logger:  redactingLogger(io.Discard),
+	}
+	tr := NewTracker(cfg)
+	cfg.Handler = tr.Wrap(func(ctx context.Context, r *kgo.Record) error {
+		if r.Offset == 0 {
+			<-time.After(releaseAfter) // the stall: the handler blocks, then returns
+		}
+		return nil
+	})
+	cfg.Hooks = tr.Hooks(offsetkeeper.Hooks{})
+
+	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- offsetkeeper.Run(runCtx, cfg) }()
+
+	t := time.NewTicker(tick)
+	defer t.Stop()
+	for i := 0; i < demoTicks; i++ {
+		<-t.C
+		printSnapshots(out, tr.Snapshot(runCtx), time.Now())
+	}
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	fmt.Fprintf(out, "run ended; untracked attempts: %d\n", tr.Dropped())
+	return nil
+}
+
+// printSnapshots writes one line per partition with a stall signal: an open
+// handler attempt older than stallAfter. A partition without one prints
+// nothing: absence of events is not a stall.
+func printSnapshots(out io.Writer, snap map[partKey]facts, now time.Time) {
+	for pk, f := range snap {
+		for _, o := range f.open {
+			if o.age >= stallAfter {
+				fmt.Fprintln(out, formatFacts(now, pk, f))
+				break
+			}
+		}
+	}
+}
+
+// produce writes one record per value to the partition, for the demo and
+// the tests.
 func produce(brokers []string, topic string, partition int32, values ...string) error {
 	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RecordPartitioner(kgo.ManualPartitioner()))
 	if err != nil {
@@ -60,118 +149,7 @@ func produce(brokers []string, topic string, partition int32, values ...string) 
 	defer cancel()
 	rs := make([]*kgo.Record, len(values))
 	for i, v := range values {
-		rs[i] = &kgo.Record{Topic: topic, Partition: partition, Key: []byte(v[:1]), Value: []byte(v)}
+		rs[i] = &kgo.Record{Topic: topic, Partition: partition, Value: []byte(v)}
 	}
 	return cl.ProduceSync(ctx, rs...).FirstErr()
-}
-
-// waitReadable polls until every partition of topic lists an end offset: a
-// fresh topic may still be getting its leader, and ListOffsets needs one.
-func waitReadable(ctx context.Context, brokers []string, topic string, partitions int32) error {
-	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
-	if err != nil {
-		return err
-	}
-	defer cl.Close()
-	adm := kadm.NewClient(cl)
-	tick := time.NewTicker(20 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		resp, err := adm.ListEndOffsets(ctx, topic)
-		if err == nil && len(resp[topic]) == int(partitions) {
-			ok := true
-			for _, o := range resp[topic] {
-				ok = ok && o.Err == nil
-			}
-			if ok {
-				return nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-tick.C:
-		}
-	}
-}
-
-func main() {
-	if err := demo(); err != nil {
-		fmt.Fprintln(os.Stderr, "stall demo:", err)
-		os.Exit(1)
-	}
-}
-
-// demo runs the example against an in-process kfake broker: partition 0 is
-// healthy and stays quiet; partition 1's handler never returns until the demo
-// releases it, so its diagnosis lines show an open handler and the unknowns
-// around it.
-func demo() error {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	cluster, err := kfakeCluster()
-	if err != nil {
-		return err
-	}
-	defer cluster.Close()
-	brokers := cluster.ListenAddrs()
-	const topic, dlq = "stall-demo", "stall-demo-dlq"
-	if err := createTopic(cluster, topic, 2); err != nil {
-		return err
-	}
-	if err := createTopic(cluster, dlq, 1); err != nil {
-		return err
-	}
-	if err := waitReadable(ctx, brokers, topic, 2); err != nil {
-		return err
-	}
-	// Two records per partition: offset 0 of partition 1 hangs the batch.
-	if err := produce(brokers, topic, 0, "healthy-0", "healthy-1"); err != nil {
-		return err
-	}
-	if err := produce(brokers, topic, 1, "stalled-0", "stalled-1"); err != nil {
-		return err
-	}
-
-	release := make(chan struct{})
-	var once sync.Once
-	free := func() { once.Do(func() { close(release) }) }
-
-	eng := &Engine{
-		tick:       500 * time.Millisecond,
-		stallAfter: time.Second,
-		out:        func(line string) { fmt.Println(line) },
-	}
-	runCtx, cancelRun := context.WithTimeout(ctx, 8*time.Second)
-	defer cancelRun()
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- eng.Run(runCtx, offsetkeeper.Config{
-			Brokers:  brokers,
-			Group:    "stall-demo-group",
-			Topics:   []string{topic},
-			DLQTopic: dlq,
-			Handler: func(_ context.Context, r *kgo.Record) error {
-				if r.Partition == 1 && r.Offset == 0 {
-					<-release // the stall: the handler never returns
-				}
-				return nil
-			},
-			Hooks: eng.Hooks(),
-		})
-	}()
-
-	// Let the diagnosis print for a few ticks, then release the handler and
-	// end the run so the demo closes cleanly.
-	select {
-	case <-time.After(4 * time.Second):
-	case <-runCtx.Done():
-	}
-	free()
-	cancelRun()
-	if err := <-errCh; err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("run: %w", err)
-	}
-	fmt.Println("demo done: partition 1's open handler was diagnosed; partition 0's settled records waited on the same batch, so the barrier held its commit and it printed a line too")
-	return nil
 }

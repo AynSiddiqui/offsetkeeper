@@ -1,84 +1,83 @@
-# Stall: explain a stalled commit before the gap closes
+# Stall: see a stalled commit from outside the library
 
-A consumer that stops committing leaves a gap between what the handler saw and
-what the broker durably holds. This example diagnoses the gap while it is open,
-without changing the library and without guessing past its evidence.
+A consumer that stops committing leaves a gap between what the handler saw
+and what the broker durably holds. This example observes that gap without
+changing the library and without guessing past its evidence.
 
-The engine (`engine.go`, `diag.go`) wraps `cfg.Handler` in a bounded,
-concurrency-safe tracker (open attempts with ages, returned outcomes, bounded
-settled rings), records the library's existing `Hooks`, and reads the broker
-end offset (`ListEndOffsets`) and the group checkpoint (`FetchOffsets`) with a
-client independent of the consumer. Each read reports its own failures and
-ages its last known value. Every tick it prints one line per partition with a
-signal, plus a lifecycle line when the run starts and ends.
+The shape, in the order the code does it:
 
-The recipe, in the order the code does it:
+1. **Wrap the handler** (`Tracker.Wrap` in `tracker.go`). Every handler entry
+   opens an attempt keyed by topic, partition, offset and start time, so a
+   redelivery or a superseded owner's attempt never overwrites a live one.
+   `defer` closes the entry, so a panicking or `Goexit`'ing handler removes
+   its own entry and keeps its meaning. The bound (`MaxOpen`, default 1024)
+   stops growth: attempts past it still run but are counted by `Dropped` and
+   never tracked.
+2. **Count hooks** (`Tracker.Hooks`). `OnSettled`, `OnRetry` and `OnCommit`
+   are counted per partition and composed with the caller's own hooks, which
+   keep running. No histories, no diagnosis engine: counters only, and a
+   failed commit is counted, never judged.
+3. **Snapshot** (`Tracker.Snapshot`). The caller's loop calls it; it reads
+   the end offsets (`ListEndOffsets`) and the group checkpoints
+   (`FetchOffsets`) with a client built from the config's brokers and
+   `ClientOpts`, so TLS and SASL carry over, under its own 5s timeout. It
+   returns facts per partition: open attempts with their ages, the counters,
+   the checkpoint and end offset, and the lag only where both reads are fresh
+   and the group has a checkpoint. Everywhere else it says `unknown` and
+   ages the time of the last good read. It never states a cause and never
+   promises anything about redelivery. The tracker lock is held only to copy
+   state; all output happens outside it, in the caller.
+4. **Print signals** (`printSnapshots` in `main.go`). One line per partition
+   with an open attempt older than `stallAfter`. A partition without one
+   prints nothing: absence of events is not a stall.
 
-1. Wrap the handler. `Engine.wrap` counts handler entries and returns; the
-   wrapper never stores the handler's error, and the tracker is bounded
-   (`maxOpen`, default 1024; rings of 32 settles and 8 outcomes) so a long
-   stall cannot grow memory. Hitting a bound is itself reported
-   ("observations incomplete").
-2. Record the hooks. `Hooks()` wires `OnSettled`, `OnRetry`, `OnCommit`,
-   `OnWindowFull` and `OnDrain` into per-partition state. `OnCommit.Err` is
-   kept as a failure marker only: a failed commit is ambiguous on every path
-   and is never called unapplied.
-3. Read the broker independently. `reads.go` reads end offsets and checkpoints
-   with its own `kgo.Client`. A failed read never overwrites the last known
-   value; it marks the failure so the line can age it (`read-failed(stale=…)`).
-4. Diagnose conservatively. `diagnose` prints a line only for signals the
-   observations prove, and says `unknown` where the evidence cannot separate
-   causes. Record keys, values and raw error text never reach a line.
-
-Run it (its own module, in-process kfake, no Docker; Go 1.26+):
+The demo hangs one partition's handler and lets the snapshots age it:
 
 ```bash
 cd examples/stall
 go run .
 ```
 
-The demo stalls one partition's handler and lets a second partition's settled
-records wait on the same batch, so the batch barrier holds the healthy
-partition's commit with it:
-
 ```text
-started: group=stall-demo-group topics=stall-demo tick=500ms stall-after=1s max-open=1024
-2026-12-23T03:20:58+05:30 stall-demo/1: committed=none checkpoint=none end=2 lag=? idle=1.498s open=offset 0 age 1.498s attempts 1 | handler open at offset 0 for 1.498s (attempt 1): what it waits on and whether the stall is here: unknown | action: inspect what the handler waits on downstream
-2026-12-23T03:20:58+05:30 stall-demo/0: committed=none checkpoint=none end=2 lag=? idle=1.498s open=none | settled at offset 1 at 2026-12-23T03:20:57+05:30 without a confirmed commit: unknown why - a lower offset unsettled, the batch commit still running, or ownership lost | action: read the group checkpoint before intervening
-Run ended cleanly; confirmed commits: stall-demo/0=2,stall-demo/1=1; open handlers at end: 0 (still running or abandoned: unknown)
+2026-12-23T04:10:22+05:30 stall-demo/0: open=offset 0 age 1.5s checkpoint=none end=2 lag=unknown settled=0 retried=0 committed=0 commit-failed=0
+run ended; untracked attempts: 0
 ```
 
-A genuinely quiet healthy run - one that keeps up and prints nothing but its
-lifecycle lines - is `TestQuietHealthyControl`.
+## The stall table
 
-## What a line may and may not claim
+| Symptom | Facts you see | What you cannot know | Safe next step |
+|---|---|---|---|
+| Commit stops while records flow | An open attempt aging; checkpoint frozen; end ahead; `lag` growing | What the handler waits on, and whether the stall is in the handler or downstream of it | Inspect what the handler calls; do not restart on this evidence alone |
+| Checkpoint behind the end, no open attempt | `lag` growing; counters static or `settled` rising without `committed` | Why the commit has not moved: a lower unsettled offset, a commit in flight, or lost ownership | Read the group checkpoint before acting; never replay on this evidence |
+| `commit-failed` above 0 | The count of failed commit attempts | Whether any failed commit was applied: the outcome is ambiguous on every path | Read the group checkpoint before intervening |
+| Reads failing | `unknown` with the time of the last good read | Any current broker state | Fix connectivity; treat the last good times as stale, the values as unknown |
+| `Dropped` above 0 | The count of attempts the bound refused | How many attempts are open beyond the bound | Raise `MaxOpen`; treat the open facts as incomplete |
+| Checkpoint ahead of your commits | A fresh checkpoint above what this consumer committed | Ownership: another member may have committed | Read the group and the checkpoint before acting |
 
-- An open handler entry is direct evidence a handler is running; what it waits
-  on, and whether the stall is in the handler or downstream, stays unknown.
-- No `OnRetry`/`OnSettled` event does not prove a first attempt is open: it may
-  be queued work, no fetched record, or a DLQ write after `MaxAttempts=1` or
-  `Permanent`. The line says the stage is unknown.
-- A settle without a confirmed commit does not prove a batch barrier: a lower
-  gap or lost ownership fit too. The line joins the settle with any open handler
-  below it and otherwise says unknown why.
-- A failed commit is ambiguous: it may or may not have been applied. The action
-  is to read the group checkpoint, never to replay on this evidence.
-- A checkpoint ahead of this consumer's last confirmed commit may belong to
-  another member; ownership stays unknown.
-- Read failures age the last known value and say durable progress is unknown.
+The table is the whole diagnosis surface: the example prints facts, and the
+table names what each fact does and does not prove. There is no cause engine
+and no promise about redelivery anywhere in the code.
+
+## Redaction
+
+Record keys, values, error text and panic values never reach a line. The
+example hands `offsetkeeper.Run` a logger that drops the `err` and `panic`
+attributes (`redactHandler` in `main.go`), because the library logs handler
+errors and recovered panic values there; the demo reports failure with a
+fixed line, never the error text. `Tracker` never stores an error: hooks
+count events, and the wrapper never touches the handler's error.
 
 ## Tests
 
-`go test -race ./...` runs the fault cases against kfake (fault injection
-copies the `ControlKey` technique from `offsetkeeper/reset_test.go`): hung
-first call, long backoff, unanswered DLQ write, `Permanent` with and without a
-DLQ, ambiguous commit error, batch barrier, log reset, empty partition,
-same-partition gap, reassignment with unknown ownership, checkpoint read
-failure, the quiet healthy control, and the bounded tracker. Tests poll to a
-deadline - no `time.Sleep` - and assert only what the printed output can prove.
+`go test -race ./...` runs against kfake, no Docker, no `time.Sleep`: hung
+handler, panic and `Goexit` cleanup, overlapping attempts of one record,
+both reads failing, stale lag showing `unknown`, no leak through the real
+logger and the failure line, the bound reached, the quiet healthy control
+with hook composition, and the caller's `ClientOpts` reaching the reads.
+Each claim has one executed mutant that fails its test; see the task report.
 
 ## Caveats
 
-The example is verified against kfake only; it has not been run against a real
-broker, and the human "5 faults in 60 seconds" drill has not been performed.
-Nothing here claims a real-broker result.
+Verified against kfake only; not run against a real broker, and the human
+"5 faults in 60 seconds" drill has not been performed. Nothing here claims
+a real-broker result.
