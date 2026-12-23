@@ -236,15 +236,11 @@ func (c Config) withDefaults() (Config, error) {
 type worker struct {
 	cfg    Config
 	cl     *kgo.Client
-	sem    chan struct{} // MaxConcurrency handler slots; nil means no bound (ByPartition)
-	closed atomic.Bool   // set when Run is returning: no hook starts after it
-	warned bool          // MaxConcurrency Warn logged; set on the batch and streaming paths
-	// expected is offset+1 of the last record received per partition, the
-	// offset the skip warning expects the next record at. mu guards it; only
-	// the poll loops write it.
-	expected map[topicPart]int64
-	path     path                       // ByKey path, selected while the client is created
-	owner    atomic.Pointer[kgo.Client] // the client path was selected on
+	sem    chan struct{}              // MaxConcurrency handler slots; nil means no bound (ByPartition)
+	closed atomic.Bool                // set when Run is returning: no hook starts after it
+	warned bool                       // MaxConcurrency Warn logged; set on the batch and streaming paths
+	path   path                       // ByKey path, selected while the client is created
+	owner  atomic.Pointer[kgo.Client] // the client path was selected on
 
 	// Streaming ByKey only; set by startStream. mu guards parts, draining,
 	// firstErr and every part, and is never held across a handler, produce or hook.
@@ -324,7 +320,7 @@ func prefixLen(items []*item) int {
 
 // newWorker returns the worker for cfg, which withDefaults has validated.
 func newWorker(cfg Config, cl *kgo.Client) *worker {
-	w := &worker{cfg: cfg, cl: cl, expected: map[topicPart]int64{}}
+	w := &worker{cfg: cfg, cl: cl}
 	if cfg.Ordering == ByKey {
 		w.sem = make(chan struct{}, cfg.MaxConcurrency)
 	}
@@ -364,7 +360,9 @@ type partBatch struct {
 // reset (below), that error is returned even after a cancel. It creates and closes its own kgo.Client and validates cfg
 // first. A deleted topic is logged as a fetch error and Run keeps running. A
 // poll that resumes a partition above the log's start is logged as records
-// deleted before they were handled.
+// deleted before they were handled. The check is an offset comparison that
+// cannot see inside the gap, so a partition that is empty and one whose gap
+// held only transaction control markers or aborted records stay silent.
 //
 // Run returns an error before it handles anything if the effective
 // kgo.MaxVersions caps OffsetCommit below v1 or omits it, or if a kgo.MinVersions
@@ -542,41 +540,55 @@ func (w *worker) logFetchErrors(fetches kgo.Fetches, resetsOnly bool, logged map
 	}
 }
 
-// warnSkips warns when a poll resumes a partition above where the member
-// expected its next record: the last offset this Run received for it, or for
-// a partition this Run has not received yet, the group's committed offset.
-// The log starting above that expectation means the records between were
-// deleted before they were handled (retention or truncation). A gap within
-// the log is compaction, which keeps the log's start, and a partition with no
-// commit yet has no expectation: where it begins is the reset policy. Both
-// are silent. mixed names the partitions of a changed topic id, which are not
-// this Run's records to account for. Only the poll loops call it, on Run's
-// goroutine; mu guards expected.
+// warnSkips warns when a poll resumes a partition above the offset the group
+// committed for it: the records between that commit and the log's start were
+// deleted before they were handled (retention or truncation). The expectation
+// is the group's committed offset, the highest of what this Run committed for
+// the partition's current era and what the client last read of the group. It
+// is not this member's last record, so a partition another member advanced is
+// not warned about on a rebalance, and a streaming era's own raw commits, which
+// update no kgo cache, are still accounted for. A compaction gap keeps the log's
+// start, and a partition with no commit has no expectation: where it begins is
+// the reset policy. Both are silent. The check is an offset comparison and
+// cannot see inside the gap: a partition kgo stripped for being empty, and a
+// gap that held only transaction control markers, aborted records or records
+// compacted away, are not distinguishable from deleted user records (README,
+// "Plan for these limits"). mixed names the partitions of a changed topic id,
+// which are not this Run's records to account for. Only the poll loops call it.
+// mu guards the era and recreated set read here; the committed offsets and the
+// log run after it is released, so no user handler runs under mu.
 func (w *worker) warnSkips(fetches kgo.Fetches, mixed map[topicPart]bool) {
+	type gap struct {
+		tp        topicPart
+		start     int64
+		committed int64 // what this Run's era committed; 0 for a fresh era or the batch path
+	}
+	var gaps []gap
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
 		tp := topicPart{fp.Topic, fp.Partition}
 		if len(fp.Records) == 0 || fp.LogStartOffset < 0 || mixed[tp] || w.recreated[fp.Topic] {
 			return
 		}
-		want, has := w.expected[tp]
-		if !has {
-			// First record of this partition this Run: the group's committed
-			// offset is the expectation, if it committed one. A first start has
-			// none: where it begins is the reset policy, not a loss.
-			eo, committed := w.cl.CommittedOffsets()[tp.topic][tp.partition]
-			want, has = eo.Offset, committed
+		g := gap{tp: tp, start: fp.LogStartOffset}
+		if p := w.parts[tp]; p != nil {
+			g.committed = p.committed
 		}
-		if has && want < fp.LogStartOffset {
-			w.cfg.Logger.Warn("offsetkeeper: records deleted before handled",
-				"topic", tp.topic, "partition", tp.partition,
-				"expected_offset", want, "start_offset", fp.LogStartOffset)
-		}
-		if last := fp.Records[len(fp.Records)-1].Offset; last+1 > w.expected[tp] {
-			w.expected[tp] = last + 1
-		}
+		gaps = append(gaps, g)
 	})
+	w.mu.Unlock()
+	committed := w.cl.CommittedOffsets()
+	for _, g := range gaps {
+		want, has := g.committed, g.committed > 0
+		if eo, ok := committed[g.tp.topic][g.tp.partition]; ok {
+			has, want = true, max(want, eo.Offset)
+		}
+		if has && want < g.start {
+			w.cfg.Logger.Warn("offsetkeeper: records deleted before handled",
+				"topic", g.tp.topic, "partition", g.tp.partition,
+				"expected_offset", want, "start_offset", g.start)
+		}
+	}
 }
 
 // newClient creates Run's client, selects w.path and sets w.cl. It is the only

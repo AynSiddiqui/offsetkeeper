@@ -34,11 +34,12 @@ type part struct {
 	ctx    context.Context // of its handlers
 	cancel context.CancelFunc
 
-	window []*item // the ledger: admitted, not yet committed, in offset order
-	held   []*item // polled beyond a full window
-	lanes  map[laneKey]*lane
-	paused bool
-	next   int64 // offset+1 of the last record received, admitted or held; 0 for a fresh era
+	window    []*item // the ledger: admitted, not yet committed, in offset order
+	held      []*item // polled beyond a full window
+	lanes     map[laneKey]*lane
+	paused    bool
+	next      int64 // offset+1 of the last record received, admitted or held; 0 for a fresh era
+	committed int64 // the offset the group committed for this era; 0 until its first commit
 
 	topicID [16]byte // its records' topic id, zero while it commits by name
 

@@ -180,6 +180,12 @@ wait:
 		c.ev.Err = verdict(*c, got[c.route()])
 		current := w.parts[c.p.tp] == c.p
 		if current && c.ev.Err == nil {
+			// The raw OffsetCommit this path sends updates no kgo cache, so the
+			// era keeps the committed offset for the skip warning to compare the
+			// log start against.
+			if c.ev.Offset > c.p.committed {
+				c.p.committed = c.ev.Offset
+			}
 			w.popCommitted(c.p, c.ev.Records)
 		}
 		// What the window holds now. Nothing pops a detached era's, and its

@@ -279,25 +279,100 @@ func TestNoWarnCompactedGap(t *testing.T) {
 	assertNoSkipWarn(t, &log2)
 }
 
-// The check itself, on the streaming admit path: a gap below the log start is
-// a loss, a gap within it is compaction, and a partition's first records have
-// no expectation until the group committed one.
+// An empty log: every unread record was deleted, so the log's start sits at its
+// end. kgo strips a partition that has nothing to return, so the records below
+// the start are not visible to the poll and Run stays silent. This is a limit of
+// the warning, not a check that ran and found nothing: telling deleted user
+// records from a gap that only ever held control markers or compacted records
+// would need a request per poll or new API, so the limit is documented instead
+// (README, "Plan for these limits").
+func TestNoWarnEmptyLog(t *testing.T) {
+	brokers := testenv.Brokers(t)
+	topic := testenv.Topic(t, brokers, 1)
+	group := testenv.Group(t)
+	var log1, log2 syncBuf
+	// Run one handles offsets 0..2 and commits them.
+	testenv.Produce(t, brokers, records(topic, 3)...)
+	h1 := newSkipHandler(-1)
+	stop1 := run(t, skipCfg(brokers, topic, group, ByPartition, h1.handle, &log1, nil))
+	testenv.Eventually(t, 30*time.Second, func() bool {
+		return testenv.Committed(t, brokers, group, topic)[0] == 3
+	}, "the first commit")
+	if err := stop1(); err != nil {
+		t.Fatalf("Run one: %v", err)
+	}
+	// While it is down: seven more records, then retention removes every one, so
+	// the log is empty with its start at its end, 10.
+	testenv.Produce(t, brokers, records(topic, 7)...)
+	deleteTo(t, brokers, topic, 10)
+	// Run two resumes against the empty log. The group committed 3, but there is
+	// nothing to fetch, so kgo strips the partition and the deleted records are
+	// never reported.
+	h2 := newSkipHandler(-1)
+	stop2 := run(t, skipCfg(brokers, topic, group, ByPartition, h2.handle, &log2, nil))
+	// Wait for Run two to join: as the only member it is assigned the one
+	// partition and polls it. No warning can arrive while the log is empty, so
+	// the silence below is settled once it is a member.
+	awaitGroupMember(t, brokers, group)
+	if err := stop2(); err != nil {
+		t.Fatalf("Run two: %v", err)
+	}
+	assertNoSkipWarn(t, &log1)
+	assertNoSkipWarn(t, &log2)
+}
+
+// awaitGroupMember waits until the group holds exactly one member, so a Run just
+// started against it has joined and is assigned the topic's partitions.
+func awaitGroupMember(t *testing.T, brokers []string, group string) {
+	t.Helper()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		t.Fatalf("kgo client: %v", err)
+	}
+	t.Cleanup(cl.Close)
+	adm := kadm.NewClient(cl)
+	consumer := testenv.ConsumerProtocol()
+	testenv.Eventually(t, 30*time.Second, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if consumer {
+			gs, err := adm.DescribeConsumerGroups(ctx, group)
+			return err == nil && gs[group].Err == nil && len(gs[group].Members) == 1
+		}
+		gs, err := adm.DescribeGroups(ctx, group)
+		return err == nil && gs[group].Err == nil && len(gs[group].Members) == 1
+	}, "the group to hold one member")
+}
+
+// The check itself, on the streaming admit path: the expectation is the group's
+// committed offset, so a commit below the log start is a loss, a gap within the
+// log is compaction, and a partition's first records have no expectation until
+// the group committed one.
 func TestWarnSkipsGap(t *testing.T) {
 	for name, tc := range map[string]struct {
-		logStart int64
-		feed     func(w *worker)
-		want     bool
+		feed func(w *worker)
+		want bool
 	}{
-		"gap below the log start": {logStart: 3, want: true, feed: func(w *worker) {
-			feed(w, 0, 0, "a0")
-			w.admit(fetchAt(0, 3, record(0, 5, "b5")))
+		"commit below the log start": {want: true, feed: func(w *worker) {
+			feed(w, 0, 0, "a0", "a1", "a2")
+			setCommitted(w, 0, 3)
+			w.admit(fetchAt(0, 5, record(0, 5, "b5")))
 		}},
-		"gap within the log": {logStart: 0, want: false, feed: func(w *worker) {
+		"compaction gap within the log": {want: false, feed: func(w *worker) {
 			feed(w, 0, 0, "a0")
+			setCommitted(w, 0, 1)
 			w.admit(fetchAt(0, 0, record(0, 5, "b5")))
 		}},
-		"first records, no commit": {logStart: 3, want: false, feed: func(w *worker) {
+		"first records, no commit": {want: false, feed: func(w *worker) {
 			w.admit(fetchAt(0, 3, record(0, 5, "b5")))
+		}},
+		"empty partition at the log's end": {want: false, feed: func(w *worker) {
+			feed(w, 0, 0, "a0")
+			setCommitted(w, 0, 1)
+			// Retention removed every unread record, so the log is empty with its
+			// start at its end. kgo strips such a partition, and the len check below
+			// keeps a recordless one silent too: the deleted records are not visible.
+			w.admit(fetchAt(0, 10))
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -312,12 +387,57 @@ func TestWarnSkipsGap(t *testing.T) {
 	}
 }
 
+// setCommitted records that the group committed the given offset for the
+// partition's current era, as a successful commit would.
+func setCommitted(w *worker, partition int32, offset int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if p := w.parts[topicPart{"t", partition}]; p != nil {
+		p.committed = offset
+	}
+}
+
 // fetchAt is fetchOf with the partition's log start offset set, as a broker
 // reports it in a Fetch v4 or above response.
 func fetchAt(partition int32, logStart int64, rs ...*kgo.Record) kgo.Fetches {
 	f := fetchOf(partition, rs)
 	f[0].Topics[0].Partitions[0].LogStartOffset = logStart
 	return f
+}
+
+// A member that read a low offset, lost the partition and reacquired it after
+// the group committed through the log's start: nothing was deleted unhandled,
+// so there is no warning. The expectation is the group's committed offset, not
+// the member's stale last record. The old check kept the last record across a
+// rebalance and warned on the gap it left behind.
+func TestNoWarnReassignedExpected(t *testing.T) {
+	var log syncBuf
+	w := engine(t, newGated(), func(c *Config) { c.Logger = slog.New(slog.NewTextHandler(&log, nil)) })
+	assign(w, 0)
+	feed(w, 0, 0, "a0") // the member reads offset 0, then loses the partition
+	revoke(w, 0)
+	assign(w, 0) // reacquired; another member committed through the log's start meanwhile
+	setCommitted(w, 0, 10)
+	// Retention reached 10 and the group committed through 10, so the next
+	// record, 10, sits at the log's start: nothing was deleted unhandled.
+	w.warnSkips(fetchAt(0, 10, record(0, 10, "b10")), nil)
+	assertNoSkipWarn(t, &log)
+}
+
+// Offset 1 was a transaction control marker: kgo filtered it while advancing its
+// cursor, so the member never saw it and the group holds no commit for it. The
+// next user record is at 2 and the log now starts at 2, past the removed marker,
+// so nothing the member could have handled is gone. The old check expected the
+// member's last record + 1 = 1 and warned on the marker; the check now uses the
+// group's committed offset, which holds no expectation here.
+func TestNoWarnControlMarker(t *testing.T) {
+	var log syncBuf
+	w := engine(t, newGated(), func(c *Config) { c.Logger = slog.New(slog.NewTextHandler(&log, nil)) })
+	assign(w, 0)
+	feed(w, 0, 0, "a0") // the member reads offset 0; offset 1 is a filtered marker
+	// The log now starts at 2, past the removed marker at offset 1.
+	w.warnSkips(fetchAt(0, 2, record(0, 2, "b2")), nil)
+	assertNoSkipWarn(t, &log)
 }
 
 // produceOne produces one record, so it lands in a batch of its own.
