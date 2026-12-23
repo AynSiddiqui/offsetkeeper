@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"runtime"
 	"strings"
 	"sync"
@@ -71,14 +72,14 @@ func countsOf(tr *Tracker, k partKey) counts {
 	return tr.counts[k]
 }
 
-// failBrokerReads answers every ListOffsets and OffsetFetch with an empty
-// response, so the tracker's independent reads find no partitions and read
-// as not fresh, while the cluster keeps serving the consumer.
+// failBrokerReads answers every ListOffsets and OffsetFetch with an error,
+// so the tracker's independent reads fail and read as not fresh, while the
+// cluster keeps serving the consumer.
 func failBrokerReads(c *kfake.Cluster) {
 	for _, key := range []int16{int16(kmsg.ListOffsets), int16(kmsg.OffsetFetch)} {
-		c.ControlKey(key, func(r kmsg.Request) (kmsg.Response, error, bool) {
+		c.ControlKey(key, func(kmsg.Request) (kmsg.Response, error, bool) {
 			c.KeepControl()
-			return r.ResponseKind(), nil, true
+			return nil, errors.New("injected read failure"), true
 		})
 	}
 }
@@ -172,7 +173,7 @@ func TestPanicAndGoexitCleanup(t *testing.T) {
 
 // Two live attempts of one record - an old owner's handler and a redelivery
 // - overlapping: each has its own id, both are tracked, and ending one never
-// removes the other's entry. Mutant: keying without the start time fails.
+// removes the other's entry. Mutant: ending one removes the other's entry.
 func TestOverlappingAttempts(t *testing.T) {
 	tr := NewTracker(offsetkeeper.Config{Topics: []string{"t"}})
 	rec := &kgo.Record{Topic: "t", Partition: 0, Offset: 5}
@@ -226,6 +227,48 @@ func TestAttemptIdentityCounter(t *testing.T) {
 	}
 }
 
+// The attempt age is sampled under the mutex: with the lock held, a Snapshot
+// and a begin queue behind it, and the tracked attempt's age never comes out
+// negative. Mutant: sampling the clock before the lock fails.
+func TestAttemptAgeNeverNegative(t *testing.T) {
+	rec := &kgo.Record{Topic: "t", Partition: 0, Offset: 1}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	for i := 0; i < 50; i++ {
+		tr := NewTracker(offsetkeeper.Config{Topics: []string{"t"}})
+		tr.mu.Lock()
+		beginDone := make(chan struct{})
+		es := make(chan time.Duration, 1)
+		go func() {
+			defer close(beginDone)
+			_, _ = tr.begin(rec)
+		}()
+		// Let begin reach the mutex before Snapshot is launched, so begin
+		// queues first and Snapshot's clock sample follows it.
+		for j := 0; j < 4; j++ {
+			runtime.Gosched()
+		}
+		go func() {
+			snap := tr.Snapshot(ctx)
+			age := time.Duration(0) // an unobserved attempt is not a negative age
+			for _, f := range snap {
+				for _, o := range f.open {
+					age = o.age
+				}
+			}
+			es <- age
+		}()
+		for j := 0; j < 8; j++ {
+			runtime.Gosched()
+		}
+		tr.mu.Unlock()
+		<-beginDone
+		if age := <-es; age < 0 {
+			t.Fatalf("attempt age = %s, want >= 0", age)
+		}
+	}
+}
+
 // The bound: three overlapping attempts with MaxOpen 2 - two are tracked,
 // the third is counted as dropped, and every handler still runs. The printed
 // line carries the partition's dropped count. Mutant: an unbounded tracker,
@@ -262,14 +305,15 @@ func TestBoundReached(t *testing.T) {
 	await(t, "the entries to close", func() bool { return openCount(tr) == 0 })
 }
 
-// Reads that fail - injected broker errors, or the caller's ClientOpts
-// overriding the seed to a dead address - read as unknown with no last-good
-// time; the open attempt still shows and no lag is invented. Mutants:
-// reporting a fresh zero, a lag on failure, or ignoring ClientOpts fails.
+// Reads that fail - injected broker errors, or ReadOpts overriding the seed
+// to a dead address - read as unknown with no last-good time; the open
+// attempt still shows and no lag is invented. Mutants: reporting a fresh
+// zero, a lag on failure, or ignoring ReadOpts fails.
 func TestReadsFailUnknown(t *testing.T) {
-	check := func(t *testing.T, cfg offsetkeeper.Config) {
+	check := func(t *testing.T, cfg offsetkeeper.Config, readOpts []kgo.Opt) {
 		t.Helper()
 		tr := NewTracker(cfg)
+		tr.ReadOpts = readOpts
 		hold := make(chan struct{})
 		h := tr.Wrap(func(_ context.Context, _ *kgo.Record) error {
 			<-hold
@@ -300,17 +344,68 @@ func TestReadsFailUnknown(t *testing.T) {
 		topic, _ := names(t)
 		c, brokers := newCluster(t, topic, 1)
 		failBrokerReads(c)
-		check(t, offsetkeeper.Config{Brokers: brokers, Topics: []string{topic}})
+		check(t, offsetkeeper.Config{Brokers: brokers, Topics: []string{topic}}, nil)
 	})
-	t.Run("client-opts", func(t *testing.T) {
+	t.Run("read-opts", func(t *testing.T) {
 		topic, _ := names(t)
 		_, brokers := newCluster(t, topic, 1)
-		check(t, offsetkeeper.Config{
-			Brokers:    brokers,
-			Topics:     []string{topic},
-			ClientOpts: []kgo.Opt{kgo.SeedBrokers("localhost:1")},
-		})
+		check(t, offsetkeeper.Config{Brokers: brokers, Topics: []string{topic}},
+			[]kgo.Opt{kgo.SeedBrokers("localhost:1")})
 	})
+}
+
+// A group that never committed: the checkpoint reads as a fresh none while
+// the end is ahead, and the line says so. Mutant: FetchOffsets instead of
+// FetchOffsetsForTopics reads as unknown(no good read) and prints nothing.
+func TestCheckpointNonePrints(t *testing.T) {
+	topic, group := names(t)
+	_, brokers := newCluster(t, topic, 1)
+	if err := produce(brokers, topic, 0, "a0", "a1"); err != nil {
+		t.Fatal(err)
+	}
+	tr := NewTracker(offsetkeeper.Config{Brokers: brokers, Group: group, Topics: []string{topic}})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	f := tr.Snapshot(ctx)[partKey{topic, 0}]
+	if !f.checkpoint.fresh || f.checkpoint.value != -1 {
+		t.Errorf("checkpoint = %+v, want a fresh none at -1", f.checkpoint)
+	}
+	if !f.end.fresh || f.end.value != 2 {
+		t.Errorf("end = %+v, want a fresh end at 2", f.end)
+	}
+	if f.hasLag {
+		t.Errorf("lag reported with no checkpoint: %d", f.lag)
+	}
+	var out bytes.Buffer
+	printSnapshots(&out, tr.Snapshot(ctx), time.Now())
+	line := out.String()
+	if strings.Count(line, "\n") != 1 || !strings.Contains(line, "checkpoint=none") || !strings.Contains(line, "end=2") {
+		t.Errorf("printed %q, want one line with checkpoint=none and end=2", line)
+	}
+}
+
+// The reads do not depend on the caller's ClientOpts: a group callback there
+// is a valid consumer option and must not disable the snapshot reads, which
+// are built from the brokers and ReadOpts only. Mutant: building the read
+// client from ClientOpts fails.
+func TestReadsIgnoreClientOpts(t *testing.T) {
+	topic, _ := names(t)
+	_, brokers := newCluster(t, topic, 1)
+	if err := produce(brokers, topic, 0, "a0"); err != nil {
+		t.Fatal(err)
+	}
+	tr := NewTracker(offsetkeeper.Config{
+		Brokers:    brokers,
+		Group:      topic + "-group",
+		Topics:     []string{topic},
+		ClientOpts: []kgo.Opt{kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) {})},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	f := tr.Snapshot(ctx)[partKey{topic, 0}]
+	if !f.end.fresh || f.end.value != 1 {
+		t.Errorf("end = %+v, want a fresh read at 1 despite group callbacks in ClientOpts", f.end)
+	}
 }
 
 // The reads go stale: with fresh reads the facts carry the lag; after both
@@ -513,6 +608,34 @@ func TestPartitionCapChurn(t *testing.T) {
 	}
 }
 
+// The distinct-partition cap is shared by counts, reads and open: once the
+// counts are full, a new partition's attempts are refused whole, so no line
+// ever shows the refused partition with dropped=0. Mutant: separate per-map
+// caps track the first attempt and show dropped=0.
+func TestRefusedPartitionNotShownDroppedZero(t *testing.T) {
+	tr := NewTracker(offsetkeeper.Config{Topics: []string{"t"}})
+	tr.MaxOpen = 4
+	h := tr.Hooks(offsetkeeper.Hooks{})
+	for p := int32(0); p < maxPartitions; p++ {
+		h.OnSettled(offsetkeeper.SettleEvent{Topic: "t", Partition: p})
+	}
+	rec := &kgo.Record{Topic: "t", Partition: maxPartitions, Offset: 0}
+	if _, ok := tr.begin(rec); ok {
+		t.Error("begin on the refused partition = tracked, want refused")
+	}
+	if _, ok := tr.begin(rec); ok {
+		t.Error("begin on the refused partition = tracked, want refused")
+	}
+	if got := tr.Dropped(); got != 2 {
+		t.Errorf("Dropped = %d, want 2", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if f, ok := tr.Snapshot(ctx)[partKey{"t", maxPartitions}]; ok && f.counts.dropped == 0 {
+		t.Errorf("refused partition shown with %+v, want it absent or dropped above 0", f)
+	}
+}
+
 // Redaction covers every handler entry point: attributes bound with With and
 // handlers under a group drop err and panic like record attributes do.
 // Mutant: forwarding bound attributes or an unwrapped group leaks the marker.
@@ -528,6 +651,26 @@ func TestRedactionBoundAndGrouped(t *testing.T) {
 	}
 	if !strings.Contains(out, "safe-bound") || !strings.Contains(out, "safe-record") {
 		t.Errorf("the log dropped a safe attribute: %s", out)
+	}
+}
+
+// Groups are redacted at every depth: err and panic members inside a bound
+// group and inside a recorded group drop like top-level ones do. Mutant:
+// redacting only the top level leaks the marker.
+func TestRedactionNestedGroups(t *testing.T) {
+	const marker = "secret-marker-42"
+	var buf bytes.Buffer
+	log := redactingLogger(&buf).With(slog.Group("bound", "err", marker, "safe-bound", "bound"))
+	log = log.With(slog.Group("outer", slog.Group("inner", "panic", marker, "safe-inner", "record")))
+	log.Error("msg", slog.Group("record", "err", marker, "safe-record", "record"))
+	out := buf.String()
+	if strings.Contains(out, marker) {
+		t.Errorf("the log leaked a nested group attribute: %s", out)
+	}
+	for _, safe := range []string{"safe-bound", "safe-inner", "safe-record"} {
+		if !strings.Contains(out, safe) {
+			t.Errorf("the log dropped a safe nested attribute %q: %s", safe, out)
+		}
 	}
 }
 
@@ -617,9 +760,11 @@ func TestQuietControlAndHookComposition(t *testing.T) {
 	t.Cleanup(func() { cancel(); awaitRunNil(t, done) })
 
 	pk := partKey{topic, 0}
+	// The broker checkpoint can become visible before the OnCommit hook
+	// fires, so wait for the hook's own count before asserting it.
 	await(t, "the consumer to keep up", func() bool {
 		f := tr.Snapshot(ctx)[pk]
-		return f.hasLag && f.lag == 0 && len(f.open) == 0
+		return f.hasLag && f.lag == 0 && len(f.open) == 0 && countsOf(tr, pk).committed >= 1
 	})
 	if n := seen.Load(); n != 2 {
 		t.Errorf("caller hook fired %d times, want 2", n)

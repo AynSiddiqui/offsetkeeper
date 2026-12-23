@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -15,8 +16,8 @@ import (
 	"github.com/AynSiddiqui/offsetkeeper/offsetkeeper"
 )
 
-// maxPartitions caps the distinct partitions counts and reads retain; a
-// partition past the cap is refused and counted by Dropped.
+// maxPartitions caps the distinct partitions counts, reads and open attempts
+// share; a partition past the cap is refused whole and counted by Dropped.
 const maxPartitions = 1024
 
 // Tracker wraps an offsetkeeper.Handler and counts hook events so a caller
@@ -29,12 +30,18 @@ type Tracker struct {
 	// Attempts past the bound still run and are counted by Dropped.
 	MaxOpen int
 
+	// ReadOpts apply to the Snapshot read client only. The caller's
+	// ClientOpts stay with the consumer and never reach the reads, so a
+	// group callback there cannot disable them; put the TLS and SASL
+	// options the reads need here.
+	ReadOpts []kgo.Opt
+
 	topics  []string
 	group   string
 	brokers []string
-	opts    []kgo.Opt // the caller's ClientOpts, applied to every read
 
 	mu          sync.Mutex
+	admitted    map[partKey]struct{} // distinct partitions counts, reads and open may record
 	open        map[uint64]attempt
 	nextAttempt uint64 // the next attempt id, incremented under mu
 	dropped     int    // facts the bounds refused to record
@@ -64,17 +71,18 @@ type counts struct {
 	settled, retried, committed, commitFailed, dropped int
 }
 
-// NewTracker returns a tracker for the config's topics and group; the reads
-// use the config's brokers with its ClientOpts, so TLS and SASL apply.
+// NewTracker returns a tracker for the config's topics and group. The reads
+// use the config's brokers with ReadOpts; the config's ClientOpts stay with
+// the consumer and never reach the read client.
 func NewTracker(cfg offsetkeeper.Config) *Tracker {
 	return &Tracker{
-		topics:  slices.Clone(cfg.Topics),
-		group:   cfg.Group,
-		brokers: slices.Clone(cfg.Brokers),
-		opts:    slices.Clone(cfg.ClientOpts),
-		open:    map[uint64]attempt{},
-		counts:  map[partKey]counts{},
-		reads:   map[partKey]readPair{},
+		topics:   slices.Clone(cfg.Topics),
+		group:    cfg.Group,
+		brokers:  slices.Clone(cfg.Brokers),
+		admitted: map[partKey]struct{}{},
+		open:     map[uint64]attempt{},
+		counts:   map[partKey]counts{},
+		reads:    map[partKey]readPair{},
 	}
 }
 
@@ -93,18 +101,23 @@ func (t *Tracker) Wrap(h offsetkeeper.Handler) offsetkeeper.Handler {
 	}
 }
 
-// begin registers one attempt and returns its id. The bound refuses the
-// attempt without tracking it; the id increments under the mutex, so it is
-// unique per attempt whatever the clock reads.
+// begin registers one attempt and returns its id. The shared partition cap
+// or MaxOpen refuses the attempt without tracking it; the id increments
+// under the mutex, so it is unique per attempt whatever the clock reads.
 func (t *Tracker) begin(r *kgo.Record) (uint64, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	k := partKey{r.Topic, r.Partition}
+	if !t.admit(k) {
+		t.countDropped(k)
+		return 0, false
+	}
 	max := t.MaxOpen
 	if max <= 0 {
 		max = 1024
 	}
 	if len(t.open) >= max {
-		t.countDropped(partKey{r.Topic, r.Partition})
+		t.countDropped(k)
 		return 0, false
 	}
 	t.nextAttempt++
@@ -118,21 +131,35 @@ func (t *Tracker) end(id uint64) {
 	t.mu.Unlock()
 }
 
-// countDropped records one fact a bound refused: the total always, and the
-// partition's own count when that partition fits in counts. The mutex is
-// held.
-func (t *Tracker) countDropped(k partKey) {
-	t.dropped++
-	c, ok := t.counts[k]
-	c.dropped++
-	if ok || len(t.counts) < maxPartitions {
-		t.counts[k] = c
+// admit records k as a distinct partition under maxPartitions and reports
+// whether the partition may be recorded at all. The mutex is held.
+func (t *Tracker) admit(k partKey) bool {
+	if _, ok := t.admitted[k]; ok {
+		return true
 	}
+	if len(t.admitted) >= maxPartitions {
+		return false
+	}
+	t.admitted[k] = struct{}{}
+	return true
 }
 
-// Dropped reports how many facts the bounds refused to record: handler
-// attempts past MaxOpen and partitions past maxPartitions. Attempt drops
-// also count per partition in the facts' dropped.
+// countDropped records one fact a bound refused: the total always, and the
+// partition's own count when that partition is admitted. The mutex is held.
+func (t *Tracker) countDropped(k partKey) {
+	t.dropped++
+	if _, ok := t.admitted[k]; !ok {
+		return
+	}
+	c := t.counts[k]
+	c.dropped++
+	t.counts[k] = c
+}
+
+// Dropped reports how many facts the bounds refused to record: hook events,
+// reads and open attempts for partitions past maxPartitions, and attempts
+// past MaxOpen. An attempt drop on an admitted partition also counts in the
+// facts' dropped.
 func (t *Tracker) Dropped() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -176,7 +203,7 @@ func (t *Tracker) bump(topic string, partition int32, f func(*counts)) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	k := partKey{topic, partition}
-	if _, ok := t.counts[k]; !ok && len(t.counts) >= maxPartitions {
+	if !t.admit(k) {
 		t.countDropped(k)
 		return
 	}
@@ -215,44 +242,45 @@ type readPair struct{ end, checkpoint readFact }
 
 const snapshotTimeout = 5 * time.Second
 
-// Snapshot reads the end offsets and the group's checkpoints with its own
-// 5s timeout and a client built from the config's brokers and ClientOpts,
-// and returns one facts per partition with a known fact: hook counts, read
-// history or an open attempt. Hook-only partitions are included even when
-// no read ever succeeded for them. The mutex is held only to copy state and
-// record last-good times; no output happens under it.
+// Snapshot reads the end offsets and the group's checkpoints with a client
+// built from the config's brokers and ReadOpts, each read under its own 5s
+// timeout, and returns one facts per partition with a known fact: hook
+// counts, read history or an open attempt. Hook-only partitions are included
+// even when no read ever succeeded for them. The mutex is held only to copy
+// state, sample the clock and record last-good times; no output happens
+// under it.
 func (t *Tracker) Snapshot(ctx context.Context) map[partKey]facts {
-	ctx, cancel := context.WithTimeout(ctx, snapshotTimeout)
-	defer cancel()
 	// A client we cannot build reads as no read at all; the error is not
 	// stored or returned: it can name the caller's TLS and SASL settings.
 	var ends, cks map[partKey]int64
-	if cl, err := kgo.NewClient(append([]kgo.Opt{kgo.SeedBrokers(t.brokers...)}, t.opts...)...); err == nil {
+	if cl, err := kgo.NewClient(append([]kgo.Opt{kgo.SeedBrokers(t.brokers...)}, t.ReadOpts...)...); err == nil {
 		defer cl.Close()
 		ends, cks = readBroker(ctx, cl, t.group, t.topics)
 	}
 
-	now := time.Now()
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	// Sample the clock under the mutex: an attempt begun before this point
+	// then never ages a negative amount.
+	now := time.Now()
 	// Store only last-good values; a partition's presence in ends/cks is
 	// this round's freshness, so a failed or missing read keeps the last.
-	// A partition past the cap is refused and counted.
+	// A partition past the shared cap is refused and counted.
 	for pk, v := range ends {
-		rp, ok := t.reads[pk]
-		if !ok && len(t.reads) >= maxPartitions {
+		if !t.admit(pk) {
 			t.countDropped(pk)
 			continue
 		}
+		rp := t.reads[pk]
 		rp.end = readFact{value: v, last: now}
 		t.reads[pk] = rp
 	}
 	for pk, v := range cks {
-		rp, ok := t.reads[pk]
-		if !ok && len(t.reads) >= maxPartitions {
+		if !t.admit(pk) {
 			t.countDropped(pk)
 			continue
 		}
+		rp := t.reads[pk]
 		rp.checkpoint = readFact{value: v, last: now}
 		t.reads[pk] = rp
 	}
@@ -282,12 +310,16 @@ func (t *Tracker) Snapshot(ctx context.Context) map[partKey]facts {
 
 // readBroker reads the end offsets and the group's checkpoints with one
 // client independent of the consumer: a snapshot must keep working while the
-// consumer is stuck. A partition is present only when its read succeeded; a
-// failed call, a missing partition or an error all leave it out, so it reads
-// as not fresh and ages its last good value.
+// consumer is stuck. Each read carries its own timeout, so a hung end-offset
+// read does not fail the checkpoint read. FetchOffsetsForTopics answers every
+// partition of the topics, with -1 where the group never committed. A
+// partition is present only when its read succeeded; a failed call, a missing
+// partition or an error all leave it out, so it reads as not fresh and ages
+// its last good value.
 func readBroker(ctx context.Context, cl *kgo.Client, group string, topics []string) (ends, cks map[partKey]int64) {
 	adm := kadm.NewClient(cl)
-	if resp, err := adm.ListEndOffsets(ctx, topics...); err == nil {
+	ctxEnds, cancelEnds := context.WithTimeout(ctx, snapshotTimeout)
+	if resp, err := adm.ListEndOffsets(ctxEnds, topics...); err == nil {
 		ends = make(map[partKey]int64, len(resp))
 		for t, ps := range resp {
 			for p, o := range ps {
@@ -297,7 +329,9 @@ func readBroker(ctx context.Context, cl *kgo.Client, group string, topics []stri
 			}
 		}
 	}
-	if resp, err := adm.FetchOffsets(ctx, group); err == nil {
+	cancelEnds()
+	ctxCks, cancelCks := context.WithTimeout(ctx, snapshotTimeout)
+	if resp, err := adm.FetchOffsetsForTopics(ctxCks, group, topics...); err == nil {
 		cks = make(map[partKey]int64)
 		for _, t := range topics {
 			for p, o := range resp[t] {
@@ -307,8 +341,14 @@ func readBroker(ctx context.Context, cl *kgo.Client, group string, topics []stri
 			}
 		}
 	}
+	cancelCks()
 	return
 }
+
+// maxOpenPrinted caps the open attempts one line shows; the rest are counted
+// as "+N more". A partition can hold up to MaxOpen (1024) attempts, and one
+// line should stay readable.
+const maxOpenPrinted = 8
 
 // formatFacts renders one partition's facts as one line: no cause, no
 // promise, no key, value or error text. committed is a count of commit
@@ -317,9 +357,15 @@ func readBroker(ctx context.Context, cl *kgo.Client, group string, topics []stri
 func formatFacts(now time.Time, pk partKey, f facts) string {
 	open := "none"
 	if len(f.open) > 0 {
-		parts := make([]string, len(f.open))
-		for i, o := range f.open {
-			parts[i] = fmt.Sprintf("offset %d age %s", o.offset, o.age.Round(time.Millisecond))
+		shown := slices.Clone(f.open)
+		slices.SortFunc(shown, func(a, b openFact) int { return cmp.Compare(a.offset, b.offset) })
+		n := min(len(shown), maxOpenPrinted)
+		parts := make([]string, 0, n+1)
+		for _, o := range shown[:n] {
+			parts = append(parts, fmt.Sprintf("offset %d age %s", o.offset, o.age.Round(time.Millisecond)))
+		}
+		if more := len(shown) - n; more > 0 {
+			parts = append(parts, fmt.Sprintf("+%d more", more))
 		}
 		open = strings.Join(parts, ",")
 	}

@@ -1,7 +1,7 @@
 // Command stall shows what a stalled offsetkeeper commit looks like from
 // outside the library: a tracker around the handler, counters composed with
 // the caller's hooks, and a Snapshot that reads the broker end offsets and
-// the group checkpoints with the caller's kgo options. It prints facts,
+// the group checkpoints with its own read client. It prints facts,
 // never causes and never promises about redelivery; the stall table in
 // README.md maps each symptom to its facts. Record keys, values, error text
 // and panic values never reach a line: the library gets a logger that drops
@@ -10,12 +10,15 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kfake"
@@ -47,16 +50,22 @@ func failureLine(_ error) string {
 // redactHandler drops the err and panic attributes before they reach the
 // underlying handler: the library logs handler errors and recovered panic
 // values there, and both can carry record data. Everything else passes, at
-// every entry point: records, attributes bound with With and groups.
+// every entry point and every depth: records, attributes bound with With,
+// and groups nested in either.
 type redactHandler struct{ slog.Handler }
 
-// keepAttrs drops the err and panic attributes; both can carry record data.
+// keepAttrs drops the err and panic attributes, recursing into group values;
+// both can carry record data.
 func keepAttrs(attrs []slog.Attr) []slog.Attr {
 	var keep []slog.Attr
 	for _, a := range attrs {
-		if a.Key != "err" && a.Key != "panic" {
-			keep = append(keep, a)
+		if a.Key == "err" || a.Key == "panic" {
+			continue
 		}
+		if a.Value.Kind() == slog.KindGroup {
+			a.Value = slog.GroupValue(keepAttrs(a.Value.Group())...)
+		}
+		keep = append(keep, a)
 	}
 	return keep
 }
@@ -137,13 +146,24 @@ func demo(ctx context.Context, out io.Writer) error {
 	return nil
 }
 
-// printSnapshots writes one line per partition with a relevant fact: an
-// open attempt, a failed commit, facts the bounds refused, a read that aged
-// past its last good read, or a checkpoint behind the end. A partition
+// printSnapshots writes one line per partition with a relevant fact, in
+// topic then partition order: an open attempt, a failed commit, facts the
+// bounds refused, a read that aged past its last good read, a checkpoint of
+// none with the end ahead, or a checkpoint behind the end. A partition
 // without one prints nothing: absence of events is not a stall.
 func printSnapshots(out io.Writer, snap map[partKey]facts, now time.Time) {
-	for pk, f := range snap {
-		if relevant(f) {
+	keys := make([]partKey, 0, len(snap))
+	for pk := range snap {
+		keys = append(keys, pk)
+	}
+	slices.SortFunc(keys, func(a, b partKey) int {
+		if c := strings.Compare(a.topic, b.topic); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.partition, b.partition)
+	})
+	for _, pk := range keys {
+		if f := snap[pk]; relevant(f) {
 			fmt.Fprintln(out, formatFacts(now, pk, f))
 		}
 	}
@@ -152,7 +172,10 @@ func printSnapshots(out io.Writer, snap map[partKey]facts, now time.Time) {
 // relevant reports whether a partition's facts name something to look at.
 func relevant(f facts) bool {
 	return len(f.open) > 0 || f.counts.commitFailed > 0 || f.counts.dropped > 0 ||
-		agedRead(f.end) || agedRead(f.checkpoint) || (f.hasLag && f.lag > 0)
+		agedRead(f.end) || agedRead(f.checkpoint) || (f.hasLag && f.lag > 0) ||
+		// A fresh checkpoint of none with the end ahead: records exist that
+		// the group has never committed to.
+		(f.checkpoint.fresh && f.checkpoint.value < 0 && f.end.fresh && f.end.value > 0)
 }
 
 // agedRead reports a read that was good before and is not fresh now.
