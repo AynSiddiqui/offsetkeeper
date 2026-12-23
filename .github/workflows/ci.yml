@@ -26,6 +26,15 @@ jobs:
       - if: matrix.go == '1.27.x'
         run: go vet ./... && go test -race -count=1 ./...
         working-directory: examples/otel
+      - if: matrix.go == '1.27.x'
+        working-directory: examples/stall
+        run: |
+          # The pinned go.mod must stay tidy on its own before the replace.
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+          go mod edit -replace github.com/AynSiddiqui/offsetkeeper=../..
+          go vet ./...
+          go test -race -count=1 ./...
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -82,6 +82,7 @@ Runnable programs in [examples/](examples/), each with sample output:
 - [slow-key](examples/slow-key/): one slow key with `ByPartition` and `ByKey` (no Docker).
 - [poison-pill](examples/poison-pill/): bad JSON to the DLQ, `dlq list`, fix, `dlq replay` (Docker).
 - [otel](examples/otel/): OpenTelemetry spans and metrics from `Config.Hooks` (no Docker, separate module).
+- [stall](examples/stall/): see a stalled commit from outside the library: a tracker, counters and snapshots over `Config.Hooks` (no Docker, separate module).
 
 ## When to use it, when not to
 
