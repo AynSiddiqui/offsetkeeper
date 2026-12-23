@@ -17,7 +17,17 @@ cluster, Apache Kafka and Redpanda.
    concurrently, and where the consumer streams (see "Streaming") a held
    record blocks only its own partition: later polls of other partitions are
    fetched and handled while it runs, and its own later records wait for its
-   handler. There is no order across partitions.
+   handler. Three exceptions qualify that. A held record also holds a
+   `MaxConcurrency` slot and its partition's window entries: with a single
+   slot it holds the only one and blocks every partition (guarantee 10), and
+   a full window pauses only that partition's fetch (guarantee 15). Across an
+   ownership era the wait is bounded (guarantee 9): after a revoke or a loss,
+   a reassigned partition's records start when the earlier handlers have
+   returned or `DrainTimeout` has passed, and an abandoned handler may overlap
+   its successor, this member's reassignment included. And on the batch paths
+   (an eager or server-side balancer, a partition callback of yours, or
+   options replayed from another `Run`'s client) a held record holds the whole
+   poll batch (guarantees 4 to 6). There is no order across partitions.
    With `Ordering: ByKey`, guarantee 9 replaces this one.
    Proof: `TestPartitionOrder`, `TestBatchSplitFetchSamePartition`,
    `TestStreamCrossPollProgress`, `TestStreamingPartitionSerial` (internal).
@@ -164,7 +174,8 @@ cluster, Apache Kafka and Redpanda.
    `DrainTimeout` has passed since that loss; past it they are abandoned and may
    overlap. It does not hold across members while two own the partition. Proof:
    `TestNewEraWaitsForOldEra`, `TestRevokeOfWaitingEraKeepsChain`,
-   `TestLostOfWaitingEraKeepsChain`, `TestLostAssignLostAssignOneStuck`.
+   `TestLostOfWaitingEraKeepsChain`, `TestLostAssignLostAssignOneStuck`,
+   `TestRevokeHandoffLateResult`, `TestLostOwnershipHandoff`.
 10. **Concurrency bound.** At most `MaxConcurrency` Handler calls
     run at once in the whole `Run`, with either ordering. Only the Handler call
     holds a slot: a record waiting out a retry backoff, the failure log lines
@@ -197,10 +208,14 @@ cluster, Apache Kafka and Redpanda.
     received are those of the current ownership of the partition.
 13. **Errors.** A record that cannot be settled (no `DLQTopic`, DLQ
     produce failed, `runtime.Goexit`) stops `Run`: with `ByKey` or where the
-    consumer streams the other lanes are cancelled,
-    every partition's settled prefix is committed first, and `Run` returns the
-    error naming topic, partition and offset. On the batch paths the current
-    batch finishes first.
+    consumer streams the other lanes are cancelled, and every partition's
+    settled prefix is committed first, best effort under the ownership and
+    deadline rules of guarantee 18 — a final commit the broker refuses because
+    ownership moved is logged and its records are handled again, and a handler
+    still running when `DrainTimeout` ends is abandoned and its record
+    redelivered — then `Run` returns the error naming topic, partition and
+    offset. On the batch paths the current batch finishes first and the
+    settled prefixes are committed.
     Proof: `TestKeyFailureNoDLQStopsRun`, `TestKeyGoexitStopsRun`. Where the consumer
     streams, the stop drains as in guarantee 18. A failure reported after its
     handler was abandoned or its partition lost is logged and does not stop
@@ -214,8 +229,9 @@ cluster, Apache Kafka and Redpanda.
     hook must return normally: `runtime.Goexit` stops `Run` as in a handler (from
     `OnCommit` on the batch paths the goroutine that called `Run` exits). No hook
     starts after `Run` returns. `Run` releases the locks that handling and
-    committing a record take before it calls a hook. Where `ByKey` streams one
-    barrier stays: a revoke and a shutdown take turns, a revoke's `OnCommit` and
+    committing a record take before it calls a hook. Where the consumer
+    streams, one barrier stays: a revoke and a shutdown take turns, a revoke's
+    `OnCommit` and
     `OnDrain` and a shutdown's `OnCommit` run inside that turn, and franz-go lets
     no poll return and does not rejoin until the revoke callback returns. A hook
     must not wait for the `Run` that fired it, nor close, or leave the group

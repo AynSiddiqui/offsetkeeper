@@ -444,6 +444,83 @@ func TestBatchSlotBound(t *testing.T) {
 	}
 }
 
+// TestStreamDefaultSlotCapPublicRun: the default MaxConcurrency bounds handler
+// calls through public Run with more than 64 partitions: nothing sets the cap,
+// the peak reaches the default 64 and never passes it, and the partitions
+// beyond the cap make progress once handlers return.
+func TestStreamDefaultSlotCapPublicRun(t *testing.T) {
+	const (
+		parts = 66
+		cap   = 64 // the default; nothing here sets it
+	)
+	brokers := testenv.Brokers(t)
+	topic := testenv.Topic(t, brokers, parts)
+	rs := make([]*kgo.Record, parts)
+	for p := range parts {
+		rs[p] = &kgo.Record{Topic: topic, Partition: int32(p), Key: []byte("k"), Value: fmt.Appendf(nil, "v%d", p)}
+	}
+	testenv.Produce(t, brokers, rs...)
+	for _, o := range []Ordering{ByPartition, ByKey} {
+		t.Run(orderingName(o), func(t *testing.T) {
+			var mu sync.Mutex
+			active, peak, over := 0, 0, 0
+			release := make(chan struct{})
+			cfg := streamConfig(brokers, topic, testenv.Group(t))
+			cfg.Ordering = o // MaxConcurrency stays 0: the default cap
+			cfg.Handler = func(ctx context.Context, r *kgo.Record) error {
+				mu.Lock()
+				active++
+				peak = max(peak, active)
+				if active > cap {
+					over++
+				}
+				mu.Unlock()
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				mu.Lock()
+				active--
+				mu.Unlock()
+				return nil
+			}
+			stop := run(t, cfg)
+			testenv.Eventually(t, 30*time.Second, func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return peak >= cap
+			}, "64 handlers in flight")
+			close(release)
+			// Every partition, including the two that waited out the cap, commits
+			// while Run is still going: a cancel starts no new record.
+			testenv.Eventually(t, 30*time.Second, func() bool {
+				got := testenv.Committed(t, brokers, cfg.Group, topic)
+				if len(got) != parts {
+					return false
+				}
+				for _, n := range got {
+					if n != 1 {
+						return false
+					}
+				}
+				return true
+			}, "all 66 partitions committed")
+			if err := stop(); err != nil {
+				t.Fatalf("Run = %v, want nil", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if over != 0 {
+				t.Errorf("%d handler runs started past the default cap of %d", over, cap)
+			}
+			if peak != cap {
+				t.Errorf("peak %d handlers at once, want the default cap %d", peak, cap)
+			}
+		})
+	}
+}
+
 // TestStreamRetryBlocksOwnPartitionOnly: a retrying record holds back only its
 // own partition. With one slot, its successor cannot start while it backs off
 // or waits for the slot the other partition holds, and that partition progresses.

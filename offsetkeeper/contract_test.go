@@ -864,49 +864,59 @@ func TestHandlerGoexitStopsRun(t *testing.T) {
 // One partition fails while the other blocks: Run's error exit commits each
 // partition's settled prefix and nothing past an unsettled record.
 func TestErrorExitCommitsOtherPartitions(t *testing.T) {
-	const per = 5 // records per partition per round; the third fails or blocks
-	e, ctx := harness.NewEnv(t, 2), harness.Ctx(t)
-	e.Produce(t, "r", per)
-	gate := harness.NewGate(2)
-	var committed, stopped [2]atomic.Int64 // last OnCommit; offset that failed or blocked
-	blocked := make(chan struct{})
-	cfg := e.Cfg(func(ctx context.Context, rec *kgo.Record) error {
-		p := rec.Partition
-		if rec.Offset%per != 2 {
-			return nil
-		}
-		// The two records before this one must be in this batch, uncommitted:
-		// only then does the error exit have a prefix to commit.
-		if committed[p].Load() > rec.Offset-2 {
-			gate.Miss()
-			return nil
-		}
-		if !gate.Join(ctx, p) {
-			return nil
-		}
-		stopped[p].Store(rec.Offset)
-		if p == 0 {
-			select {
-			case <-blocked:
-			case <-ctx.Done():
+	for name, fallback := range map[string]bool{"batch": true, "streaming": false} {
+		t.Run(name, func(t *testing.T) {
+			if !fallback && testenv.ConsumerProtocol() {
+				t.Skip("KIP-848 runs the batch path (ServerSideBalancer); streaming is not eligible")
 			}
-			return harness.ErrBoom
-		}
-		close(blocked)
-		<-ctx.Done() // unsettled until the failure cancels the batch
-		return ctx.Err()
-	})
-	cfg.Hooks.OnCommit = func(ev offsetkeeper.CommitEvent) { committed[ev.Partition].Store(ev.Offset) }
-	r := harness.Start(t, ctx, cfg)
-	gate.Await(t, r, e, "r", per, 2)
-	if err := r.Wait(t, harness.WaitFor); !errors.Is(err, harness.ErrBoom) {
-		t.Fatalf("Run returned %v, want the handler error", err)
-	}
-	got := e.Committed(t)
-	for p := range int32(2) {
-		if want := stopped[p].Load(); got[p] != want {
-			t.Errorf("partition %d committed %d, want %d (settled prefix, not the unsettled record)", p, got[p], want)
-		}
+			const per = 5 // records per partition per round; the third fails or blocks
+			e, ctx := harness.NewEnv(t, 2), harness.Ctx(t)
+			e.Produce(t, "r", per)
+			gate := harness.NewGate(2)
+			var committed, stopped [2]atomic.Int64 // last OnCommit; offset that failed or blocked
+			blocked := make(chan struct{})
+			cfg := e.Cfg(func(ctx context.Context, rec *kgo.Record) error {
+				p := rec.Partition
+				if rec.Offset%per != 2 {
+					return nil
+				}
+				// The two records before this one must be in this batch, uncommitted:
+				// only then does the error exit have a prefix to commit.
+				if committed[p].Load() > rec.Offset-2 {
+					gate.Miss()
+					return nil
+				}
+				if !gate.Join(ctx, p) {
+					return nil
+				}
+				stopped[p].Store(rec.Offset)
+				if p == 0 {
+					select {
+					case <-blocked:
+					case <-ctx.Done():
+					}
+					return harness.ErrBoom
+				}
+				close(blocked)
+				<-ctx.Done() // unsettled until the failure cancels the batch
+				return ctx.Err()
+			})
+			cfg.Hooks.OnCommit = func(ev offsetkeeper.CommitEvent) { committed[ev.Partition].Store(ev.Offset) }
+			if fallback {
+				cfg.ClientOpts = append(cfg.ClientOpts, kgo.OnPartitionsRevoked(func(context.Context, *kgo.Client, map[string][]int32) {}))
+			}
+			r := harness.Start(t, ctx, cfg)
+			gate.Await(t, r, e, "r", per, 2)
+			if err := r.Wait(t, harness.WaitFor); !errors.Is(err, harness.ErrBoom) {
+				t.Fatalf("Run returned %v, want the handler error", err)
+			}
+			got := e.Committed(t)
+			for p := range int32(2) {
+				if want := stopped[p].Load(); got[p] != want {
+					t.Errorf("partition %d committed %d, want %d (settled prefix, not the unsettled record)", p, got[p], want)
+				}
+			}
+		})
 	}
 }
 

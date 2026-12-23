@@ -736,8 +736,10 @@ func TestBatchResetStopsRun(t *testing.T) {
 		ordering Ordering
 		opts     []kgo.Opt
 	}{
-		"ByPartition": {ordering: ByPartition},
-		"ByKey batch": {ordering: ByKey, opts: []kgo.Opt{kgo.Balancers(kgo.RangeBalancer())}},
+		"ByPartition streaming": {ordering: ByPartition},
+		"ByPartition batch":     {ordering: ByPartition, opts: []kgo.Opt{noopRevoked()}},
+		"ByKey streaming":       {ordering: ByKey},
+		"ByKey batch":           {ordering: ByKey, opts: []kgo.Opt{kgo.Balancers(kgo.RangeBalancer())}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			handled, err := resetRun(t, tc.ordering, tc.opts...)
@@ -1054,10 +1056,14 @@ func startErr(t *testing.T, cfg Config, w *wire, handled *atomic.Int64) error {
 }
 
 func TestOffsetCommitV0CapRejected(t *testing.T) {
-	paths := map[string]func(*Config){
-		"ByPartition": func(c *Config) { c.Ordering = ByPartition },
-		"ByKey batch": func(c *Config) { c.ClientOpts = append(c.ClientOpts, kgo.Balancers(kgo.RangeBalancer())) },
-		"streaming":   func(*Config) {},
+	paths := map[string]struct {
+		ordering Ordering
+		opts     []kgo.Opt
+	}{
+		"ByPartition streaming": {ordering: ByPartition},
+		"ByPartition batch":     {ordering: ByPartition, opts: []kgo.Opt{noopRevoked()}},
+		"ByKey streaming":       {ordering: ByKey},
+		"ByKey batch":           {ordering: ByKey, opts: []kgo.Opt{kgo.Balancers(kgo.RangeBalancer())}},
 	}
 	for pname, path := range paths {
 		for cname, cap := range map[string]int16{"capped at v0": 0, "key omitted": -1} {
@@ -1067,12 +1073,10 @@ func TestOffsetCommitV0CapRejected(t *testing.T) {
 				testenv.Produce(t, brokers, records(topic, 2)...)
 				var handled atomic.Int64
 				var w wire
-				cfg := streamConfig(brokers, topic, testenv.Group(t), kgo.WithHooks(&w), kgo.MaxVersions(capped(cap)))
+				opts := append([]kgo.Opt{kgo.WithHooks(&w), kgo.MaxVersions(capped(cap))}, path.opts...)
+				cfg := streamConfig(brokers, topic, testenv.Group(t), opts...)
+				cfg.Ordering = path.ordering
 				cfg.Handler = func(context.Context, *kgo.Record) error { handled.Add(1); return nil }
-				path(&cfg)
-				if pname == "ByPartition" {
-					cfg.Ordering = ByPartition
-				}
 				err := startErr(t, cfg, &w, &handled)
 				if err == nil || !strings.Contains(err.Error(), "OffsetCommit") || !strings.Contains(err.Error(), "kgo.MaxVersions") {
 					t.Errorf("Run = %v, want a start error naming OffsetCommit and kgo.MaxVersions", err)
@@ -1147,17 +1151,26 @@ func TestOffsetCommitMinVersions(t *testing.T) {
 	}
 }
 
-// A broker that offers OffsetCommit only at v0 gets no write.
+// A broker that offers OffsetCommit only at v0 gets no write, on every path.
 func TestOffsetCommitBrokerFloor(t *testing.T) {
-	for name, ordering := range map[string]Ordering{"ByPartition": ByPartition, "streaming": ByKey} {
+	for name, tc := range map[string]struct {
+		ordering Ordering
+		opts     []kgo.Opt
+	}{
+		"ByPartition streaming": {ordering: ByPartition},
+		"ByPartition batch":     {ordering: ByPartition, opts: []kgo.Opt{noopRevoked()}},
+		"ByKey streaming":       {ordering: ByKey},
+		"ByKey batch":           {ordering: ByKey, opts: []kgo.Opt{kgo.Balancers(kgo.RangeBalancer())}},
+	} {
 		t.Run(name, func(t *testing.T) {
 			c := kfakeOnly(t, kfake.MaxVersions(capped(0)))
 			brokers := c.ListenAddrs()
 			topic := testenv.Topic(t, brokers, 1)
 			testenv.Produce(t, brokers, records(topic, 2)...)
 			var w wire
-			cfg := streamConfig(brokers, topic, testenv.Group(t), kgo.WithHooks(&w))
-			cfg.Ordering = ordering
+			opts := append([]kgo.Opt{kgo.WithHooks(&w)}, tc.opts...)
+			cfg := streamConfig(brokers, topic, testenv.Group(t), opts...)
+			cfg.Ordering = tc.ordering
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			err := Run(ctx, cfg)
