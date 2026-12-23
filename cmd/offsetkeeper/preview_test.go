@@ -239,6 +239,23 @@ func (c *cancelRowWriter) Write(b []byte) (int, error) {
 	return c.w.Write(b)
 }
 
+// cancelAdvisoryWriter cancels ctx when it writes the first unset-checkpoint
+// advisory line: the next advisory line must then not print over the dead
+// context.
+type cancelAdvisoryWriter struct {
+	w      io.Writer
+	cancel context.CancelFunc
+	seen   bool
+}
+
+func (c *cancelAdvisoryWriter) Write(b []byte) (int, error) {
+	if !c.seen && bytes.Contains(b, []byte("no checkpoint was reported")) {
+		c.seen = true
+		c.cancel()
+	}
+	return c.w.Write(b)
+}
+
 // slowWriter holds its first write open past the preview's derived deadline:
 // the deadline expires while the ranges print, and the success marker must
 // then stay unprinted. The timer injects the delay; nothing waits on it.
@@ -255,8 +272,11 @@ func (s *slowWriter) Write(b []byte) (int, error) {
 
 // TestPreviewSwallowedDryRun proves a swallowed -dry-run exits 2 before any
 // connection: Go's flag package accepts -dry-run as the value of any string
-// flag, so -topic -dry-run -topic dlq would otherwise run a live replay.
-// -topic=-dry-run, which names a topic literally, must still replay.
+// flag, so -topic -dry-run -topic dlq would otherwise run a live replay, even
+// when a later -dry-run sets the flag. Every argument spelling the flag must
+// be accounted for: more spellings than the flag itself took means one was
+// swallowed. dlq list has no -dry-run flag, so any spelling there is refused
+// too. -topic=-dry-run, which names a topic literally, must still work.
 func TestPreviewSwallowedDryRun(t *testing.T) {
 	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(3, "dlq", "src", "-dry-run"))
 	if err != nil {
@@ -279,6 +299,9 @@ func TestPreviewSwallowedDryRun(t *testing.T) {
 		{"swallowed by -sasl-user", []string{"-brokers", brokers, "-topic", "dlq", "-sasl-user", "-dry-run"}},
 		{"single record", []string{"-brokers", brokers, "-topic", "-dry-run", "-partition", "0", "-offset", "5", "-topic", "dlq"}},
 		{"after -- terminator", []string{"-brokers", brokers, "-topic", "dlq", "--", "-dry-run"}},
+		{"swallowed then genuine", []string{"-brokers", brokers, "-topic", "-dry-run", "-topic", "dlq", "-dry-run"}},
+		{"swallowed =false then genuine", []string{"-brokers", brokers, "-topic", "--dry-run=false", "-topic", "dlq", "-dry-run"}},
+		{"genuine then swallowed", []string{"-brokers", brokers, "-dry-run", "-topic", "-dry-run", "-topic", "dlq"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -309,12 +332,37 @@ func TestPreviewSwallowedDryRun(t *testing.T) {
 			t.Errorf("stdout = %q, want a replay result", got)
 		}
 	})
+
+	t.Run("list refuses a swallowed spelling", func(t *testing.T) {
+		log.reset()
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "list", "-brokers", brokers, "-topic", "-dry-run", "-topic", "dlq"}
+		if code := run(ctx, args, &stdout, &stderr); code != 2 {
+			t.Fatalf("run(%v) = %d, want 2; stderr: %s", args, code, stderr.String())
+		}
+		if n := len(log.snapshot()); n != 0 {
+			t.Errorf("swallowed -dry-run in list observed %d requests, want 0 before any connection", n)
+		}
+	})
+
+	t.Run("list keeps -topic=-dry-run literal", func(t *testing.T) {
+		log.reset()
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "list", "-brokers", brokers, "-topic=-dry-run"}
+		if code := run(ctx, args, &stdout, &stderr); code != 0 {
+			t.Fatalf("run(%v) = %d, want 0; stderr: %s", args, code, stderr.String())
+		}
+	})
 }
 
 // TestPreviewUnsetCheckpointWarns proves a preview says in words that a
-// partition with no saved checkpoint is replayed from its retained start:
-// the status column alone is too easy to miss. With a checkpoint the line
-// must not print.
+// partition for which no checkpoint was reported is replayed from its retained
+// start: the status column alone is too easy to miss. With any checkpoint the
+// line must not print.
 func TestPreviewUnsetCheckpointWarns(t *testing.T) {
 	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(2, "dlq", "src"))
 	if err != nil {
@@ -324,7 +372,7 @@ func TestPreviewUnsetCheckpointWarns(t *testing.T) {
 	brokers := strings.Join(cluster.ListenAddrs(), ",")
 	seedReplayRecords(t, cluster.ListenAddrs(), "dlq", "src", 0, 2)
 
-	const want = "ADVISORY: partition 0 has no saved checkpoint: a bulk replay publishes every retained record there"
+	const want = "ADVISORY: partition 0: no checkpoint was reported; a bulk replay starts at the retained start and may republish all retained visible records"
 	args := []string{"dlq", "replay", "-brokers", brokers, "-topic", "dlq", "-dry-run"}
 	ctx, cancel := previewCtx(t)
 	defer cancel()
@@ -336,8 +384,20 @@ func TestPreviewUnsetCheckpointWarns(t *testing.T) {
 		t.Errorf("stdout lacks the unset-checkpoint line %q:\n%s", want, stdout.String())
 	}
 	// Partition 1 retains nothing: the line must stay quiet for it.
-	if strings.Contains(stdout.String(), "partition 1 has no saved checkpoint") {
+	if strings.Contains(stdout.String(), "partition 1: no checkpoint was reported") {
 		t.Errorf("stdout prints the unset-checkpoint line for an empty partition:\n%s", stdout.String())
+	}
+
+	// An interior checkpoint: the replay resumes inside the range and
+	// republishes nothing from the retained start: no line.
+	commitDLQ(t, cluster.ListenAddrs(), "offsetkeeper-replay.dlq", "dlq", 0, 1)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(ctx, args, &stdout, &stderr); code != 0 {
+		t.Fatalf("run(%v) = %d, want 0; stderr: %s", args, code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "no checkpoint was reported") {
+		t.Errorf("stdout prints the unset-checkpoint line with an interior checkpoint:\n%s", stdout.String())
 	}
 
 	// With a saved checkpoint the replay resumes there: no unset line.
@@ -347,7 +407,7 @@ func TestPreviewUnsetCheckpointWarns(t *testing.T) {
 	if code := run(ctx, args, &stdout, &stderr); code != 0 {
 		t.Fatalf("run(%v) = %d, want 0; stderr: %s", args, code, stderr.String())
 	}
-	if strings.Contains(stdout.String(), "no saved checkpoint") {
+	if strings.Contains(stdout.String(), "no checkpoint was reported") {
 		t.Errorf("stdout prints the unset-checkpoint line with a checkpoint:\n%s", stdout.String())
 	}
 }
@@ -1241,6 +1301,38 @@ func TestPreviewIncomplete(t *testing.T) {
 		out := stdout.String()
 		if got := recordRowOffsets(t, out); len(got) != 1 {
 			t.Errorf("cancellation on the first row printed %d record rows, want the scan to stop at the next one:\n%s", len(got), out)
+		}
+		if !strings.Contains(out, "result incomplete: cancelled") {
+			t.Errorf("stdout does not report cancellation:\n%s", out)
+		}
+	})
+
+	t.Run("cancel at the unset-checkpoint advisory", func(t *testing.T) {
+		// Two unset partitions each print one advisory line: cancelling while
+		// the first prints must suppress the second, not print it over a dead
+		// context.
+		cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(2, "dlq", "src"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cluster.Close)
+		brokers := cluster.ListenAddrs()
+		seedReplayRecords(t, brokers, "dlq", "src", 0, 1)
+		seedReplayRecords(t, brokers, "dlq", "src", 1, 1)
+
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", "dlq", "-dry-run"}
+		if code := run(ctx, args, &cancelAdvisoryWriter{w: &stdout, cancel: cancel}, &stderr); code != 1 {
+			t.Fatalf("preview = %d, want 1 (a cancellation is not a complete scan); stderr: %s", code, stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "partition 0: no checkpoint was reported") {
+			t.Errorf("stdout lacks the first advisory line:\n%s", out)
+		}
+		if strings.Contains(out, "partition 1: no checkpoint was reported") {
+			t.Errorf("cancellation on the first advisory printed the second:\n%s", out)
 		}
 		if !strings.Contains(out, "result incomplete: cancelled") {
 			t.Errorf("stdout does not report cancellation:\n%s", out)

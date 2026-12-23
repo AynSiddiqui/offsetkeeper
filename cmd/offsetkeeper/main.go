@@ -193,6 +193,12 @@ func runDLQList(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	if !ok {
 		return 2
 	}
+	// list has no -dry-run flag: any argument spelling it was taken as
+	// another flag's value. The same fixed refusal as replay.
+	if dryRunSpellings(args) > 0 {
+		fmt.Fprintln(stderr, errSwallowedDryRun)
+		return 2
+	}
 	connOpts, secret, err := conn.options(fs, stderr)
 	stderr = redact(stderr, secret)
 	if err != nil {
@@ -235,18 +241,23 @@ func runDLQList(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	return 0
 }
 
-// swallowedDryRun reports whether a raw argument spells the preview flag in a
-// form Go's flag package may have consumed as another flag's value instead:
-// the exact spellings, and the -dry-run=<value> prefix. -topic=-dry-run does
-// not match: it names a topic literally.
-func swallowedDryRun(args []string) bool {
+// dryRunSpellings counts the raw arguments that spell the preview flag: the
+// exact -dry-run and --dry-run, and the -dry-run=<value> and --dry-run=<value>
+// prefixes. -topic=-dry-run does not match: it names a topic literally.
+func dryRunSpellings(args []string) int {
+	n := 0
 	for _, a := range args {
 		if a == "-dry-run" || a == "--dry-run" || strings.HasPrefix(a, "-dry-run=") || strings.HasPrefix(a, "--dry-run=") {
-			return true
+			n++
 		}
 	}
-	return false
+	return n
 }
+
+// errSwallowedDryRun is the fixed refusal when an argument spelling -dry-run
+// was taken as another flag's value instead: it echoes no value, which may be
+// a misplaced password.
+const errSwallowedDryRun = "error: -dry-run was taken as another flag's value; pass it on its own, as -dry-run or -dry-run=true"
 
 func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := initFlagSet("dlq replay", "offsetkeeper dlq replay -brokers <brokers> -topic <topic> [-partition <partition> -offset <offset>] [-dry-run] "+connUsage+"\n\n"+
@@ -261,16 +272,22 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if !parseFlags(fs, args) {
 		return 2
 	}
-	// Go's flag package accepts -dry-run as the value of any string flag, so
-	// `-topic -dry-run -topic t` would swallow the preview request and run a
-	// live replay. Refuse the swallowed spellings before connecting; the
-	// message is fixed so no swallowed value is echoed.
-	if !dry.seen && swallowedDryRun(args) {
-		fmt.Fprintln(stderr, "error: -dry-run was taken as another flag's value; pass it on its own, as -dry-run or -dry-run=true")
-		return 2
-	}
 	brokerList, ok := validateCommon(fs, *brokers, *topic, stderr)
 	if !ok {
+		return 2
+	}
+	// Go's flag package accepts -dry-run as the value of any string flag, so
+	// `-topic -dry-run -topic t` would swallow the preview request and run a
+	// live replay, even when a later -dry-run sets the flag. Count the
+	// arguments that spell the flag against the one the flag itself took: any
+	// surplus was swallowed. Refuse before connecting; stray positional
+	// arguments were already refused above.
+	parsed := 0
+	if dry.seen {
+		parsed = 1
+	}
+	if dryRunSpellings(args) > parsed {
+		fmt.Fprintln(stderr, errSwallowedDryRun)
 		return 2
 	}
 
@@ -463,13 +480,21 @@ func runDLQReplayPreview(ctx context.Context, brokers []string, topic string, co
 				}
 				fmt.Fprintf(out, "%d\t%d\t%s\t%d\t[%d,%d)\t%s\n", r.Partition, r.Start, saved, r.End, r.From, effEnd, r.Status)
 			}
-			// A partition with no saved checkpoint and retained records is
-			// replayed from its retained start, so the replay publishes every
-			// retained record there: say it in words, not only in the status
-			// column. An empty partition publishes nothing and stays quiet.
+			// No checkpoint was reported for a partition with a nonempty
+			// offset range: a bulk replay starts at the retained start and may
+			// republish all retained visible records there. Say it in words,
+			// not only in the status column; an empty range stays quiet. Check
+			// the context and the writer before each line, as the surrounding
+			// output does.
 			for _, r := range ranges {
 				if r.Status == dlq.PreviewUnset && r.End > r.From {
-					fmt.Fprintf(out, "ADVISORY: partition %d has no saved checkpoint: a bulk replay publishes every retained record there\n", r.Partition)
+					if err := ctxDone(); err != nil {
+						return err
+					}
+					if out.err != nil {
+						return out.err
+					}
+					fmt.Fprintf(out, "ADVISORY: partition %d: no checkpoint was reported; a bulk replay starts at the retained start and may republish all retained visible records\n", r.Partition)
 				}
 			}
 			return out.err
