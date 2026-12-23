@@ -265,8 +265,9 @@ func (w *worker) wake() {
 }
 
 // commitLoop is the committer goroutine: a background attempt per wake, at most
-// one per commitFloor, and one per commitRetry while a prefix stays uncommitted.
-// It ends with the Run's ctx.
+// one per commitFloor and one per commitRetry while a prefix stays uncommitted,
+// and at once when w.urgent says a window just reached half full of settled
+// records. It ends with the Run's ctx.
 func (w *worker) commitLoop() {
 	retry := time.NewTimer(commitRetry)
 	retry.Stop()
@@ -284,6 +285,7 @@ func (w *worker) commitLoop() {
 		case <-w.ctx.Done():
 			return
 		case <-time.After(floor):
+		case <-w.urgent:
 		}
 		if w.commitBackground() {
 			retry.Reset(commitRetry)

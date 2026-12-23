@@ -347,9 +347,11 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     ownership itself: `Run` sends only for partitions it still owns under a
     generation whose revocations it has processed. Commits are sent while records
     are being handled; background commits start at most every 100ms (client
-    retries inside one commit are not spaced by this). One background commit may
-    be two concurrent requests, one for topics with an id and one for topics
-    without. A commit is bounded at 10s; one that times out may or may not have
+    retries inside one commit are not spaced by this), except that a commit goes
+    out at once when half a partition's window has settled, so a full window is
+    freed as soon as its settled half is, not one 100ms floor later. One
+    background commit may be two concurrent requests, one for topics with an id
+    and one for topics without. A commit is bounded at 10s; one that times out may or may not have
     been applied and advances nothing in `Run`.
     A background commit is retried when it fails because of membership, a
     rebalance, a timeout, a retriable broker error, a refused or timed out
@@ -394,6 +396,7 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     `TestCommitResultMatchedByTopicID`, `TestZeroTopicIDCommitsByName`,
     `TestMixedIdentityCommitsSeparately`, `TestForcedZeroIDTakeover`,
     `TestStreamingStaticMembershipFenced`, `TestCommitErrorRearms`,
+    `TestHalfWindowSettledCommitsAtOnce`,
     `TestCommitFatalErrorStopsRun`, `TestTransientCommitErrors`,
     `TestPermanentDialClassification`, `TestFirstReadEOFClassification`,
     `TestMissingResultWarnsOnce`, `TestCommitDoesNotCrossTopicRecreation`,

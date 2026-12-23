@@ -244,6 +244,7 @@ type worker struct {
 	cl     *kgo.Client
 	sem    chan struct{}              // MaxConcurrency handler slots; nil means no bound (ByPartition)
 	closed atomic.Bool                // set when Run is returning: no hook starts after it
+	urgent chan struct{}              // cap 1: a window just reached half full of settled records, so commit now
 	warned bool                       // MaxConcurrency Warn logged; set on the batch and streaming paths
 	path   path                       // ByKey path, selected while the client is created
 	owner  atomic.Pointer[kgo.Client] // the client path was selected on
@@ -326,7 +327,7 @@ func prefixLen(items []*item) int {
 
 // newWorker returns the worker for cfg, which withDefaults has validated.
 func newWorker(cfg Config, cl *kgo.Client) *worker {
-	w := &worker{cfg: cfg, cl: cl}
+	w := &worker{cfg: cfg, cl: cl, urgent: make(chan struct{}, 1)}
 	if cfg.Ordering == ByKey {
 		w.sem = make(chan struct{}, cfg.MaxConcurrency)
 	}
