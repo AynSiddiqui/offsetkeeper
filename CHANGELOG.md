@@ -15,6 +15,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ### Fixed
 
+- A live batch can wait up to its rebalance timeout (at least 10s) for a cooperative rejoin before the 10s commit clock starts. Cancellation starts that clock if it has not started yet. This avoids restarting a member solely because a healthy rejoin outlasts 10s. Contract guarantee 5.
 - CLI: `dlq replay` and `dlq list` refuse a `-dry-run` that the flag package would take as another flag's value (an exact `-dry-run`/`--dry-run`, or a `-dry-run=`/`--dry-run=` prefix) with exit 2 before connecting, instead of running a live replay; `-topic=-dry-run` still replays a topic literally named `-dry-run`. Contract guarantee 7.
 - `dlq replay -dry-run` prints one line per partition for which no checkpoint was reported and whose offset range is nonempty, saying a bulk replay starts at the retained start and may republish all retained visible records. Contract guarantee 7.
 
@@ -23,7 +24,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 Not new, now documented:
 
 - With `ByPartition`, one poll (up to 500 records) is finished before the next. Under a backlog a poll can hold records of one partition only, so a member may work through its partitions one at a time.
-- With `ByPartition`, and with `ByKey` where it does not stream, `Run` returns an error when a commit fails or takes more than 10 seconds, for example while the group coordinator is down. Streaming `ByKey` can also stop `Run` on a commit failure (guarantees 16 and 17). Run it under a supervisor that restarts it.
+- With `ByPartition`, and with `ByKey` where it does not stream, `Run` returns an error when a commit fails or the commit times out, for example while the group coordinator is down. Streaming `ByKey` can also stop `Run` on a commit failure (guarantees 16 and 17). Run it under a supervisor that restarts it.
 - With default reset and client logging, `Run` can be silent when retention deleted records before they were handled, when a topic does not exist, or when no broker is reachable at the start, and no dedicated alert is guaranteed. Alert on consumer group lag as well.
 
 ## [v0.5.0] - 2026-12-11
