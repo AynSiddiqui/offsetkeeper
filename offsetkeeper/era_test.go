@@ -281,6 +281,479 @@ func TestStreamingKeyOrder(t *testing.T) {
 	eventually(t, "the lanes to retire", func() bool { v := look(w, 0); return v.lanes == 0 && v.active == 0 })
 }
 
+// TestStreamingPartitionSerial is TestStreamingKeyOrder's ByPartition half:
+// one lane per partition runs its records one at a time in offset order, across
+// nil, empty and distinct keys, sparse offsets and polls, beyond the window,
+// while no other record of the partition starts early.
+func TestStreamingPartitionSerial(t *testing.T) {
+	g := newGated()
+	w := engine(t, g, func(c *Config) { c.Ordering, c.PartitionWindow = ByPartition, 2 })
+	assign(w, 0, 1)
+	feed(w, 0, 0, "a0")
+	feed(w, 0, 5, "e1") // sparse offsets, empty key
+	feed(w, 0, 9, "n2") // nil key: the same lane, held beyond the window
+	if v := look(w, 0); v.window != 2 || v.held != 1 || v.lanes != 1 || v.running != 1 || !v.paused || !fetchPaused(w, 0) {
+		t.Fatalf("view %+v (client paused %v), want 2 in window, 1 held, one lane running, paused", v, fetchPaused(w, 0))
+	}
+	if v := look(w, 1); v.window != 0 || v.lanes != 0 {
+		t.Errorf("partition 1 view %+v, want nothing: it was not polled", v)
+	}
+	g.await(t, "a0")
+	if g.ran("e1") || g.ran("n2") {
+		t.Errorf("started %v, want only a0: one record of a partition at a time", g.log())
+	}
+	g.release("a0")
+	g.await(t, "e1") // serial through the settled record, the empty key aside
+	if g.ran("n2") {
+		t.Error("n2 started while e1 ran")
+	}
+	g.release("e1")
+	eventually(t, "a0 and e1 settled", func() bool { return prefix(w, 0) == 2 })
+	if k := commit(w, 0); k != 2 {
+		t.Fatalf("committed %d, want 2", k)
+	}
+	// The room the commit made takes the held record into the window.
+	g.await(t, "n2")
+	g.releaseAll()
+	eventually(t, "n2 settled and the fetch resumed", func() bool { return prefix(w, 0) == 1 && !look(w, 0).paused })
+	if k := commit(w, 0); k != 1 {
+		t.Errorf("committed %d more, want 1", k)
+	}
+}
+
+// TestStreamSlotBound: MaxConcurrency bounds the streaming Handler calls across
+// partitions for both orderings: at most cap at once, and cap of them whenever
+// the Run owns at least cap partitions.
+func TestStreamSlotBound(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cap   int
+		parts int32
+	}{
+		{"one slot, three partitions", 1, 3},
+		{"two slots, four partitions", 2, 4},
+		{"default slots, sixty-six partitions", 64, 66},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, o := range []Ordering{ByPartition, ByKey} {
+				t.Run(orderingName(o), func(t *testing.T) {
+					g := newGated()
+					w := engine(t, g, func(c *Config) { c.Ordering, c.MaxConcurrency = o, tc.cap })
+					var mu sync.Mutex
+					active, peak := 0, 0
+					gatedHandler := w.cfg.Handler
+					w.cfg.Handler = func(ctx context.Context, r *kgo.Record) error {
+						mu.Lock()
+						active++
+						peak = max(peak, active)
+						mu.Unlock()
+						err := gatedHandler(ctx, r)
+						mu.Lock()
+						active--
+						mu.Unlock()
+						return err
+					}
+					var ps []int32
+					for p := range tc.parts {
+						ps = append(ps, int32(p))
+					}
+					assign(w, ps...)
+					for _, p := range ps {
+						feed(w, p, 0, fmt.Sprintf("v%d", p))
+					}
+					want := min(tc.cap, int(tc.parts))
+					eventually(t, fmt.Sprintf("%d handlers in flight", want), func() bool {
+						mu.Lock()
+						defer mu.Unlock()
+						return peak >= want
+					})
+					g.releaseAll()
+					for _, p := range ps {
+						eventually(t, fmt.Sprintf("partition %d settled", p), func() bool { return prefix(w, p) == 1 })
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					if peak != want {
+						t.Errorf("peak %d handlers at once, want %d (MaxConcurrency %d)", peak, want, tc.cap)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestStreamByteBoundPauses: a streaming ByPartition partition holding 4 MiB
+// of keys and values is paused like a full window, so window x record size x
+// partitions cannot grow the heap without bound. Five 1 MiB records pass the
+// bound with 995 window slots left; a commit that covers them all resumes the
+// fetch. The bound pauses a ByPartition fetch only (see
+// TestStreamBytesDoNotPauseKey).
+func TestStreamByteBoundPauses(t *testing.T) {
+	w := engine(t, newGated(), func(c *Config) { c.PartitionWindow = 1000; c.Ordering = ByPartition })
+	assign(w, 0, 1)
+	big := make([]*kgo.Record, 5)
+	for i := range big {
+		big[i] = &kgo.Record{Topic: "t", Partition: 0, Offset: int64(i), Key: []byte("k"), Value: make([]byte, 1<<20)}
+	}
+	full := w.admit(fetchOf(0, big))
+	if len(full) != 1 || full[0].Partition != 0 {
+		t.Fatalf("admit reported %v, want partition 0 paused", full)
+	}
+	if v := look(w, 0); !v.paused || v.window != 5 || v.held != 0 {
+		t.Errorf("partition 0 = %+v, want paused with the 5 records in the window", v)
+	}
+	// Five small records on another partition are no bytes worth pausing for.
+	feed(w, 1, 0, values("a", 5)...)
+	if v := look(w, 1); v.paused {
+		t.Errorf("partition 1 = %+v, want unpaused", v)
+	}
+	// A commit covering the big records drops their bytes and resumes.
+	w.mu.Lock()
+	p := w.parts[topicPart{"t", 0}]
+	w.popCommitted(p, 5)
+	w.mu.Unlock()
+	if v := look(w, 0); v.paused || v.window != 0 {
+		t.Errorf("partition 0 after the commit = %+v, want resumed and empty", v)
+	}
+}
+
+// TestStreamBytesDoNotPauseKey: the byte bound pauses a ByPartition fetch
+// only. A ByKey window counts records, so a partition holding 5 MiB of keys
+// and values in 5 windows' worth of slots is not paused and reports no
+// WindowFull: the bound cannot slow the default streaming ordering.
+func TestStreamBytesDoNotPauseKey(t *testing.T) {
+	w := engine(t, newGated(), func(c *Config) { c.PartitionWindow = 1000 })
+	assign(w, 0)
+	big := make([]*kgo.Record, 5)
+	for i := range big {
+		big[i] = &kgo.Record{Topic: "t", Partition: 0, Offset: int64(i), Key: []byte("k"), Value: make([]byte, 1<<20)}
+	}
+	if full := w.admit(fetchOf(0, big)); len(full) != 0 {
+		t.Fatalf("admit reported %v, want no paused partition: ByKey counts records, not bytes", full)
+	}
+	if v := look(w, 0); v.paused || v.window != 5 || v.held != 0 {
+		t.Errorf("partition 0 = %+v, want unpaused with the 5 records in the window", v)
+	}
+}
+
+// urgentToken takes the worker's urgent token, if any, and reports whether one
+// was there.
+func urgentToken(w *worker) bool {
+	select {
+	case <-w.urgent:
+		return true
+	default:
+		return false
+	}
+}
+
+// TestPopCommittedResignalsUrgent: a commit covers the prefix its claims read,
+// and settles that landed while the request was in flight stay settled past
+// the pop. runRecord signals urgent once per crossing of half the window or of
+// half the byte bound, and a pop that leaves that much settled never lets a
+// later record cross again: the settled records would wait out the 100ms floor
+// for want of a signal. popCommitted signals urgent again for what is still
+// settled, so the next attempt commits it at once. With large records the
+// window holds too few of them for the record count to cross at all: there
+// only the byte bound can fire, and ByPartition alone counts bytes.
+func TestPopCommittedResignalsUrgent(t *testing.T) {
+	t.Run("half the byte bound", func(t *testing.T) {
+		w := engine(t, nil, func(c *Config) { c.Ordering, c.PartitionWindow = ByPartition, 1000 })
+		assign(w, 0)
+		big := make([]*kgo.Record, 3)
+		for i := range big {
+			big[i] = &kgo.Record{Topic: "t", Partition: 0, Offset: int64(i), Key: []byte("k"), Value: make([]byte, 1<<20)}
+		}
+		w.admit(fetchOf(0, big))
+		eventually(t, "all 3 settled", func() bool { return prefix(w, 0) == 3 })
+		// The second settle crossed half the bound and signalled once; the third
+		// found the bound already crossed and signalled nothing.
+		if !urgentToken(w) {
+			t.Fatal("crossing half the byte bound signalled no urgent")
+		}
+		w.mu.Lock()
+		p := w.parts[topicPart{"t", 0}]
+		w.popCommitted(p, 1) // the commit covered a0: 2 MiB stay settled
+		w.mu.Unlock()
+		if !urgentToken(w) {
+			t.Error("a pop leaving half the byte bound settled signalled no urgent; the settled records would wait out the floor")
+		}
+		w.mu.Lock()
+		w.popCommitted(p, 2) // the rest: nothing is settled
+		w.mu.Unlock()
+		if urgentToken(w) {
+			t.Error("a pop emptying the window signalled urgent with nothing settled")
+		}
+	})
+	for _, ord := range []Ordering{ByPartition, ByKey} {
+		t.Run("half the window "+orderingName(ord), func(t *testing.T) {
+			w := engine(t, nil, func(c *Config) { c.Ordering, c.PartitionWindow = ord, 4 })
+			assign(w, 0)
+			feed(w, 0, 0, "a0", "b1", "c2", "d3")
+			eventually(t, "all 4 settled", func() bool { return prefix(w, 0) == 4 })
+			if !urgentToken(w) {
+				t.Fatal("settling half the window signalled no urgent")
+			}
+			w.mu.Lock()
+			p := w.parts[topicPart{"t", 0}]
+			w.popCommitted(p, 2) // half stay settled
+			w.mu.Unlock()
+			if !urgentToken(w) {
+				t.Error("a pop leaving half the window settled signalled no urgent")
+			}
+			w.mu.Lock()
+			w.popCommitted(p, 2) // the rest: nothing is settled
+			w.mu.Unlock()
+			if urgentToken(w) {
+				t.Error("a pop emptying the window signalled urgent with nothing settled")
+			}
+		})
+	}
+}
+
+// TestPopCommittedGapDoesNotResignal: settled records stuck behind an
+// unsettled one cannot be committed until the one ahead of them settles, so a
+// pop that leaves settled records behind an unsettled head must not signal
+// urgent: the committer would spin on the gap. This is exactly the default
+// ByKey with one slow key: records of other keys settle behind the held one,
+// and the settled count alone cannot tell that the window cannot advance.
+// Once the gap closes and the leading settled run crosses half the window,
+// the pop signals again.
+func TestPopCommittedGapDoesNotResignal(t *testing.T) {
+	g := newGated()
+	w := engine(t, g, func(c *Config) { c.Ordering, c.PartitionWindow = ByKey, 4 })
+	assign(w, 0)
+	feed(w, 0, 0, "a0", "b1", "c2", "d3")
+	// Release everything but b1: a0, c2 and d3 settle around the held one.
+	// The second settle crosses half the window and signals once: drain that
+	// token before the pop.
+	g.release("a0", "c2", "d3")
+	eventually(t, "a0, c2 and d3 settled behind the held b1", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		p := w.parts[topicPart{"t", 0}]
+		return p != nil && p.settled == 3
+	})
+	if !urgentToken(w) {
+		t.Fatal("crossing half the window signalled no urgent")
+	}
+	w.mu.Lock()
+	p := w.parts[topicPart{"t", 0}]
+	w.popCommitted(p, 1) // the commit covered a0: c2 and d3 stay settled behind b1
+	w.mu.Unlock()
+	if urgentToken(w) {
+		t.Error("a pop leaving settled records behind an unsettled head signalled urgent; the committer would spin on the gap")
+	}
+	// Once b1 settles too, the leading settled run crosses half the window and
+	// the pop signals again.
+	g.release("b1")
+	eventually(t, "b1 settled", func() bool { return prefix(w, 0) == 3 })
+	w.mu.Lock()
+	p = w.parts[topicPart{"t", 0}]
+	w.popCommitted(p, 1) // the commit covered b1: c2 and d3 lead the window
+	w.mu.Unlock()
+	if !urgentToken(w) {
+		t.Error("a pop leaving half the window settled in a row signalled no urgent")
+	}
+}
+
+// TestBatchSlotBound: the batch path honours MaxConcurrency for ByKey; a
+// ByPartition batch runs uncapped, and Run rejects MaxConcurrency with it.
+func TestBatchSlotBound(t *testing.T) {
+	brokers := testenv.Brokers(t)
+	topic, group := testenv.Topic(t, brokers, 4), testenv.Group(t)
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumerGroup(group), kgo.DisableAutoCommit())
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(cl.Close)
+	const slots = 2
+	var mu sync.Mutex
+	active, peak := 0, 0
+	var wg sync.WaitGroup
+	gates := [4]chan struct{}{}
+	for i := range gates {
+		gates[i] = make(chan struct{})
+	}
+	cfg := validConfig()
+	cfg.Ordering, cfg.MaxConcurrency = ByKey, slots
+	cfg.MaxAttempts, cfg.Backoff = 1, time.Millisecond
+	cfg.Logger = quietLogger()
+	cfg.Handler = func(_ context.Context, r *kgo.Record) error {
+		mu.Lock()
+		active++
+		peak = max(peak, active)
+		mu.Unlock()
+		<-gates[r.Partition]
+		mu.Lock()
+		active--
+		mu.Unlock()
+		return nil
+	}
+	w := newWorker(cfg, cl)
+	ft := kgo.FetchTopic{Topic: topic}
+	for p := range int32(4) {
+		ft.Partitions = append(ft.Partitions, kgo.FetchPartition{Partition: p, Records: []*kgo.Record{{Topic: topic, Partition: p, Offset: 0}}})
+	}
+	fetches := kgo.Fetches{{Topics: []kgo.FetchTopic{ft}}}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	wg.Go(func() {
+		if err := w.batch(ctx, fetches); err != nil {
+			t.Errorf("batch returned %v", err)
+		}
+	})
+	eventually(t, "two handlers in flight", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return peak >= slots
+	})
+	for _, g := range gates {
+		close(g)
+	}
+	wg.Wait()
+	mu.Lock()
+	defer mu.Unlock()
+	if peak != slots {
+		t.Errorf("peak %d handlers at once, want %d (MaxConcurrency %d)", peak, slots, slots)
+	}
+}
+
+// TestStreamDefaultSlotCapPublicRun: the default MaxConcurrency bounds handler
+// calls through public Run with more than 64 partitions for ByKey: nothing sets
+// the cap, the peak reaches the default 64 and never passes it, and the
+// partitions beyond the cap make progress once handlers return. Streaming
+// ByPartition has no default cap: its partitions are the bound.
+func TestStreamDefaultSlotCapPublicRun(t *testing.T) {
+	const (
+		parts = 66
+		cap   = 64 // the ByKey default; nothing here sets it
+	)
+	brokers := testenv.Brokers(t)
+	topic := testenv.Topic(t, brokers, parts)
+	rs := make([]*kgo.Record, parts)
+	for p := range parts {
+		rs[p] = &kgo.Record{Topic: topic, Partition: int32(p), Key: []byte("k"), Value: fmt.Appendf(nil, "v%d", p)}
+	}
+	testenv.Produce(t, brokers, rs...)
+	for _, o := range []Ordering{ByPartition, ByKey} {
+		t.Run(orderingName(o), func(t *testing.T) {
+			var mu sync.Mutex
+			active, peak, over := 0, 0, 0
+			release := make(chan struct{})
+			cfg := streamConfig(brokers, topic, testenv.Group(t))
+			cfg.Ordering = o // MaxConcurrency stays 0: the default cap, or none
+			want := cap
+			if o == ByPartition {
+				want = parts // streaming ByPartition with no cap: 66 partitions, 66 handlers
+			}
+			cfg.Handler = func(ctx context.Context, r *kgo.Record) error {
+				mu.Lock()
+				active++
+				peak = max(peak, active)
+				if active > cap {
+					over++
+				}
+				mu.Unlock()
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				mu.Lock()
+				active--
+				mu.Unlock()
+				return nil
+			}
+			stop := run(t, cfg)
+			testenv.Eventually(t, 30*time.Second, func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return peak >= want
+			}, fmt.Sprintf("%d handlers in flight", want))
+			close(release)
+			// Every partition, including the two that waited out the cap, commits
+			// while Run is still going: a cancel starts no new record.
+			testenv.Eventually(t, 30*time.Second, func() bool {
+				got := testenv.Committed(t, brokers, cfg.Group, topic)
+				if len(got) != parts {
+					return false
+				}
+				for _, n := range got {
+					if n != 1 {
+						return false
+					}
+				}
+				return true
+			}, "all 66 partitions committed")
+			if err := stop(); err != nil {
+				t.Fatalf("Run = %v, want nil", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if over != 0 && o == ByKey {
+				t.Errorf("%d handler runs started past the default cap of %d", over, cap)
+			}
+			if peak != want {
+				t.Errorf("peak %d handlers at once, want %d", peak, want)
+			}
+		})
+	}
+}
+
+// TestStreamRetryBlocksOwnPartitionOnly: a retrying record holds back only its
+// own partition. With one slot, its successor cannot start while it backs off
+// or waits for the slot the other partition holds, and that partition progresses.
+func TestStreamRetryBlocksOwnPartitionOnly(t *testing.T) {
+	g := newGated()
+	var attempts atomic.Int32
+	w := engine(t, g, func(c *Config) {
+		c.Ordering, c.MaxConcurrency = ByPartition, 1
+		c.MaxAttempts, c.Backoff = 2, 300*time.Millisecond
+	})
+	gatedHandler := w.cfg.Handler
+	w.cfg.Handler = func(ctx context.Context, r *kgo.Record) error {
+		if string(r.Value) == "a0" && attempts.Add(1) == 1 {
+			return errors.New("boom")
+		}
+		return gatedHandler(ctx, r)
+	}
+	assign(w, 0, 1)
+	feed(w, 0, 0, "a0", "a1") // the failing record and its successor
+	eventually(t, "the first attempt to fail", func() bool { return attempts.Load() == 1 })
+	feed(w, 1, 0, "b0") // b0 takes the free slot while a0 backs off
+	g.await(t, "b0")
+	if g.ran("a1") {
+		t.Error("a1 started while a0 had not settled")
+	}
+	// a0's retry fires after the backoff and waits for the slot b0 holds: the
+	// attempt count stays 1 and a1 still cannot start.
+	<-time.After(500 * time.Millisecond)
+	if n := attempts.Load(); n != 1 {
+		t.Errorf("a0 made %d attempts while b0 holds the only slot, want 1", n)
+	}
+	if g.ran("a1") {
+		t.Error("a1 started while a0 had not settled")
+	}
+	g.release("b0", "a0") // b0 settles, freeing the slot for a0's retry
+	g.await(t, "a1")
+	eventually(t, "a0 settled", func() bool { return prefix(w, 0) == 1 })
+	if k := commit(w, 0); k != 1 {
+		t.Errorf("committed %d, want 1: a1 holds the prefix back", k)
+	}
+	g.releaseAll()
+	eventually(t, "a1 and b0 settled", func() bool { return prefix(w, 0) == 1 && prefix(w, 1) == 1 })
+	if k := commit(w, 0); k != 1 {
+		t.Errorf("committed %d of partition 0, want 1", k)
+	}
+	if k := commit(w, 1); k != 1 {
+		t.Errorf("committed %d of partition 1, want 1", k)
+	}
+	if n := attempts.Load(); n != 2 {
+		t.Errorf("a0 made %d attempts, want 2", n)
+	}
+}
+
 func TestWindowBound(t *testing.T) {
 	for name, tc := range map[string]struct{ set, window, records int }{
 		"small":   {4, 4, 10},
@@ -733,13 +1206,17 @@ func waiting(t *testing.T, w *worker, g *gated) {
 }
 
 func TestNewEraWaitsForOldEra(t *testing.T) {
-	g := newGated()
-	w := engine(t, g, nil)
-	oldAndNew(w, g, t)
-	feed(w, 0, 0, "a-new")
-	waiting(t, w, g)
-	g.release("a-old")
-	g.await(t, "a-new")
+	for _, o := range []Ordering{ByPartition, ByKey} {
+		t.Run(orderingName(o), func(t *testing.T) {
+			g := newGated()
+			w := engine(t, g, func(c *Config) { c.Ordering = o })
+			oldAndNew(w, g, t)
+			feed(w, 0, 0, "a-new")
+			waiting(t, w, g)
+			g.release("a-old")
+			g.await(t, "a-new")
+		})
+	}
 }
 
 func TestAdmitDuringEraWaitDoesNotDispatch(t *testing.T) {
@@ -772,10 +1249,10 @@ func TestEraWaitDoesNotBlockCallback(t *testing.T) {
 
 // Tearing down an era that never started adds nothing to the draining set and
 // removes nothing: the next era still waits for the busy one.
-func chainKept(t *testing.T, end func(*worker, ...int32)) {
+func chainKept(t *testing.T, o Ordering, end func(*worker, ...int32)) {
 	t.Helper()
 	g := newGated()
-	w := engine(t, g, nil)
+	w := engine(t, g, func(c *Config) { c.Ordering = o })
 	oldAndNew(w, g, t)
 	feed(w, 0, 0, "b-never")
 	end(w, 0)
@@ -789,9 +1266,17 @@ func chainKept(t *testing.T, end func(*worker, ...int32)) {
 	}
 }
 
-func TestRevokeOfWaitingEraKeepsChain(t *testing.T) { chainKept(t, revoke) }
+func TestRevokeOfWaitingEraKeepsChain(t *testing.T) {
+	for _, o := range []Ordering{ByPartition, ByKey} {
+		t.Run(orderingName(o), func(t *testing.T) { chainKept(t, o, revoke) })
+	}
+}
 
-func TestLostOfWaitingEraKeepsChain(t *testing.T) { chainKept(t, lose) }
+func TestLostOfWaitingEraKeepsChain(t *testing.T) {
+	for _, o := range []Ordering{ByPartition, ByKey} {
+		t.Run(orderingName(o), func(t *testing.T) { chainKept(t, o, lose) })
+	}
+}
 
 func TestLostAssignLostAssignOneStuck(t *testing.T) {
 	g := newGated()
@@ -834,41 +1319,49 @@ func TestDrainDeadlineFromTeardown(t *testing.T) {
 }
 
 func TestExpiryAbandonsBeforeNewEraStarts(t *testing.T) {
-	g := newGated()
-	var old atomic.Pointer[part]
-	abandonedFirst := make(chan bool, 1)
-	g.release("a-new")
-	g.then["a-new"] = func() error { abandonedFirst <- isClosed(old.Load().abandon); return nil }
-	w := engine(t, g, short)
-	old.Store(oldAndNew(w, g, t))
-	start := time.Now()
-	feed(w, 0, 0, "a-new")
-	select {
-	case first := <-abandonedFirst:
-		if !first {
-			t.Error("the new era ran before the old one was abandoned")
-		}
-		if d := time.Since(start); d < 150*time.Millisecond {
-			t.Errorf("the new era ran %s after the loss, want about DrainTimeout (200ms)", d)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the new era never started: DrainTimeout did not abandon the old one")
+	for _, o := range []Ordering{ByPartition, ByKey} {
+		t.Run(orderingName(o), func(t *testing.T) {
+			g := newGated()
+			var old atomic.Pointer[part]
+			abandonedFirst := make(chan bool, 1)
+			g.release("a-new")
+			g.then["a-new"] = func() error { abandonedFirst <- isClosed(old.Load().abandon); return nil }
+			w := engine(t, g, func(c *Config) { c.Ordering = o; short(c) })
+			old.Store(oldAndNew(w, g, t))
+			start := time.Now()
+			feed(w, 0, 0, "a-new")
+			select {
+			case first := <-abandonedFirst:
+				if !first {
+					t.Error("the new era ran before the old one was abandoned")
+				}
+				if d := time.Since(start); d < 150*time.Millisecond {
+					t.Errorf("the new era ran %s after the loss, want about DrainTimeout (200ms)", d)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the new era never started: DrainTimeout did not abandon the old one")
+			}
+		})
 	}
 }
 
 func TestAbandonedHandlerKeepsSlot(t *testing.T) {
-	g := newGated()
-	var buf syncBuf
-	w := engine(t, g, func(c *Config) { c.MaxConcurrency = 1; short(c); logTo(&buf)(c) })
-	oldAndNew(w, g, t)
-	feed(w, 0, 0, "b-new")
-	eventually(t, "the abandonment", func() bool { return len(buf.lines("level=ERROR", "abandoned")) == 1 })
-	<-time.After(100 * time.Millisecond) // negative window: the only slot is still taken
-	if g.ran("b-new") {
-		t.Fatal("a second handler ran beside the abandoned one with MaxConcurrency 1")
+	for _, o := range []Ordering{ByPartition, ByKey} {
+		t.Run(orderingName(o), func(t *testing.T) {
+			g := newGated()
+			var buf syncBuf
+			w := engine(t, g, func(c *Config) { c.Ordering, c.MaxConcurrency = o, 1; short(c); logTo(&buf)(c) })
+			oldAndNew(w, g, t)
+			feed(w, 0, 0, "b-new")
+			eventually(t, "the abandonment", func() bool { return len(buf.lines("level=ERROR", "abandoned")) == 1 })
+			<-time.After(100 * time.Millisecond) // negative window: the only slot is still taken
+			if g.ran("b-new") {
+				t.Fatal("a second handler ran beside the abandoned one with MaxConcurrency 1")
+			}
+			g.release("a-old")
+			g.await(t, "b-new")
+		})
 	}
-	g.release("a-old")
-	g.await(t, "b-new")
 }
 
 func TestLateSuccessAfterAbandonDropped(t *testing.T) {

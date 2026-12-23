@@ -156,26 +156,70 @@ func committed(ctx context.Context, b *testing.B, adm *kadm.Client, group, topic
 	return n
 }
 
-// sustainedRecords is the backlog of BenchmarkSustained: many poll batches, and
-// many partition windows.
-const sustainedRecords = 40000
+const (
+	// sustainedParts and sustainedPerPart are the backlog of the BenchmarkSustained
+	// baseline: 12 partitions with 1000 records each, preloaded behind the gate.
+	sustainedParts   = 12
+	sustainedPerPart = 1000
+	sustainedHandle  = 2 * time.Millisecond
+	// The restored pre-streaming case: 40k records over four partitions, ten
+	// thousand per partition, many partition windows deep, with the original
+	// 5ms handler. It is the fast-handler and multi-window counterexample the
+	// single-window 12 x 1000 case cannot be: a regression that only shows once
+	// the backlog outlives the window is invisible there.
+	wideParts   = 4
+	widePerPart = 10000
+	wideHandle  = 5 * time.Millisecond
+)
 
-// BenchmarkSustained is the ByKey capacity gate: a backlog is produced while
-// every handler waits at a gate, then the gate opens and the time until the group
-// has committed all of it is measured. p4, 5ms handlers, uniform keys, 256 B,
-// MaxConcurrency 64. It sets no field v0.4 lacks, so that the same file measures
-// the baseline: PartitionWindow is its default, 1000. Run both with
-// -benchtime=1x -count=10, in matched pairs.
+// BenchmarkSustained is the backlog capacity gate, matched across orderings:
+// sustainedParts x sustainedPerPart 256 B records are produced behind a closed
+// gate, then the gate opens and the time until the group has committed all of
+// it is measured, with the peak and mean number of partitions that had a
+// handler in flight, and the lag to zero. MaxConcurrency is 64 for both, and
+// PartitionWindow stays its default, 1000, so that the same file measures the
+// baseline. ByPartition runs one record of a partition at a time, so its
+// backlog drains at one handler per partition; ByKey spreads each partition
+// over its keys. Run both with -benchtime=1x -count=10 and benchstat them; the
+// 0 ms and single-partition cases below check the fast-handler and serial
+// regressions, and the 4-partition 40k case restores the multi-window backlog
+// the streaming change replaced.
 func BenchmarkSustained(b *testing.B) {
-	const parts = 4
+	for _, o := range []struct {
+		name string
+		ord  offsetkeeper.Ordering
+	}{{"ByPartition", offsetkeeper.ByPartition}, {"ByKey", offsetkeeper.ByKey}} {
+		b.Run(o.name, func(t *testing.B) { benchSustained(t, o.ord, sustainedParts, sustainedPerPart, sustainedHandle) })
+	}
+	for _, tc := range []struct {
+		parts  int32
+		per    int32
+		handle time.Duration
+	}{{1, sustainedPerPart, sustainedHandle}, {sustainedParts, sustainedPerPart, 0}, {wideParts, widePerPart, wideHandle}} {
+		for _, o := range []struct {
+			name string
+			ord  offsetkeeper.Ordering
+		}{{"ByPartition", offsetkeeper.ByPartition}, {"ByKey", offsetkeeper.ByKey}} {
+			b.Run(fmt.Sprintf("%s/p%d/handle%s", o.name, tc.parts, tc.handle), func(t *testing.B) {
+				benchSustained(t, o.ord, tc.parts, tc.per, tc.handle)
+			})
+		}
+	}
+}
+
+func benchSustained(b *testing.B, ord offsetkeeper.Ordering, parts, perPart int32, handle time.Duration) {
 	brokers := testenv.Brokers(b)
 	topic, group := testenv.Topic(b, brokers, parts), testenv.Group(b)
 	var gate atomic.Pointer[chan struct{}]
 	closed := make(chan struct{})
 	gate.Store(&closed)
+	var mu sync.Mutex // guards active, peak, samples
+	active := map[int32]int{}
+	peak := 0
+	var samples []int
 	cfg := offsetkeeper.Config{
 		Brokers: brokers, Group: group, Topics: []string{topic}, MaxAttempts: 3,
-		Ordering: offsetkeeper.ByKey, MaxConcurrency: 64,
+		Ordering: ord, MaxConcurrency: 64, PartitionWindow: 1000,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Handler: func(ctx context.Context, r *kgo.Record) error {
 			if r.Key == nil { // the warm-up records
@@ -186,12 +230,27 @@ func BenchmarkSustained(b *testing.B) {
 			case <-ctx.Done():
 				return ctx.Err()
 			}
-			select {
-			case <-time.After(5 * time.Millisecond):
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
+			mu.Lock()
+			active[r.Partition]++
+			peak = max(peak, len(active))
+			mu.Unlock()
+			defer func() {
+				mu.Lock()
+				active[r.Partition]--
+				if active[r.Partition] == 0 {
+					delete(active, r.Partition) // a finished partition is not active
+				}
+				mu.Unlock()
+			}()
+			if handle > 0 {
+				select {
+				case <-time.After(handle):
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
+			return nil
 		},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), benchTimeout)
@@ -231,6 +290,7 @@ func BenchmarkSustained(b *testing.B) {
 	}
 	rng := rand.New(rand.NewPCG(1, 2))
 	value := make([]byte, benchSize)
+	records := int(parts) * int(perPart)
 	warm := make([]*kgo.Record, parts)
 	for i := range warm {
 		warm[i] = &kgo.Record{Topic: topic, Partition: int32(i), Value: value}
@@ -244,16 +304,51 @@ func BenchmarkSustained(b *testing.B) {
 		b.StopTimer()
 		held := make(chan struct{})
 		gate.Store(&held)
-		rs := make([]*kgo.Record, sustainedRecords)
+		rs := make([]*kgo.Record, records)
 		for i := range rs {
 			rs[i] = &kgo.Record{Topic: topic, Partition: int32(i) % parts, Key: fmt.Appendf(nil, "key-%d", rng.IntN(benchKeys)), Value: value}
 		}
-		produce(rs)
+		produce(rs) // the backlog is preloaded behind the closed gate
+		stop, sampled := make(chan struct{}), make(chan struct{})
+		go func() { // sample the partitions with a handler in flight, once a ms
+			defer close(sampled)
+			tick := time.NewTicker(time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-tick.C:
+					mu.Lock()
+					samples = append(samples, len(active))
+					mu.Unlock()
+				}
+			}
+		}()
 		b.StartTimer()
 		close(held)
-		wait()
+		// The sampler stops even when wait fails: b.Fatal unwinds this
+		// goroutine, and the deferred close ends the ticker instead of leaving
+		// it accumulating samples for the rest of the run.
+		func() {
+			defer close(stop)
+			wait() // the lag to zero: every record committed
+		}()
+		b.StopTimer()
+		<-sampled
 	}
-	b.ReportMetric(float64(sustainedRecords*b.N)/b.Elapsed().Seconds(), "records/s")
+	mu.Lock()
+	defer mu.Unlock()
+	mean := 0.0
+	for _, s := range samples {
+		mean += float64(s)
+	}
+	if len(samples) > 0 {
+		mean /= float64(len(samples))
+	}
+	b.ReportMetric(float64(records*b.N)/b.Elapsed().Seconds(), "records/s")
+	b.ReportMetric(float64(peak), "peak-active-parts")
+	b.ReportMetric(mean, "mean-active-parts")
 }
 
 const (
@@ -303,7 +398,7 @@ func benchBarrier(b *testing.B, parts int32, slow time.Duration, ord offsetkeepe
 	var fast, lagging []time.Duration
 	var produceErr error
 	cfg := offsetkeeper.Config{
-		Brokers: brokers, Group: group, Topics: []string{topic}, Ordering: ord,
+		Brokers: brokers, Group: group, Topics: []string{topic}, Ordering: ord, PartitionWindow: 1000,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Handler: func(ctx context.Context, r *kgo.Record) error {
 			lat := time.Since(r.Timestamp)

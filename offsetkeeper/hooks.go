@@ -10,8 +10,8 @@ import (
 // value observes nothing. Hooks is a value struct with no state of its own; its
 // callbacks must be safe for concurrent use and must not block: the work that
 // fires one waits for it (a lane, a commit, the poll or a rebalance). The locks
-// that handling and committing a record take are released first, but where ByKey
-// streams a revoke and a shutdown take turns, and a revoke's OnCommit and OnDrain
+// that handling and committing a record take are released first, but where the
+// consumer streams, a revoke and a shutdown take turns, and a revoke's OnCommit and OnDrain
 // and a shutdown's OnCommit run inside that turn. Time spent in hooks is outside
 // the time bounds of a revoke and a shutdown. A hook must not wait for the Run
 // that fired it, nor close, or leave the group with, a client of that Run that
@@ -25,21 +25,23 @@ import (
 // export them as metric labels.
 type Hooks struct {
 	// OnSettled fires when a record settles: its handler returned nil, or its DLQ
-	// record was acked. The commit follows, at the end of the batch or, where
-	// ByKey streams, soon after; a record settled beyond an unsettled one is not
-	// committed and is redelivered after a restart.
+	// record was acked. On the batch paths the commit follows, at the end of the
+	// batch; where the consumer streams the commit may overtake this hook, a
+	// settled record's offset being committed before its OnSettled fires. A record
+	// settled beyond an unsettled one is not committed and is redelivered after a
+	// restart.
 	OnSettled func(SettleEvent)
 	// OnRetry fires when an attempt failed and another is scheduled.
 	OnRetry func(RetryEvent)
 	// OnCommit fires once per partition after each commit attempt, on success or
-	// failure. Where ByKey streams, an attempt whose reply does not arrive in time
+	// failure. Where the consumer streams, an attempt whose reply does not arrive in time
 	// is a failure, and the late reply fires nothing.
 	OnCommit func(CommitEvent)
 	// OnWindowFull fires when a partition's fetch is paused because its
-	// PartitionWindow is full (streaming ByKey only).
+	// PartitionWindow is full (streaming only).
 	OnWindowFull func(WindowFullEvent)
 	// OnDrain fires once per topic after a revoke, loss or shutdown has drained
-	// partitions of it (streaming ByKey only).
+	// partitions of it (streaming only).
 	OnDrain func(DrainEvent)
 }
 
@@ -109,7 +111,7 @@ type RetryEvent struct {
 }
 
 // CommitEvent describes one partition's commit attempt. One request carries every
-// partition of an attempt (where ByKey streams, a second one the topics without
+// partition of an attempt (where the consumer streams, a second one the topics without
 // a topic id), so a failed request is the error of each of its partitions.
 // Offset, Records, GapWait and InFlight describe the attempted prefix, not
 // confirmed progress: check Err before treating them as committed.

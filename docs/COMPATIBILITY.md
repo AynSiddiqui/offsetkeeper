@@ -8,7 +8,7 @@ Exact compatibility matrix for `offsetkeeper` across broker and version, group p
 - **documented** — Stated in repository documentation or code comments without a dedicated CI tuple.
 - **unknown** — Not tested here; no support claim is made.
 
-From v0.5.0, `Ordering: ByKey` **streams** with the default client options. It remains **batch-scoped** through v0.4.x and in the fallback configurations listed in [`CONTRACT.md`](CONTRACT.md#streaming). On the batch path, a poll batch settles and commits before the next poll.
+From v0.5.0, `Ordering: ByKey` **streams** with the default client options. From v0.7.0, `Ordering: ByPartition` streams only when `Config.PartitionWindow` is set; with it 0 (the default) `ByPartition` stays **batch-scoped**, as through v0.6.0, with no handler cap and `Config.MaxConcurrency` and `Config.DrainTimeout` rejected. Both orderings remain batch-scoped in the fallback configurations listed in [`CONTRACT.md`](CONTRACT.md#streaming). On the batch path, a poll batch settles and commits before the next poll.
 
 ## Matrix
 
@@ -35,12 +35,12 @@ From v0.5.0, `Ordering: ByKey` **streams** with the default client options. It r
 | Redpanda `v26.2.7` (`redpandadata/redpanda:v26.2.7`) | `classic` | `ByPartition`, `ByKey` | `1.26.x` | **unknown** | Real-broker CI jobs run `Go 1.27.x` only |
 | Redpanda `v26.2.7` (`redpandadata/redpanda:v26.2.7`) | `KIP-848` | `ByPartition`, `ByKey` | `1.26.x`, `1.27.x` | **unknown** | Not tested |
 | Other Kafka / wire-compatible brokers | `classic` | `ByPartition`, `ByKey` | `1.26.0+` | **documented** | `README.md` and `go.mod` (`franz-go v1.22.4`, `go 1.26.0`); other broker versions are not tested here |
-| Broker lacking KIP-848 | `KIP-848` (`kgo.ServerSideBalancer()`) | `ByPartition`, `ByKey` (batch) | `1.26.0+` | **documented** | [`internal/testenv/testenv.go`](../internal/testenv/testenv.go): `franz-go` falls back to classic without an error when the broker lacks KIP-848; untested |
+| Broker lacking KIP-848 | `KIP-848` (`kgo.ServerSideBalancer()`) | `ByPartition`, `ByKey` (batch fallback) | `1.26.0+` | **documented** | [`internal/testenv/testenv.go`](../internal/testenv/testenv.go): `franz-go` falls back to classic without an error when the broker lacks KIP-848; untested |
 | Any broker | `KIP-848` | `ByKey` (streaming) | `1.26.0+` | **not implemented** | `ByKey` keeps the batch path under `kgo.ServerSideBalancer()` ([`CONTRACT.md`](CONTRACT.md#streaming)) |
 
 ## Negotiated `OffsetCommit` version and recreated topics
 
-Streaming `ByKey` (from v0.5.0) commits by topic id when `OffsetCommit` v10 is negotiated, and by topic name below that.
+Streaming Runs commit by topic id when `OffsetCommit` v10 is negotiated, and by topic name below that (streaming `ByKey` from v0.5.0; streaming `ByPartition` with `Config.PartitionWindow` from v0.7.0).
 
 | Broker + version | Negotiated `OffsetCommit` | Evidence |
 |---|---|---|

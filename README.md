@@ -16,6 +16,7 @@
 - **Redrive from the command line.** `offsetkeeper dlq list` and `dlq replay`. Apache-2.0, built on [franz-go](https://github.com/twmb/franz-go).
 
 **Status:** v0.6.0. Before v1.0.0 the API may change in a minor release; the [changelog](CHANGELOG.md) says when.
+On `main` and not yet released: `ByPartition` streaming with `Config.PartitionWindow`, and the warning for records deleted before they were handled.
 
 ```bash
 go get github.com/AynSiddiqui/offsetkeeper/offsetkeeper
@@ -34,7 +35,7 @@ flowchart TD
     D -->|yes| P[Produce to DLQ]
     P -->|broker ack| S
     P -->|fails| X
-    S --> C["Commit each partition's contiguous settled prefix: after the batch, or with ByKey while records are handled"]
+    S --> C["Commit each partition's contiguous settled prefix: after the batch, or with ByKey or a streaming ByPartition while records are handled"]
 ```
 
 ## Quickstart
@@ -89,7 +90,7 @@ Runnable programs in [examples/](examples/), each with sample output:
 | Use offsetkeeper when | Look elsewhere when |
 |---|---|
 | Losing a record is worse than handling it twice | You need exactly-once processing: delivery is at-least-once, so side effects must be idempotent |
-| Records must be handled in order per partition, or per key with distinct keys of a partition concurrent ([`Ordering: ByKey`](#key-ordered-concurrency)) | One slow record must never delay its partition: with `ByPartition` the next poll waits for the whole batch, and with `ByKey` a stuck key pauses the partition once `PartitionWindow` records wait to be committed |
+| Records must be handled in order per partition, or per key with distinct keys of a partition concurrent ([`Ordering: ByKey`](#key-ordered-concurrency)) | One slow record must never delay its partition: with `ByPartition` the records behind it wait (on the default batch path, so does the next poll). With streaming `ByKey` only its key waits, until `PartitionWindow` records wait to be committed and the partition pauses, or every `MaxConcurrency` slot is held |
 | A bad record should be retried, then parked in a DLQ | You need non-blocking retry topics: retries here block their partition (only their key with `ByKey`) |
 | You run Kafka or a wire-compatible broker such as Redpanda | You use Pulsar, RabbitMQ or another protocol |
 | Handlers take one record at a time | You need a batch handler API |
@@ -102,7 +103,7 @@ On franz-go, sarama or confluent-kafka-go you can build all of this yourself. Th
 
 | Concern | In your own loop | In offsetkeeper |
 |---|---|---|
-| Commit after processing | Turn auto-commit off, commit yourself | Auto-commit is disabled; commits after each batch, or with `ByKey` while records are handled |
+| Commit after processing | Turn auto-commit off, commit yourself | Auto-commit is disabled; commits after each batch, or while records are handled where the consumer streams |
 | A failure in the middle of a batch | Track the contiguous prefix (franz-go's `CommitRecords` does not check for gaps) | Never commits past an unsettled record |
 | Retries | Bound them, back off, stop on shutdown | `MaxAttempts`, `Backoff`, `Permanent` |
 | Dead letter queue | Produce, wait for the ack, only then commit | Built in |
@@ -123,27 +124,29 @@ Both are Java; notes checked 2026-12-02.
 [docs/CONTRACT.md](docs/CONTRACT.md) is the full contract; each guarantee there names the test that proves it.
 
 - **At-least-once delivery.** Handlers may see a record more than once and must be idempotent.
-- **Per-partition order.** With the default `Ordering: ByPartition`, records are handled sequentially in offset order within a partition; with `ByKey`, order is per key instead. There is no order across partitions.
+- **Per-partition order.** With the default `Ordering: ByPartition`, records are handled sequentially in offset order within a partition; with `ByKey`, order is per key instead. There is no order across partitions. A streaming Run (`ByKey`, or `ByPartition` with `Config.PartitionWindow`) lets a held record block only its own partition while a handler slot is free (`MaxConcurrency`); the batch path finishes one poll before the next.
 - **Confirmed DLQ before commit.** A record that still fails after its retries goes to the DLQ, and its source offset is committed only after the broker acks the DLQ write. `ClientOpts` that weaken acks or disable idempotence void this.
 - **No commit past failure.** Offsets never advance beyond an unsettled record (a record that failed without a DLQ, or whose DLQ write failed).
-- **Rebalance timeout.** On the batch paths, handlers and retries must finish within the rebalance timeout if a rebalance begins mid-batch. Streaming `ByKey` drains a revoke for at most `DrainTimeout`.
+- **Rebalance timeout.** On the batch paths, handlers and retries must finish within the rebalance timeout if a rebalance begins mid-batch. Streaming drains a revoke for at most `DrainTimeout`.
 
-**Plan for these limits.** The default ordering finishes one poll before the next, so under a backlog a member may work through its partitions one at a time. It also returns an error when a commit fails or times out: run it under a supervisor. `Run` does not report records that retention deleted unread; with default reset and client logging such cases can be silent, and no dedicated alert is guaranteed. On brokers without `OffsetCommit` v10 (Apache Kafka 3.9, Redpanda v26.2), stop consumers before you delete and recreate a topic: a late commit can skip records of the new one. With v10 too, before the coordinator applies a recreation, guarantee 17 does not establish whether a commit can move the recreated topic's offset.
+**Plan for these limits.** `ByKey` streams by default; `ByPartition` streams only when you set `Config.PartitionWindow`, and otherwise keeps the batch behaviour of v0.6.0 and before. Where the consumer streams, `Run` returns an error when a commit fails with an error franz-go would not retry, or when a shutdown's final commit fails; run it under a supervisor. The batch path (the default for `ByPartition`, and the fallback for `ByKey` under an eager or `kgo.ServerSideBalancer` balancer, or a partition callback of yours in `ClientOpts`) finishes one poll before the next and returns an error when a commit fails or times out. `Run` logs one warning per partition, ownership and log start when it resumes a partition above the offsets already known for it: "log start is past the last known checkpoint, possible replay gap". A streaming era compares with the last offset it received, a fresh one with the group's committed offset, so a rebalance onto a partition another member advanced does not warn, and records already held in memory are not reported. It stays silent for a compaction gap, a first start and a normal resume. The warning is an offset comparison that cannot see inside the gap: a transactional topic whose gap held only control markers or aborted records can warn falsely, and a partition whose unread records were all deleted (the log is empty and kgo strips it) stays silent. A topic that does not exist or a broker unreachable at the start can still be silent, and no dedicated alert is guaranteed. On brokers without `OffsetCommit` v10 (Apache Kafka 3.9, Redpanda v26.2), stop consumers before you delete and recreate a topic: a late commit can skip records of the new one. With v10 too, before the coordinator applies a recreation, guarantee 17 does not establish whether a commit can move the recreated topic's offset.
 
 ## Key-ordered concurrency
 
 By default each partition is handled in order. With `Ordering: offsetkeeper.ByKey`, distinct keys of a partition run concurrently, and records with the same key run one at a time in offset order while this member owns the partition. Records with a nil key share one lane, and `MaxConcurrency` (default 64) bounds handler calls at once in a `Run`.
 
-`ByKey` streams: a slow key holds back neither other keys nor later polls, and settled prefixes are committed while records are handled. At most `PartitionWindow` (default 1000) records of a partition wait to be committed; then its fetch is paused. A revoke or a shutdown drains for at most `DrainTimeout`, and a handler still running then is abandoned and its record redelivered. With an eager balancer, `kgo.ServerSideBalancer` or a partition callback of your own in `ClientOpts`, `ByKey` keeps the v0.4 behaviour: the next batch starts after the whole batch has settled and committed ([guarantees 15 to 18](docs/CONTRACT.md#streaming)).
+`ByKey` streams by default, and `ByPartition` only when `Config.PartitionWindow` is set (see below for when your `ClientOpts` keep the batch behaviour). Where the consumer streams, a held record holds back neither other partitions nor later polls while a handler slot is free (`MaxConcurrency`), and settled prefixes are committed while records are handled. At most `PartitionWindow` records of a partition wait to be committed (1000 by default with `ByKey`; a streaming `ByPartition` takes the window you set); a streaming `ByPartition` fetch is paused when the window is full or the partition holds 4 MiB of keys and values, a `ByKey` fetch when its window is full, since its window counts records, not bytes. A revoke or a shutdown drains for at most `DrainTimeout`, and a handler still running then is abandoned and its record redelivered. With an eager balancer, `kgo.ServerSideBalancer` or a partition callback of your own in `ClientOpts`, the consumer keeps the batch behaviour: the next batch starts after the whole batch has settled and committed ([guarantees 15 to 18](docs/CONTRACT.md#streaming)). Streaming sends raw commit requests, so a `kgo.PreCommitFnContext` of yours does not run on them; it does on the batch path.
 
 The commit is still the contiguous settled prefix, so a record settled beyond an unsettled one is handled again after a restart: keep handlers [idempotent](docs/IDEMPOTENCY.md). `Config.Hooks` observes settlements, retries and commits; its errors can include user data, so do not export them as metric labels.
 
 Measured with v0.3.0 (batch `ByKey`, before streaming) on an in-process kfake broker (not a real one), 5 ms handler, uniform keys, `MaxConcurrency` 64: `ByKey` had 12.1× the throughput of v0.2.2 on 4 partitions and 3.37× on 16. With a 0 ms handler `ByKey` was 6–9% slower than v0.2.2. Settings: Intel i5-10500H, GOMAXPROCS 12, Linux amd64, Go 1.27.4, 1000 keys, 400 records of 256 B per iteration, `MaxAttempts` 3, 10 runs of `BenchmarkKeyLanes`. One machine, not a promise.
 
+Measured on the v0.7.0 candidate (streaming `ByPartition` with `Config.PartitionWindow` 1000) with 12 partitions × 1000 records of 256 B preloaded behind a gate, 2 ms handler, time to commit the whole backlog: batch `ByPartition` drained at 405 records/s; streaming `ByPartition` reached 4624 records/s on an in-process kfake broker and 4816 records/s on Apache Kafka 4.4.0 (11.4× and 11.9×), and streaming `ByKey` the same workload reached 20339 records/s on kfake. A single partition with a 2 ms handler stays serial (398 records/s). Settings: aarch64, 20 CPUs, Linux, Go 1.27.4, 10 runs of `BenchmarkSustained` with `-benchtime=1x`. One machine, not a promise; the earlier figures for "mean active partitions" in this paragraph were a benchmark bug and are withdrawn.
+
 ## Operating
 
 - **Topics & sizing:** Pre-create source topics, and the DLQ topic as a plain, non-compacted, non-transactional topic. A DLQ record equals source key+value+headers plus ~4.2 KiB of offsetkeeper headers; the DLQ topic `max.message.bytes` and producer `ProducerBatchMaxBytes` must both fit it. Records above ~1 MB need `kgo.ProducerBatchMaxBytes` in `ClientOpts` for the DLQ write (franz-go default producer batch limit is ~1 MB). If a consumed topic is deleted while running, it is logged as a fetch error and `Run` keeps running.
-- **Time budget (batch paths):** Budget serial handlers (per partition, or per key with `ByKey`), retries, backoffs, DLQ writes and commits to finish within the group rebalance timeout if a rebalance begins mid-batch. On shutdown, `Run` waits for in-flight handlers to return before committing (no internal drain timeout); handlers must honour `ctx`. Streaming `ByKey` is bounded by `DrainTimeout` instead.
+- **Time budget (batch paths):** Budget serial handlers (per partition, or per key with `ByKey`), retries, backoffs, DLQ writes and commits to finish within the group rebalance timeout if a rebalance begins mid-batch. On shutdown, `Run` waits for in-flight handlers to return before committing (no internal drain timeout); handlers must honour `ctx`. Streaming is bounded by `DrainTimeout` instead.
 - **Replay limits:** Run one `dlq replay` at a time per DLQ. Replay routes via the partitioner and strips reserved `offsetkeeper.` headers. Subject to broker retention and group offset expiry (which can cause duplicates); `ReplayOne` does not advance the bulk checkpoint. An invisible tail offset waits until cancelled (Ctrl-C).
 
 ## DLQ tools: list and replay dead letters
@@ -260,7 +263,7 @@ Return an error from the handler. `MaxAttempts` is the total number of attempts 
 
 ### How do I commit a Kafka offset only after processing succeeds?
 
-`Run` does it: auto-commit is off, and it commits, per partition, only up to the last record before the first unsettled one: after each batch, or with streaming `ByKey` while records are handled. A record is settled when the handler returns nil or its dead letter is acked.
+`Run` does it: auto-commit is off, and it commits, per partition, only up to the last record before the first unsettled one: after each batch, or while records are handled where the consumer streams. A record is settled when the handler returns nil or its dead letter is acked.
 
 ### Can this stop my Kafka consumer from losing messages?
 

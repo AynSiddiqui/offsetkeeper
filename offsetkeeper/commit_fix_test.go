@@ -368,6 +368,87 @@ func TestHalfWindowSettledCommitsAtOnce(t *testing.T) {
 	g.releaseAll()
 }
 
+// A partition paused on bytes holds fewer than half a window of records and
+// would wait out the commit floor each time: half the byte bound counts as a
+// crossing too. With a window far above the records settled, only the byte
+// bound can fire, and the commit covering the crossing goes out at once.
+func TestHalfByteBoundSettledCommitsAtOnce(t *testing.T) {
+	_, brokers, topic := faults(t, 1)
+	// The records are near the 1 MiB message cap, too big for the gated
+	// handler's value-keyed gates: one gate per offset instead.
+	var gmu sync.Mutex
+	gates := map[int64]chan struct{}{}
+	gate := func(off int64) chan struct{} {
+		gmu.Lock()
+		defer gmu.Unlock()
+		if gates[off] == nil {
+			gates[off] = make(chan struct{})
+		}
+		return gates[off]
+	}
+	release := func(off int64) { close(gate(off)) }
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{
+		bp: true,
+		mut: func(c *Config) {
+			c.PartitionWindow = 1000
+			c.Handler = func(ctx context.Context, r *kgo.Record) error {
+				select {
+				case <-gate(r.Offset):
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		},
+	})
+	l.assigned(1)
+	l.w.wg.Go(l.w.commitLoop)
+	const big = 700000 // below the 1 MiB message cap: three of them pass half the 4 MiB byte bound
+	l.produce(0, "a0", "b1"+strings.Repeat("x", big), "c2"+strings.Repeat("y", big), "d3"+strings.Repeat("z", big))
+
+	// The first commit covers a0 alone and starts the floor: the next one waits
+	// it out unless half the byte bound settles first.
+	release(0)
+	eventually(t, "the first commit", func() bool {
+		for _, e := range l.commits() {
+			if e.Offset == 1 {
+				return true
+			}
+		}
+		return false
+	})
+
+	// b1 and c2 settle below half the bound; d3's settle crosses it. Only the
+	// byte bound can fire here: three settled records never reach the window's
+	// half (500 of 1000).
+	settledHalf := time.Now()
+	release(1)
+	release(2)
+	release(3)
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	var d time.Duration
+	for d == 0 {
+		select {
+		case <-deadline.C:
+			t.Fatal("no commit after half the byte bound settled")
+		case <-tick.C:
+			for _, e := range l.commits() {
+				if e.Offset == 4 { // a0..d3: the settled bytes crossed half the bound
+					d = time.Since(settledHalf)
+				}
+			}
+		}
+	}
+	if d > 60*time.Millisecond {
+		t.Errorf("commit came %s after half the byte bound settled, want under %s (the floor of an attempt in flight is %s)", d, 60*time.Millisecond, commitFloor)
+	}
+	// No releaseAll: an early failure leaves gates open, and the handler ends
+	// on the cancelled ctx the engine cleanup takes.
+}
+
 // InFlight is what the window holds once the outcome is applied, and for a final
 // commit what it held at the teardown, less what was committed.
 func TestCommitEventReportsRetainedWindow(t *testing.T) {

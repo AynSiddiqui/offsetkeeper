@@ -8,31 +8,39 @@
 //
 // The guarantees are in [docs/CONTRACT.md]; each one names the test that proves it.
 //
-// # How a batch is committed
+// # How records are handled
 //
 // Run polls up to 500 records and groups them by partition. With the default
-// ByPartition, one goroutine per partition hands its records to the Handler in
-// offset order and stops at the first record that is not settled (handled
-// without error, or acked by the DLQ). When every goroutine is done, Run
-// commits the last record of each partition's contiguous settled prefix, then
-// calls AllowRebalance and polls again. On cancel no new record is started, the
-// settled prefix is committed and Run returns nil (or the commit error). If a
-// record cannot be settled (no DLQ, or the DLQ write failed), the other
-// partitions are cancelled, every partition's settled prefix is committed, and
-// Run returns the error.
-//
-// With Config.Ordering set to ByKey, a partition's records are split into
-// lanes by key: one goroutine per key hands its records to the Handler in
-// offset order, so same-key order holds while this member owns the partition.
-// Lanes run in parallel (at most Config.MaxConcurrency handler calls at once),
-// and the commit is still the contiguous settled prefix of the partition.
+// ByPartition, one record of a partition is handled at a time, in offset
+// order, and stops at the first record that is not settled (handled without
+// error, or acked by the DLQ). With Config.Ordering set to ByKey, a
+// partition's records are split into lanes by key: one goroutine per key hands
+// its records to the Handler in offset order, so same-key order holds while
+// this member owns the partition. Lanes run in parallel (at most
+// Config.MaxConcurrency handler calls at once), and the commit is still the
+// contiguous settled prefix of the partition.
 //
 // ByKey streams (see [ByKey] for when it cannot): there is no batch to wait
-// for. Run keeps polling, each partition holds at most Config.PartitionWindow
-// records that are not yet confirmed committed, and settled prefixes are
-// committed while records are handled. A revoke or a shutdown drains for at
-// most Config.DrainTimeout. Config.Hooks observes settlements, retries,
-// commits, full windows and drains.
+// for. Run keeps polling, a held record blocks only its own partition or key,
+// each partition holds at most Config.PartitionWindow records that are not yet
+// confirmed committed, and settled prefixes are committed while records are
+// handled. A revoke or a shutdown drains for at most Config.DrainTimeout.
+// Config.Hooks observes settlements, retries, commits, full windows and drains.
+//
+// ByPartition streams only when Config.PartitionWindow is set, which makes the
+// one record per partition a streaming lane; 0 keeps the batch path, with no
+// handler cap and Config.MaxConcurrency and Config.DrainTimeout rejected.
+//
+// With an eager or server-side balancer, a partition callback of your own, or
+// options replayed from another Run's client, the consumer keeps the batch
+// behaviour: one goroutine per partition hands its batch to the Handler in
+// offset order and stops at the first unsettled record, and when every
+// goroutine is done Run commits the last record of each partition's contiguous
+// settled prefix, then calls AllowRebalance and polls again. On cancel no new
+// record is started, the settled prefix is committed and Run returns nil (or
+// the commit error). If a record cannot be settled (no DLQ, or the DLQ write
+// failed), the other partitions are cancelled, every partition's settled
+// prefix is committed, and Run returns the error.
 //
 // Example:
 //

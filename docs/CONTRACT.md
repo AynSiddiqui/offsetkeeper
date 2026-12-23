@@ -13,12 +13,24 @@ cluster, Apache Kafka and Redpanda.
 2. **Order within a partition.** With `Ordering: ByPartition` (the default),
    records of one partition are handled one at a
    time in offset order; the next starts only after the previous is settled,
-   including across split fetches of the same partition.
-   Partitions run concurrently within one poll; under a backlog a poll can
-   hold records of one partition only, so a member may work through its
-   partitions one at a time. There is no order across partitions.
+   including across split fetches of the same partition. Partitions run
+   concurrently, and where the consumer streams (see "Streaming") a held
+   record blocks only its own partition: later polls of other partitions are
+   fetched and handled while it runs, and its own later records wait for its
+   handler. Three exceptions qualify that. A held record also holds a
+   `MaxConcurrency` slot and its partition's window entries: with a single
+   slot it holds the only one and blocks every partition (guarantee 10), and
+   a full window pauses only that partition's fetch (guarantee 15). Across an
+   ownership era the wait is bounded (guarantee 9): after a revoke or a loss,
+   a reassigned partition's records start when the earlier handlers have
+   returned or `DrainTimeout` has passed, and an abandoned handler may overlap
+   its successor, this member's reassignment included. And on the batch paths
+   (an eager or server-side balancer, a partition callback of yours, or
+   options replayed from another `Run`'s client) a held record holds the whole
+   poll batch (guarantees 4 to 6). There is no order across partitions.
    With `Ordering: ByKey`, guarantee 9 replaces this one.
-   Proof: `TestPartitionOrder`, `TestBatchSplitFetchSamePartition` (internal).
+   Proof: `TestPartitionOrder`, `TestBatchSplitFetchSamePartition`,
+   `TestStreamCrossPollProgress`, `TestStreamingPartitionSerial` (internal).
 3. **Settlement.** A handler returning nil settles the record. An error is
    retried for at most `MaxAttempts` total attempts with doubling backoff,
    unless wrapped in `Permanent`; a recovered panic counts as an error. After the
@@ -44,8 +56,9 @@ cluster, Apache Kafka and Redpanda.
    their record.
    Proof: `TestNoCommitPastFailedRecord`, `TestHandlerReturnOwnsSettlement`,
    `TestErrorExitCommitsOtherPartitions`, `TestBatchErrorCommitsOtherPartitions` (internal),
-   `TestCommitErrorStopsRun`, `TestCommitMustConfirmEveryPartition` (kfake only), `TestHandlerCannotMoveCommit`.
-   Where `ByKey` streams (see "Streaming"), commits do not wait for a poll batch:
+   `TestCommitErrorStopsRun`, `TestCommitMustConfirmEveryPartition` (kfake only),
+   `TestHandlerCannotMoveCommit`.
+   Where the consumer streams (see "Streaming"), commits do not wait for a poll batch:
    guarantee 17 replaces "after each poll batch" and "A commit error makes `Run`
    return it"; the prefix rules stand.
 5. **Rebalance.** A rebalance waits until the current batch is settled and
@@ -60,7 +73,7 @@ cluster, Apache Kafka and Redpanda.
    has not started yet. A batch ending on a handler error has the original 10s
    combined limit.
    Proof: `TestRebalanceDuringHandler`, `TestCommitDuringSlowRebalance` (kfake only).
-   Where `ByKey` streams, guarantee 16 replaces this one.
+   Where the consumer streams, guarantee 16 replaces this one.
 6. **Shutdown.** On context cancel, cancellation is observed between records:
    no new records or retries are started. Records whose handler already returned
    nil or settled via DLQ are committed, then `Run` returns nil (or any commit
@@ -88,7 +101,7 @@ cluster, Apache Kafka and Redpanda.
    `TestNoRecordHandledAfterCancel`, `TestRetryBackoffStopsOnShutdown`,
    `TestRun_BrokerBlackholeBoundedShutdown`, `TestRunLeavesGroupOnShutdown`,
    `TestShutdownDuringDLQProduce`, `TestShutdownWaitsForUnansweredJoin` (kfake
-   only). Where `ByKey` streams, guarantee 18 replaces the time bound and the
+   only). Where the consumer streams, guarantee 18 replaces the time bound and the
    commit rules of this one; the cancel rules and the join and sync exclusion
    stand.
 7. **DLQ record.** Same key, value and headers as the source, plus
@@ -185,22 +198,27 @@ cluster, Apache Kafka and Redpanda.
    dead-lettering; records of different keys run in parallel. A nil key is one
    serial lane per partition; an empty non-nil key is a key of its own.
    Proof: `TestKeyOrder`, `TestKeylessSerialLane`, `TestEmptyKeyArrivesNonNil`.
-   Where `ByKey` streams, this also holds across ownership eras on one member:
+   Where the consumer streams, this also holds across ownership eras on one member:
    after a revoke or a loss, records of a reassigned partition start only when
    the earlier handlers and dead-letter produces have returned, or
    `DrainTimeout` has passed since that loss; past it they are abandoned and may
    overlap. It does not hold across members while two own the partition. Proof:
    `TestNewEraWaitsForOldEra`, `TestRevokeOfWaitingEraKeepsChain`,
-   `TestLostOfWaitingEraKeepsChain`, `TestLostAssignLostAssignOneStuck`.
-10. **Concurrency bound.** With `ByKey`, at most `MaxConcurrency` Handler calls
-    run at once in the whole `Run`. Only the Handler call holds a slot: a record
-    waiting out a retry backoff, the failure log lines and a DLQ produce hold
-    none. `ByPartition` takes no slot. `Run` logs one `Warn`
+   `TestLostOfWaitingEraKeepsChain`, `TestLostAssignLostAssignOneStuck`,
+   `TestRevokeHandoffLateResult`, `TestLostOwnershipHandoff`.
+10. **Concurrency bound.** At most `MaxConcurrency` Handler calls
+    run at once in the whole `Run`, with either ordering. Only the Handler call
+    holds a slot: a record waiting out a retry backoff, the failure log lines
+    and a DLQ produce hold none. Where the consumer streams, a retrying record
+    also holds its lane, so its own partition waits for the retry while other
+    partitions go on. `Run` logs one `Warn`
     when a poll spans more partitions than `MaxConcurrency`.
     Proof: `TestMaxConcurrencyBound`, `TestDLQHoldsNoSlotAndWaitsForAck`,
     `TestBackoffDoesNotHoldSlot`, `TestSlotNotHeldWhileLogging`,
-    `TestSemaphoreOnlyForByKey`, `TestMaxConcurrencyWarn`, `TestNoSlotAfterCancel`
-    (internal). Where `ByKey` streams, an abandoned handler keeps its slot until
+    `TestSemaphoreForBothOrderings`, `TestStreamSlotBound`, `TestBatchSlotBound`,
+    `TestMaxConcurrencyWarn`, `TestNoSlotAfterCancel`,
+    `TestStreamRetryBlocksOwnPartitionOnly`
+    (internal). Where the consumer streams, an abandoned handler keeps its slot until
     it returns. Proof: `TestAbandonedHandlerKeepsSlot`,
     `TestStreamingMaxConcurrencyWarn` (internal).
 11. **Failure isolation.** With `ByKey`, a key that is retrying or dead-lettering
@@ -210,18 +228,25 @@ cluster, Apache Kafka and Redpanda.
     a stalled key holds its window entries and, with a window or `MaxConcurrency`
     of one, can keep another key from starting.
     Proof: `TestFailingKeyIsolated`, `TestKeyedDLQConfirmedBeforeCommit`.
-12. **Prefix commit.** With `ByKey`, the commit is offset plus one of the last
+12. **Prefix commit.** The commit is offset plus one of the last
     record of the contiguous settled prefix of the records received, per
-    partition; offset gaps (compaction, transaction markers) do not matter.
+    partition, with either ordering; offset gaps (compaction, transaction
+    markers) do not matter.
     Records settled beyond a gap are handled again after a crash or restart.
     Proof: `TestKeyCommitContiguousPrefix`, `TestCrashRedeliversBeyondPrefix`,
-    `TestPrefixSkipsOffsetGaps` (internal). Where `ByKey` streams, the records
+    `TestPrefixSkipsOffsetGaps` (internal). Where the consumer streams, the records
     received are those of the current ownership of the partition.
-13. **Errors.** With `ByKey`, a record that cannot be settled (no `DLQTopic`, DLQ
-    produce failed, `runtime.Goexit`) stops `Run`: the other lanes are cancelled,
-    every partition's settled prefix is committed first, and `Run` returns the
-    error naming topic, partition and offset.
-    Proof: `TestKeyFailureNoDLQStopsRun`, `TestKeyGoexitStopsRun`. Where `ByKey`
+13. **Errors.** A record that cannot be settled (no `DLQTopic`, DLQ
+    produce failed, `runtime.Goexit`) stops `Run`: with `ByKey` or where the
+    consumer streams the other lanes are cancelled, and every partition's
+    settled prefix is committed first, best effort under the ownership and
+    deadline rules of guarantee 18 — a final commit the broker refuses because
+    ownership moved is logged and its records are handled again, and a handler
+    still running when `DrainTimeout` ends is abandoned and its record
+    redelivered — then `Run` returns the error naming topic, partition and
+    offset. On the batch paths the current batch finishes first and the
+    settled prefixes are committed.
+    Proof: `TestKeyFailureNoDLQStopsRun`, `TestKeyGoexitStopsRun`. Where the consumer
     streams, the stop drains as in guarantee 18. A failure reported after its
     handler was abandoned or its partition lost is logged and does not stop
     `Run`; the record is redelivered. Proof: `TestStreamingDLQFailureDrains`,
@@ -234,8 +259,9 @@ cluster, Apache Kafka and Redpanda.
     hook must return normally: `runtime.Goexit` stops `Run` as in a handler (from
     `OnCommit` on the batch paths the goroutine that called `Run` exits). No hook
     starts after `Run` returns. `Run` releases the locks that handling and
-    committing a record take before it calls a hook. Where `ByKey` streams one
-    barrier stays: a revoke and a shutdown take turns, a revoke's `OnCommit` and
+    committing a record take before it calls a hook. Where the consumer
+    streams, one barrier stays: a revoke and a shutdown take turns, a revoke's
+    `OnCommit` and
     `OnDrain` and a shutdown's `OnCommit` run inside that turn, and franz-go lets
     no poll return and does not rejoin until the revoke callback returns. A hook
     must not wait for the `Run` that fired it, nor close, or leave the group
@@ -246,7 +272,7 @@ cluster, Apache Kafka and Redpanda.
     cancel is seen. `OnCommit` fires once per partition per commit attempt, after
     the commit returns or its local wait expires, never for zero records; check
     `Err` before reading its numbers as committed. On the batch paths it runs on
-    `Run`'s goroutine. Where `ByKey` streams the committing goroutine waits for
+    `Run`'s goroutine. Where the consumer streams, the committing goroutine waits for
     it, and a late reply fires nothing; `OnWindowFull` fires once each time a
     partition's fetch is paused; `OnDrain` fires once per topic for each revoke,
     loss or shutdown that takes partitions of it, with the reason
@@ -255,7 +281,7 @@ cluster, Apache Kafka and Redpanda.
     while a revoke or a shutdown drains it, before its final commit is sent, is
     reported once, as lost; a loss after that leaves the revoke's or shutdown's
     reason. A record settled while draining and then lost is in neither `Drained`
-    nor `Cancelled`, but is redelivered. Where `ByKey` streams,
+    nor `Cancelled`, but is redelivered. Where the consumer streams,
     `runtime.Goexit` in any hook stops `Run` with an error, except in a hook run
     for an abandoned handler, which is only logged. A slow hook delays the
     goroutine that waits for it (a slow background `OnCommit` only the next
@@ -275,13 +301,16 @@ cluster, Apache Kafka and Redpanda.
 
 ### Streaming
 
-`Ordering: ByKey` streams when the client uses the classic group protocol, every
+`Ordering: ByKey` streams, and `Ordering: ByPartition` streams only when
+`Config.PartitionWindow` is set (0 keeps the batch path, with no handler cap and
+`Config.MaxConcurrency` and `Config.DrainTimeout` rejected), when the
+client uses the classic group protocol, every
 balancer is cooperative (the default), `ClientOpts` sets none of
 `OnPartitionsAssigned`, `OnPartitionsRevoked` and `OnPartitionsLost`, and its
 options were not replayed from another `Run`'s client. Otherwise (an eager
-balancer, `kgo.ServerSideBalancer`, a callback of yours) `ByKey` keeps the batch
-behaviour of guarantees 4 to 6, `Run` logs why once, and guarantees 15 to 18 do
-not apply. `Run` never replaces your callbacks. In that batch fallback, if you
+balancer, `kgo.ServerSideBalancer`, a callback of yours) the consumer keeps the
+batch behaviour of guarantees 4 to 6, `Run` logs why once, and guarantees 15 to
+18 do not apply. `Run` never replaces your callbacks. In that batch fallback, if you
 set no `OnPartitionsAssigned`, newly assigned partitions wait for the current
 batch. A custom balancer is trusted to report whether it is cooperative.
 A `kgo.MaxVersions` that caps `OffsetCommit` below v1 is no fallback: `Run`
@@ -292,14 +321,19 @@ Proof: `TestStreamingEligibility`, `TestIneligibleKeepsBatch`,
 `TestSelectionKeepsSASLOpen`, `TestFallbackAssignWaitsForBatch`. The tests of
 guarantees 15 to 18 that inject broker faults run on kfake only.
 
-15. **Window.** At most `PartitionWindow` records (default 1000) of a partition
-    are queued, running or settled and not yet confirmed committed. A full
+15. **Window.** At most `PartitionWindow` records of a partition (1000 by
+    default with `ByKey`; a streaming `ByPartition` takes the window you set)
+    are queued, running or settled and not yet confirmed committed. A
+    streaming `ByPartition` partition holding 4 MiB of keys and values is
+    paused too; a `ByKey` partition is paused by its window alone, so its
+    window counts records, not bytes. A full
     partition's fetch is paused; it resumes once the records held beyond the
-    window have entered it and at most half of it is in use. A resumed
+    window have entered it, at most half of it is in use and, for a partition
+    paused on bytes, it holds at most half the byte bound. A resumed
     partition is fetched only after the broker answers the fetch in flight,
-    which with idle partitions beside it lasts up to `kgo.FetchMaxWait`: where
-    `ByKey` streams, offsetkeeper bounds that wait at 500ms, the Java client's
-    default, and a `ClientOpts` value wins. Beyond the window
+    which with idle partitions beside it lasts up to `kgo.FetchMaxWait`:
+    offsetkeeper bounds that wait at 500ms, the Java client's
+    default, in every Run, the batch path included, and a `ClientOpts` value wins. Beyond the window
     `Run` holds at most one poll (500 records) per paused partition; franz-go's
     own fetch buffers are separate. franz-go drops a paused partition's buffered
     fetch and fetches it again after the resume, which costs memory and fetch
@@ -310,12 +344,12 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     to its final commit); up to `PartitionWindow` unfinished
     handlers or dead-letter produces per such loss remain until they return.
     `Run` stops waiting for them after `DrainTimeout` and logs their number at
-    `Error`. The bounds count records, not bytes: franz-go decodes a fetch batch
-    into one block, so a single retained record keeps its whole batch in memory:
-    at worst `PartitionWindow` batches per partition for the admitted ledger,
-    plus the batches of the separately held poll (up to 500 records, so up to 500
-    batches, per paused partition).
+    `Error`. The record bounds do not bound bytes: franz-go decodes a fetch batch
+    into one block, so a single retained record keeps its whole batch in memory,
+    and the 4 MiB byte bound counts keys and values, not those blocks: a single
+    huge record can still exceed it.
     Proof: `TestWindowBound`, `TestWindowResumesAfterCommit`, `TestFetchMaxWaitDefault`,
+    `TestStreamByteBoundPauses`, `TestStreamBytesDoNotPauseKey`,
     `TestResumeAfterRevokeWhilePaused`, `TestHeldBoundManyPartitions`,
     `TestDeadEraDropsQueued`, `TestRepeatedLossStuckDLQRetention`,
     `TestCrashRedeliversBeyondPrefix`, `TestCrashReplayWithinWindow`,
@@ -354,7 +388,8 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     generation whose revocations it has processed. Commits are sent while records
     are being handled; background commits start at most every 100ms (client
     retries inside one commit are not spaced by this), except that a commit goes
-    out at once when half a partition's window has settled, so a full window is
+    out at once when half a partition's window has settled, or for a streaming
+    `ByPartition` partition half its 4 MiB byte bound, so a full window is
     freed as soon as its settled half is, not one 100ms floor later. One
     background commit may be two concurrent requests, one for topics with an id
     and one for topics without. A commit is bounded at 10s; one that times out may or may not have
@@ -407,7 +442,7 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     `TestCommitResultMatchedByTopicID`, `TestZeroTopicIDCommitsByName`,
     `TestMixedIdentityCommitsSeparately`, `TestForcedZeroIDTakeover`,
     `TestStreamingStaticMembershipFenced`, `TestCommitErrorRearms`,
-    `TestHalfWindowSettledCommitsAtOnce`,
+    `TestHalfWindowSettledCommitsAtOnce`, `TestHalfByteBoundSettledCommitsAtOnce`,
     `TestCommitFatalErrorStopsRun`, `TestTransientCommitErrors`,
     `TestPermanentDialClassification`, `TestFirstReadEOFClassification`,
     `TestMissingResultWarnsOnce`, `TestCommitDoesNotCrossTopicRecreation`,
@@ -449,11 +484,11 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     delivered by a poll always stops `Run`, a poll that a cancel ended included:
     `Run` then returns an error, not nil. Backward means `ResetTo` below
     `ConsumedTo` on the batch paths, and `ResetTo` below
-    `max(next, ConsumedTo)` where `ByKey` streams, `next` being one past the
+    `max(next, ConsumedTo)` where the consumer streams, `next` being one past the
     last record the partition received, held records included. A topic stopped
     as recreated is not covered (guarantee 17).
 
-    Where `ByKey` streams, a poll is checked as soon as it returns, and the lock
+    Where the consumer streams, a poll is checked as soon as it returns, and the lock
     that check takes is where the ledger is sampled and the cutoff for new
     commits. First, a notice seals its partition if the partition then has
     uncommitted records (whatever `ResetTo`: even `ResetTo == ConsumedTo` can
@@ -522,7 +557,7 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
 - **Exactly-once side effects.** Make handlers idempotent.
 - **Order across partitions.**
 - **Skipping records settled beyond an unsettled one after a crash.** The commit
-  is the contiguous prefix, so with `ByKey` a restart handles those records again.
+  is the contiguous prefix, so a restart handles those records again.
 - **Protection when `ClientOpts` weaken acks** (for example `kgo.RequiredAcks`
   below all, or disabling idempotence). Such options void guarantees 3, 7 and 8.
 - **Handler batches longer than the rebalance timeout** (batch paths only). A poll batch, retries

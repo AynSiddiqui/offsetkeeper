@@ -10,9 +10,10 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// Streaming ByKey: each owned partition has one current era (part) holding its
-// ledger of records, one goroutine per key lane with records queued, and for
-// each record a child goroutine that settles it.
+// Streaming: each owned partition has one current era (part) holding its
+// ledger of records, one goroutine per lane with records queued, and for
+// each record a child goroutine that settles it. A lane is a key of ByKey and
+// the one constant lane of ByPartition.
 
 // laneKey names a key lane of a partition. A nil key is a lane of its own, apart
 // from the empty key.
@@ -39,7 +40,14 @@ type part struct {
 	lanes   map[laneKey]*lane
 	paused  bool
 	next    int64 // offset+1 of the last record received, admitted or held; 0 for a fresh era
+	prev    int64 // next, before the last poll that brought records; 0 until then
+	bytes   int   // key and value bytes of the window and the held
 	settled int   // done records in the window, for the commit at half of it
+	done    int   // their key and value bytes, for the commit at half the byte bound
+
+	committed int64 // the offset the group committed for this era; 0 until its first commit
+
+	warnedSkip int64 // the log start this ownership last warned about; 0 for none
 
 	topicID [16]byte // its records' topic id, zero while it commits by name
 
@@ -132,6 +140,7 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	over := w.ctx.Err() != nil
 	ids, mixed, fatal := w.sealResets(fetches) // first: see there
 	w.logFetchErrors(fetches, over, fatal)
+	w.warnSkips(fetches, mixed)
 	if !over {
 		w.suspectRecreated(fetches)
 	}
@@ -139,7 +148,7 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	byPart := byPartition(fetches)
 	var changed []topicPart
 	defer func() { // after the unlock below
-		if len(byPart) > w.cfg.MaxConcurrency && !w.warned {
+		if w.sem != nil && len(byPart) > w.cfg.MaxConcurrency && !w.warned {
 			w.warned = true
 			w.cfg.Logger.Warn("offsetkeeper: Config.MaxConcurrency is below the partitions of one poll", "max_concurrency", w.cfg.MaxConcurrency, "partitions", len(byPart))
 		}
@@ -175,14 +184,17 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 		}
 		for _, r := range recs {
 			it := &item{rec: r, admitted: now}
+			p.bytes += len(r.Key) + len(r.Value)
 			if len(p.held) == 0 && len(p.window) < w.path.window {
 				w.enqueue(p, it)
 			} else {
 				p.held = append(p.held, it)
 			}
 		}
-		// A paused partition is not polled again, so held is at most one poll.
-		if !p.paused && (len(p.held) > 0 || len(p.window) >= w.path.window) {
+		// A paused partition is not polled again, so held is at most one poll. The
+		// byte bound, on a ByPartition Run, keeps window x record size x partitions
+		// off the heap; a ByKey window counts records alone.
+		if !p.paused && (len(p.held) > 0 || len(p.window) >= w.path.window || w.cfg.Ordering == ByPartition && p.bytes >= windowBytes) {
 			p.paused = true
 			w.cl.PauseFetchPartitions(map[string][]int32{tp.topic: {tp.partition}})
 			full = append(full, WindowFullEvent{Topic: tp.topic, Partition: tp.partition, Limit: w.path.window})
@@ -259,6 +271,9 @@ func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mi
 		if mixed[tp] || p.topicID != noID && ids[tp] != noID && ids[tp] != p.topicID {
 			return
 		}
+		if len(fp.Records) > 0 {
+			p.prev = p.next // warnSkips compares with the offsets already received
+		}
 		for _, r := range fp.Records {
 			if r.Offset < p.next {
 				err := fmt.Errorf("offsetkeeper: %s/%d offset %d: not above %d, the last offset received (the log was truncated or diverged); reconcile the group's committed offsets, then restart Run", tp.topic, tp.partition, r.Offset, p.next-1)
@@ -322,10 +337,15 @@ func runHookWaited[E any](w *worker, name string, f func(E), e E) {
 	<-done
 }
 
-// enqueue appends it to p's window and its key's lane. mu is held.
+// enqueue appends it to p's window and its lane's queue. mu is held.
 func (w *worker) enqueue(p *part, it *item) {
 	p.window = append(p.window, it)
-	k := laneKey{key: string(it.rec.Key), isNil: it.rec.Key == nil}
+	// One constant lane per partition for ByPartition: its records settle one
+	// at a time in offset order. ByKey names a lane by the record's key.
+	k := laneKey{}
+	if w.cfg.Ordering == ByKey {
+		k = laneKey{key: string(it.rec.Key), isNil: it.rec.Key == nil}
+	}
 	l := p.lanes[k]
 	if l == nil {
 		l = &lane{}
@@ -345,11 +365,16 @@ func (w *worker) dispatch(p *part, k laneKey, l *lane) {
 }
 
 // popCommitted drops the first k records of p, which a commit covered, moves
-// held records into the room and resumes the fetch once the held ones are gone
-// and at most half the window is in use. mu is held.
+// held records into the room, resumes the fetch once the held ones are gone
+// and at most half the window is in use, and signals urgent again for a
+// settled half of the leading settled run the pop leaves in place. mu is held.
 func (w *worker) popCommitted(p *part, k int) {
 	if w.parts[p.tp] != p {
 		return
+	}
+	for _, it := range p.window[:k] {
+		p.bytes -= len(it.rec.Key) + len(it.rec.Value)
+		p.done -= len(it.rec.Key) + len(it.rec.Value)
 	}
 	p.window = slices.Delete(p.window, 0, k)
 	p.settled -= k
@@ -360,9 +385,25 @@ func (w *worker) popCommitted(p *part, k int) {
 	if p.held = slices.Delete(p.held, 0, n); len(p.held) == 0 {
 		p.held = nil
 	}
-	if p.paused && p.held == nil && len(p.window) <= w.path.window/2 {
+	if p.paused && p.held == nil && len(p.window) <= w.path.window/2 && (w.cfg.Ordering == ByKey || p.bytes <= windowBytes/2) {
 		p.paused = false
 		w.cl.ResumeFetchPartitions(map[string][]int32{p.tp.topic: {p.tp.partition}})
+	}
+	// A commit covers the prefix its claims read, and settles that landed while
+	// the request was in flight stay settled past the pop: runRecord signals
+	// urgent once per crossing, so nothing signals again for those, and they
+	// would wait out the floor. Signal urgent for a settled half the pop leaves
+	// in place, so the next attempt commits it at once — but only for the
+	// leading settled run: records settled behind an unsettled head cannot be
+	// committed until that head settles, and signalling for them would have
+	// the committer spin on the gap (the default ByKey with one slow key).
+	// With large records the window holds too few of them for the record count
+	// to cross at all.
+	if prefixLen(p.window) >= max(1, w.path.window/2) || w.cfg.Ordering == ByPartition && p.done >= windowBytes/2 {
+		select {
+		case w.urgent <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -551,7 +592,12 @@ func (w *worker) runRecord(p *part, it *item) bool {
 		// Once per crossing, so a failing commit is not hammered: the window is
 		// freed by commits, and the floor of an attempt in flight would otherwise
 		// cap a partition at about window/10 records per second.
-		if p.settled++; p.settled == max(1, w.path.window/2) {
+		n := len(it.rec.Key) + len(it.rec.Value)
+		p.settled++
+		p.done += n
+		// Half the byte bound counts too: a partition paused on bytes holds fewer
+		// than half a window of records and would wait out the floor each time.
+		if p.settled == max(1, w.path.window/2) || w.cfg.Ordering == ByPartition && p.done >= windowBytes/2 && p.done-n < windowBytes/2 {
 			select {
 			case w.urgent <- struct{}{}:
 			default:

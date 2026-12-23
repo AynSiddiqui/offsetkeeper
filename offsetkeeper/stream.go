@@ -12,11 +12,18 @@ import (
 
 const defaultPartitionWindow = 1000
 
-// path is how a ByKey Run consumes, decided once while its client is created.
-// ByPartition leaves it zero.
+// windowBytes is the other pause bound of a streaming ByPartition partition:
+// keys and values held beyond it pause the fetch even with window slots left,
+// so a large record cannot grow the heap with the window. A ByKey partition is
+// paused by its window alone; its window counts records, not bytes.
+const windowBytes = 4 << 20
+
+// path is how a streaming-eligible Run consumes, decided once while its client
+// is created. Both orderings select a path; an ineligible client keeps the
+// batch path with why set.
 type path struct {
 	on        bool   // streaming; false: the batch path
-	why       string // why not, when ByKey is not streaming
+	why       string // why not, when the Run is not streaming
 	window    int
 	drain     time.Duration
 	grace     time.Duration // before drain ends, handler contexts are cancelled
@@ -101,6 +108,11 @@ func (w *worker) ineligible(cl *kgo.Client) string {
 }
 
 func (w *worker) selectPath(cl *kgo.Client) path {
+	if w.cfg.Ordering == ByPartition && w.cfg.PartitionWindow == 0 {
+		// Streaming ByPartition is opt-in: 0 keeps the batch path exactly as
+		// before, with no handler cap.
+		return path{why: "Config.PartitionWindow is 0 (ByPartition streams only when it is set)"}
+	}
 	if why := w.ineligible(cl); why != "" {
 		return path{why: why}
 	}
@@ -137,7 +149,6 @@ func (w *worker) streams(cl *kgo.Client) bool {
 func (w *worker) logPath() {
 	p := w.path
 	switch {
-	case w.cfg.Ordering != ByKey:
 	case !p.on:
 		var ignored []string
 		if w.cfg.PartitionWindow != 0 {
@@ -146,9 +157,17 @@ func (w *worker) logPath() {
 		if w.cfg.DrainTimeout != 0 {
 			ignored = append(ignored, "Config.DrainTimeout")
 		}
-		w.cfg.Logger.Info("offsetkeeper: ByKey keeps the batch path", "reason", p.why, "ignored", ignored)
+		w.cfg.Logger.Info("offsetkeeper: "+orderingName(w.cfg.Ordering)+" keeps the batch path", "reason", p.why, "ignored", ignored)
 	case p.drain >= p.rebalance-commitTimeout:
 		w.cfg.Logger.Warn("offsetkeeper: DrainTimeout plus a commit reaches kgo.RebalanceTimeout; the group may evict this member during a revoke",
 			"drain_timeout", p.drain, "commit_timeout", commitTimeout, "rebalance_timeout", p.rebalance)
 	}
+}
+
+// orderingName names o for a log line.
+func orderingName(o Ordering) string {
+	if o == ByKey {
+		return "ByKey"
+	}
+	return "ByPartition"
 }
