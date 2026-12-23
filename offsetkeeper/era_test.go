@@ -511,6 +511,52 @@ func TestPopCommittedResignalsUrgent(t *testing.T) {
 	}
 }
 
+// TestPopCommittedGapDoesNotResignal: settled records stuck behind an
+// unsettled one cannot be committed until the one ahead of them settles, so a
+// pop that leaves settled records behind an unsettled head must not signal
+// urgent: the committer would spin on the gap. This is exactly the default
+// ByKey with one slow key: records of other keys settle behind the held one,
+// and the settled count alone cannot tell that the window cannot advance.
+// Once the gap closes and the leading settled run crosses half the window,
+// the pop signals again.
+func TestPopCommittedGapDoesNotResignal(t *testing.T) {
+	g := newGated()
+	w := engine(t, g, func(c *Config) { c.Ordering, c.PartitionWindow = ByKey, 4 })
+	assign(w, 0)
+	feed(w, 0, 0, "a0", "b1", "c2", "d3")
+	// Release everything but b1: a0, c2 and d3 settle around the held one.
+	// The second settle crosses half the window and signals once: drain that
+	// token before the pop.
+	g.release("a0", "c2", "d3")
+	eventually(t, "a0, c2 and d3 settled behind the held b1", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		p := w.parts[topicPart{"t", 0}]
+		return p != nil && p.settled == 3
+	})
+	if !urgentToken(w) {
+		t.Fatal("crossing half the window signalled no urgent")
+	}
+	w.mu.Lock()
+	p := w.parts[topicPart{"t", 0}]
+	w.popCommitted(p, 1) // the commit covered a0: c2 and d3 stay settled behind b1
+	w.mu.Unlock()
+	if urgentToken(w) {
+		t.Error("a pop leaving settled records behind an unsettled head signalled urgent; the committer would spin on the gap")
+	}
+	// Once b1 settles too, the leading settled run crosses half the window and
+	// the pop signals again.
+	g.release("b1")
+	eventually(t, "b1 settled", func() bool { return prefix(w, 0) == 3 })
+	w.mu.Lock()
+	p = w.parts[topicPart{"t", 0}]
+	w.popCommitted(p, 1) // the commit covered b1: c2 and d3 lead the window
+	w.mu.Unlock()
+	if !urgentToken(w) {
+		t.Error("a pop leaving half the window settled in a row signalled no urgent")
+	}
+}
+
 // TestBatchSlotBound: the batch path honours MaxConcurrency for ByKey; a
 // ByPartition batch runs uncapped, and Run rejects MaxConcurrency with it.
 func TestBatchSlotBound(t *testing.T) {
