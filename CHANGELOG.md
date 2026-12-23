@@ -8,8 +8,6 @@ Upgrade note: no exported identifier changed, but the default `ByPartition` Run 
 
 ### Added
 
-- CLI: `offsetkeeper dlq replay -dry-run` takes `-max-rows N` (positive, `-dry-run` only, default 10,000) to bound the rows the preview prints: raising it lets a DLQ larger than the default cap preview clean, within the 30-second deadline. Every Fetch request is capped at 1 MiB, so a byte-heavy queue takes proportionally more requests and a slow or high-latency broker can still cut a large scan off, labelled incomplete; reaching the cap is incomplete even when it equals the record count, so a clean preview of N records needs `-max-rows` greater than N. `-max-rows` without `-dry-run` is a usage error and exits 2 before connecting. Contract guarantee 7.
-- CLI: `offsetkeeper dlq replay -dry-run` previews a bulk replay read-only. It accepts only the bare `-dry-run` or `-dry-run=true`, once, and refuses `-partition`/`-offset` before connecting. The preview sends no produce, offset commit, topic creation or group membership request, and every Metadata request uses v4 or above with auto-creation disabled. It prints each partition's retained start, saved checkpoint, exclusive end and effective range with a status, then the records the replay would publish with their decoded route, never payloads, keys or raw errors, bounded by a 30-second deadline and a row cap (10,000 rows by default; `-max-rows` adjusts it). A completed scan with no anomaly exits 0; a cap, deadline, cancellation, past-end or inconsistent checkpoint, a missing route or any anomaly exits non-zero as incomplete. The preview is advisory, not a reservation. Contract guarantee 7.
 - `Run` warns when records were deleted before they were handled: a poll that resumes a partition above the offsets already known for it logs one `Warn` per partition, ownership and log start, worded "log start is past the last known checkpoint, possible replay gap", naming the topic, partition, expected offset and new start. A streaming era compares with the last offset it received, so records already held in memory are not reported; a fresh era compares with the group's committed offset, so a rebalance onto a partition another member advanced does not warn. A compaction gap, a first start and a normal resume do not warn. The check cannot see inside the gap: a transactional topic whose gap held only control markers or aborted records can warn falsely. With no candidates the check copies no committed-offset map.
 
 ### Changed
@@ -20,9 +18,31 @@ Upgrade note: no exported identifier changed, but the default `ByPartition` Run 
 - **Redelivery.** After a crash, up to `PartitionWindow` previously started records per partition are handled again, not only the records beyond the committed prefix. Keep handlers idempotent (docs/IDEMPOTENCY.md).
 - **First error.** Where the consumer streams, `Run` returns the first processing error and stops; it no longer joins every error of the run. Log resets are still joined with it.
 - **Abandoned handlers.** A handler still running at `DrainTimeout` is abandoned: its partition's next owner can start the same records while the abandoned handler runs, so its effects can overlap the next owner's. `Run` logs the number at `Error`; the abandoned handler keeps its records and slot until it returns.
+- A streaming `ByPartition` Run also sends a background commit at once when half its 4 MiB byte bound has settled. Contract guarantee 17.
+- The 500ms `kgo.FetchMaxWait` that v0.6.0 set for streaming `ByKey` now applies to every Run, the batch path of the default `ByPartition` included. A `ClientOpts` value still wins.
+
+### Known issues
+
+Not new, now documented:
+
+- Where the consumer streams (`ByKey` by default, `ByPartition` with `Config.PartitionWindow`), `Run` can stop with an error when a commit fails with an error franz-go would not retry, or when a shutdown's final commit fails (guarantees 17 and 18); a background commit that times out or is refused for membership or a rebalance is retried instead. On the batch path `Run` returns an error when a commit fails or times out, for example while the group coordinator is down or a rejoin outlasts the batch's wait (guarantee 5). Run it under a supervisor that restarts it.
+- Where the consumer streams, commits are raw `OffsetCommit` requests: a `kgo.PreCommitFnContext` of yours does not run on them, and cannot veto them. It does on the batch path.
+- With default reset and client logging, `Run` can be silent when a topic does not exist, or when no broker is reachable at the start, and no dedicated alert is guaranteed. Records retention deleted before they were handled log a warning (see *Added* above), but the check is an offset comparison that cannot see inside the gap: a partition whose unread records were all deleted (the log is empty, which kgo strips from the fetch) stays silent, and a transactional topic whose gap held only control markers or aborted records can warn falsely. Alert on consumer group lag as well.
+
+## [v0.6.0] - 2026-12-24
+
+No exported identifier changed. Upgrade from v0.5.0: it fixes a handler error that could commit past a failed record.
+
+### Added
+
+- CLI: `offsetkeeper dlq replay -dry-run` takes `-max-rows N` (positive, `-dry-run` only, default 10,000) to bound the rows the preview prints: raising it lets a DLQ larger than the default cap preview clean, within the 30-second deadline. Every Fetch request is capped at 1 MiB, so a byte-heavy queue takes proportionally more requests and a slow or high-latency broker can still cut a large scan off, labelled incomplete; reaching the cap is incomplete even when it equals the record count, so a clean preview of N records needs `-max-rows` greater than N. `-max-rows` without `-dry-run` is a usage error and exits 2 before connecting. Contract guarantee 7.
+- CLI: `offsetkeeper dlq replay -dry-run` previews a bulk replay read-only. It accepts only the bare `-dry-run` or `-dry-run=true`, once, and refuses `-partition`/`-offset` before connecting. The preview sends no produce, offset commit, topic creation or group membership request, and every Metadata request uses v4 or above with auto-creation disabled. It prints each partition's retained start, saved checkpoint, exclusive end and effective range with a status, then the records the replay would publish with their decoded route, never payloads, keys or raw errors, bounded by a 30-second deadline and a row cap (10,000 rows by default; `-max-rows` adjusts it). A completed scan with no anomaly exits 0; a cap, deadline, cancellation, past-end or inconsistent checkpoint, a missing route or any anomaly exits non-zero as incomplete. The preview is advisory, not a reservation. Contract guarantee 7.
+
+### Changed
+
 - Docs: guarantee 17 now says a final commit of a revoke or shutdown checks the member id only and carries the member's current generation, which a join in flight may have moved after the prefix was read; guarantees 6 and 18 and the `Run` doc say the shutdown bounds assume caller code outside handlers — `Config.Hooks`, the log sink, kgo callbacks — returns.
-- A streaming Run sends a background commit at once when half a partition's window has settled, and a streaming `ByPartition` Run also at half the 4 MiB byte bound, instead of waiting out the 100ms floor of an attempt in flight: a full window used to be freed by at most one commit per 100ms, capping a partition at about window/10 records per second however fast the handlers are, and a partition paused on bytes, which holds fewer than half a window of records, would have waited out the floor each time. Contract guarantee 17.
-- Every Run now sets `kgo.FetchMaxWait` to 500ms, the Java client's default, instead of franz-go's 5s, the batch path of the default `ByPartition` included: a partition whose full window emptied resumes fetching about ten times sooner when idle partitions sit beside it. A `ClientOpts` `kgo.FetchMaxWait` still wins. Contract guarantee 15.
+- Streaming `ByKey` sends a background commit at once when half a partition's window has settled, instead of waiting out the 100ms floor of an attempt in flight: a full window used to be freed by at most one commit per 100ms, capping a partition at about window/10 records per second however fast the handlers are. Contract guarantee 17.
+- Streaming `ByKey` now sets `kgo.FetchMaxWait` to 500ms, the Java client's default, instead of franz-go's 5s: a partition whose full window emptied resumes fetching about ten times sooner when idle partitions sit beside it. A `ClientOpts` `kgo.FetchMaxWait` still wins. Contract guarantee 15.
 - The `MaxConcurrency` warning on the batch path no longer ends with a stale claim about one handler per partition.
 - `CONTRACT.md` guarantee 17 and `COMPATIBILITY.md` now claim only what was observed for an `OffsetCommit` v10 commit across a topic recreation: after the group coordinator has applied the recreation, the tested broker rejects the old topic id; before then a coordinator may accept the commit, and whether it can move the recreated topic's offset is not established.
 
@@ -42,9 +62,9 @@ Upgrade note: no exported identifier changed, but the default `ByPartition` Run 
 
 Not new, now documented:
 
-- Where the consumer streams (`ByKey` by default, `ByPartition` with `Config.PartitionWindow`), `Run` can stop with an error when a commit fails with an error franz-go would not retry, or when a shutdown's final commit fails (guarantees 17 and 18); a background commit that times out or is refused for membership or a rebalance is retried instead. On the batch path `Run` returns an error when a commit fails or times out, for example while the group coordinator is down or a rejoin outlasts the batch's wait (guarantee 5). Run it under a supervisor that restarts it.
-- Where the consumer streams, commits are raw `OffsetCommit` requests: a `kgo.PreCommitFnContext` of yours does not run on them, and cannot veto them. It does on the batch path.
-- With default reset and client logging, `Run` can be silent when a topic does not exist, or when no broker is reachable at the start, and no dedicated alert is guaranteed. Records retention deleted before they were handled log a warning (see *Added* above), but the check is an offset comparison that cannot see inside the gap: a partition whose unread records were all deleted (the log is empty, which kgo strips from the fetch) stays silent, and a transactional topic whose gap held only control markers or aborted records can warn falsely. Alert on consumer group lag as well.
+- With `ByPartition`, one poll (up to 500 records) is finished before the next. Under a backlog a poll can hold records of one partition only, so a member may work through its partitions one at a time.
+- With `ByPartition`, and with `ByKey` where it does not stream, `Run` returns an error when a commit fails or the commit times out, for example while the group coordinator is down. Streaming `ByKey` can also stop `Run` on a commit failure (guarantees 16 and 17). Run it under a supervisor that restarts it.
+- With default reset and client logging, `Run` can be silent when retention deleted records before they were handled, when a topic does not exist, or when no broker is reachable at the start, and no dedicated alert is guaranteed. Alert on consumer group lag as well.
 
 ## [v0.5.0] - 2026-12-11
 
@@ -151,7 +171,8 @@ First release.
 - `offsetkeeper dlq list` (streams rows, escapes free text) and `offsetkeeper dlq replay` (one record, or every record not yet replayed), with `-tls` and a 15s connection check.
 - `CONTRACT.md`, with a named test for every guarantee. Contract and edge-case suites run on kfake, Apache Kafka and Redpanda.
 
-[Unreleased]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.6.0...HEAD
+[v0.6.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.5.0...v0.6.0
 [v0.5.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.4.1...v0.5.0
 [v0.4.1]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.4.0...v0.4.1
 [v0.4.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.3.0...v0.4.0
