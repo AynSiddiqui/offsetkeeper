@@ -13,6 +13,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 - The `MaxConcurrency` warning on the batch path no longer ends with a stale claim about one handler per partition.
 - `CONTRACT.md` guarantee 17 and `COMPATIBILITY.md` now claim only what was observed for an `OffsetCommit` v10 commit across a topic recreation: after the group coordinator has applied the recreation, the tested broker rejects the old topic id; before then a coordinator may accept the commit, and whether it can move the recreated topic's offset is not established.
 
+### Fixed
+
+- CLI: `dlq replay` and `dlq list` refuse a `-dry-run` that the flag package would take as another flag's value (an exact `-dry-run`/`--dry-run`, or a `-dry-run=`/`--dry-run=` prefix) with exit 2 before connecting, instead of running a live replay; `-topic=-dry-run` still replays a topic literally named `-dry-run`. Contract guarantee 7.
+- `dlq replay -dry-run` prints one line per partition for which no checkpoint was reported and whose offset range is nonempty, saying a bulk replay starts at the retained start and may republish all retained visible records. Contract guarantee 7.
+
+### Known issues
+
+Not new, now documented:
+
+- With `ByPartition`, one poll (up to 500 records) is finished before the next. Under a backlog a poll can hold records of one partition only, so a member may work through its partitions one at a time.
+- With `ByPartition`, and with `ByKey` where it does not stream, `Run` returns an error when a commit fails or takes more than 10 seconds, for example while the group coordinator is down. Streaming `ByKey` can also stop `Run` on a commit failure (guarantees 16 and 17). Run it under a supervisor that restarts it.
+- With default reset and client logging, `Run` can be silent when retention deleted records before they were handled, when a topic does not exist, or when no broker is reachable at the start, and no dedicated alert is guaranteed. Alert on consumer group lag as well.
+
 ## [v0.5.0] - 2026-12-11
 
 Pre-1.0 behaviour change: no exported identifier was removed or changed, but `Run` can now stop with an error where v0.4 continued (a log reset, an `OffsetCommit` cap below v1), and `ByKey` streams by default, which changes when commits happen, when and where `OnCommit` runs, and how a revoke or a shutdown ends a handler. See *Changed*.

@@ -14,7 +14,9 @@ cluster, Apache Kafka and Redpanda.
    records of one partition are handled one at a
    time in offset order; the next starts only after the previous is settled,
    including across split fetches of the same partition.
-   Partitions run concurrently; there is no order across partitions.
+   Partitions run concurrently within one poll; under a backlog a poll can
+   hold records of one partition only, so a member may work through its
+   partitions one at a time. There is no order across partitions.
    With `Ordering: ByKey`, guarantee 9 replaces this one.
    Proof: `TestPartitionOrder`, `TestBatchSplitFetchSamePartition` (internal).
 3. **Settlement.** A handler returning nil settles the record. An error is
@@ -112,16 +114,25 @@ cluster, Apache Kafka and Redpanda.
    valid — never payloads, keys or raw broker errors. A 30-second
    deadline and a 10,000-row cap bound the scan; a cap, deadline, cancellation,
    past-end checkpoint, inconsistent observation, missing route or any other
-   anomaly exits 1 and is labelled incomplete, as does any runtime failure; a
-   completed scan with no anomaly exits 0; a usage error exits 2. Of the range
+   anomaly exits 1 and is labelled incomplete; a runtime failure also exits 1,
+   and may print only on stderr; a completed scan with no anomaly exits 0; a
+   usage error exits 2. Of the range
    statuses, only `past-end` and `inconsistent` are anomalies:
    `resume`, `first-or-expired-or-unavailable` and `retention-past-checkpoint`
    are informational; a record row with a malformed coordinate is also an
    anomaly and exits 1. Only a checkpoint past End is
    past-end: one at End is caught up, and a fully replayed DLQ previews clean
-   and exits 0. The flag accepts only the bare `-dry-run` or
+   and exits 0. A partition for which no checkpoint was reported prints one
+   line, only for a nonempty offset range, saying a bulk replay starts at the
+   retained start and may republish all retained visible records. The flag
+   accepts only the bare `-dry-run` or
    `-dry-run=true`, once, and rejects `-partition`/`-offset` with it before any
-   connection.
+   connection. A `-dry-run` that the flag package would consume, in `dlq replay`
+   or `dlq list`, as another flag's value (an exact `-dry-run`/`--dry-run`, or a `-dry-run=`/`--dry-run=`
+   prefix) is a usage error: exit 2 before any connection, with a fixed message
+   that echoes no value, instead of a live replay; `-topic=-dry-run` still
+   names a topic literally. Exit 1 means incomplete or failed; a failure may
+   print only on stderr.
 
    Proof: `TestDLQWriteConfirmedBeforeSourceCommit`,
    `TestReplayedRecordIsProcessedOnceMore`, `TestDLQNamesOriginalSource`,
@@ -129,7 +140,8 @@ cluster, Apache Kafka and Redpanda.
    Preview proof: `TestPreviewRanges`, `TestPreviewDecodeAgreement`,
    `TestPreviewUncertainty`, `TestPreviewIncomplete`, `TestPreviewFrozenParity`,
    `TestPreviewFlagsAndWire`, `TestPreviewMetadataFloor`,
-   `TestPreviewMultiBrokerFetchStall`.
+   `TestPreviewMultiBrokerFetchStall`, `TestPreviewSwallowedDryRun`,
+   `TestPreviewUnsetCheckpointWarns`.
    A stop between the DLQ ack and the source commit writes the dead letter again
    on redelivery.
 8. **Publish.** `Publisher.Publish` returns nil only after the broker has
