@@ -70,7 +70,10 @@ cluster, Apache Kafka and Redpanda.
    bounded at 10s and the group leave at 5s (a static member skips it), then
    kgo's close adds up to 2s,
    so about 17s after the cancel (handlers excluded; they are not bounded, and
-   neither are `OnPartitionsRevoked`/`Lost` callbacks set through `ClientOpts`).
+   neither are `OnPartitionsRevoked`/`Lost` callbacks set through `ClientOpts`,
+   `Config.Hooks`, the log sink or kgo callbacks such as a
+   `PreCommitFnContext` function: the bound assumes caller code outside
+   handlers returns).
    While a group join or sync is in flight (the first join, or a rebalance),
    `Run` also waits for it: an unanswered join takes about 70s (10s
    `RequestTimeoutOverhead` + 60s `RebalanceTimeout`). An unanswered join is
@@ -341,10 +344,13 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     `TestTakenReleasedAfterHandoff`,
     `TestBrokerLossDuringShutdown` (kfake only).
 
-17. **Ownership and commits.** Every commit carries the member id and generation
-    under which its prefix was read, never an empty member, and the broker
-    rejects it once either is stale. The broker does not check partition
-    ownership itself: `Run` sends only for partitions it still owns under a
+17. **Ownership and commits.** Every commit carries a member id and generation,
+    never an empty member, and the broker rejects it once either is stale. A
+    background commit carries the pair under which its prefix was read; a final
+    commit of a revoke or a shutdown checks the member id only and carries the
+    member's current generation, which a join in flight may have moved after the
+    prefix was read. The broker does not check partition ownership itself: `Run`
+    sends only for partitions it still owns under a
     generation whose revocations it has processed. Commits are sent while records
     are being handled; background commits start at most every 100ms (client
     retries inside one commit are not spaced by this), except that a commit goes
@@ -415,7 +421,8 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     and stays until its session expires. `Run` returns
     within `DrainTimeout` plus 25s (two 10s commit waits and the 5s leave), plus
     up to 2s for kgo's close; a join or sync in flight is waited for as in
-    guarantee 6. A final commit refused because ownership moved (illegal
+    guarantee 6, and as there the bound assumes caller code outside handlers
+    returns. A final commit refused because ownership moved (illegal
     generation, unknown member, fenced instance, rebalance in progress, or
     membership already gone) is logged only; the records are handled again. Any
     other final commit failure is returned as `commit: …`, joined after the first

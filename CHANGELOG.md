@@ -11,6 +11,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ### Changed
 
+- Docs: guarantee 17 now says a final commit of a revoke or shutdown checks the member id only and carries the member's current generation, which a join in flight may have moved after the prefix was read; guarantees 6 and 18 and the `Run` doc say the shutdown bounds assume caller code outside handlers — `Config.Hooks`, the log sink, kgo callbacks — returns.
 - Streaming `ByKey` sends a background commit at once when half a partition's window has settled, instead of waiting out the 100ms floor of an attempt in flight: a full window used to be freed by at most one commit per 100ms, capping a partition at about window/10 records per second however fast the handlers are. Contract guarantee 17.
 - Streaming `ByKey` now sets `kgo.FetchMaxWait` to 500ms, the Java client's default, instead of franz-go's 5s: a partition whose full window emptied resumes fetching about ten times sooner when idle partitions sit beside it. A `ClientOpts` `kgo.FetchMaxWait` still wins. Contract guarantee 15.
 - The `MaxConcurrency` warning on the batch path no longer ends with a stale claim about one handler per partition.

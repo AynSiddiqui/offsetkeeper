@@ -389,15 +389,16 @@ type partBatch struct {
 // settled prefixes and leaves the group. The leave is best effort: a dynamic
 // member sends LeaveGroup; a static member (kgo.InstanceID) skips it and stays
 // until its session expires. Run returns within DrainTimeout plus 25s, plus up
-// to 2s for kgo's close, provided Config.Hooks return. A final commit refused
+// to 2s for kgo's close, provided caller code outside handlers returns:
+// Config.Hooks, the log sink and kgo callbacks. A final commit refused
 // because the group moved on is only logged. A dead-letter produce still
 // unanswered at the drain deadline is abandoned.
 //
 // On the batch paths, shutdown waits for in-flight handlers to return before
 // committing (there is no drain timeout; handlers must honour ctx). With an
-// unreachable broker Run returns about 17s after the cancel, not counting handler
-// time or ClientOpts OnPartitionsRevoked/Lost callbacks, which are unbounded
-// like handlers.
+// unreachable broker Run returns about 17s after the cancel, not counting
+// handler time, ClientOpts OnPartitionsRevoked/Lost callbacks, Config.Hooks,
+// the log sink or kgo callbacks, which are unbounded like handlers.
 //
 // A live batch's commit can wait for a rejoin for up to the larger of
 // RebalanceTimeout and 10s before the 10s commit clock starts. Cancelling Run
