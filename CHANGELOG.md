@@ -16,6 +16,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ### Fixed
 
+- CLI: `dlq replay` refuses a `-max-rows` that the flag package would take as another flag's value (an exact `-max-rows`/`--max-rows`, or a `-max-rows=`/`--max-rows=` prefix, as in `-topic -max-rows=1 -topic dlq`) with exit 2 before connecting, instead of running a live replay; `-topic=-max-rows` still replays a topic literally named `-max-rows`, and a repeated genuine `-max-rows` still parses. Contract guarantee 7.
 - A batch commit now counts as successful only when the broker confirms every requested partition: a response that leaves a partition out makes `Run` return an error instead of reporting success. Contract guarantee 4.
 - A handler error whose `Is` method matches every target no longer impersonates the internal revoked-or-lost sentinel: the record now fails with the handler's error (or dead-letters), instead of being left unsettled while `Run` polls on with no progress and no failure.
 - A live batch can wait up to its rebalance timeout (at least 10s) for a cooperative rejoin before the 10s commit clock starts. Cancellation starts that clock if it has not started yet. This avoids restarting a member solely because a healthy rejoin outlasts 10s. Contract guarantee 5.

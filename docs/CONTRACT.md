@@ -149,7 +149,10 @@ cluster, Apache Kafka and Redpanda.
    or `dlq list`, as another flag's value (an exact `-dry-run`/`--dry-run`, or a `-dry-run=`/`--dry-run=`
    prefix) is a usage error: exit 2 before any connection, with a fixed message
    that echoes no value, instead of a live replay; `-topic=-dry-run` still
-   names a topic literally. When the consumed value also fails to parse (for
+   names a topic literally. A swallowed `-max-rows` is refused the same way:
+   exit 2 before any connection, instead of a live replay; `-topic=-max-rows`
+   still names a topic literally, and a repeated genuine `-max-rows` still
+   parses. When the consumed value also fails to parse (for
    example `-max-rows -dry-run`), the reworded flag error `invalid value for
    -<flag>` answers first: still a fixed message that echoes nothing, still
    exit 2 before any connection. The `dlq list` refusal is its own message pointing
@@ -164,7 +167,7 @@ cluster, Apache Kafka and Redpanda.
    `TestPreviewUncertainty`, `TestPreviewIncomplete`, `TestPreviewFrozenParity`,
    `TestPreviewFlagsAndWire`, `TestPreviewMetadataFloor`,
    `TestPreviewMultiBrokerFetchStall`, `TestPreviewSwallowedDryRun`,
-   `TestPreviewUnsetCheckpointWarns`.
+   `TestPreviewSwallowedMaxRows`, `TestPreviewUnsetCheckpointWarns`.
    A stop between the DLQ ack and the source commit writes the dead letter again
    on redelivery.
 8. **Publish.** `Publisher.Publish` returns nil only after the broker has
