@@ -840,7 +840,10 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 	if err == nil {
 		return attempts, false, true, nil
 	}
-	if errors.Is(err, errEraEnded) {
+	// By identity, never errors.Is: the error may be a handler's own, whose Is
+	// method is caller code and must not impersonate this sentinel. Only
+	// acquireUnless returns it, and retryNotify hands it on unwrapped.
+	if err == errEraEnded {
 		return 0, false, false, nil
 	}
 	if ctx.Err() != nil {

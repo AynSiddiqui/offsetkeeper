@@ -32,6 +32,49 @@ import (
 // fastGroup lets a SIGKILLed member expire quickly on real brokers.
 var fastGroup = []kgo.Opt{kgo.SessionTimeout(6 * time.Second)}
 
+// impersonateAll claims every error target, including the internal sentinels a
+// handler can never see: its Is method is caller code.
+type impersonateAll struct{}
+
+func (impersonateAll) Error() string { return "handler error that matches every target" }
+func (impersonateAll) Is(error) bool { return true }
+
+// A handler error's Is method must not be able to impersonate the internal
+// era-ended sentinel: the failed record then came back "unsettled without an
+// error", the lane stopped, nothing was committed and Run kept polling with no
+// progress and no failure. Both orderings share the check, so both are covered.
+func TestHandlerErrorCannotImpersonateEraEnded(t *testing.T) {
+	for name, ordering := range map[string]offsetkeeper.Ordering{
+		"ByPartition": offsetkeeper.ByPartition,
+		"ByKey":       offsetkeeper.ByKey,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := harness.NewEnv(t, 1)
+			e.Produce(t, "r", 1)
+			var calls atomic.Int64
+			cfg := e.Cfg(func(_ context.Context, _ *kgo.Record) error {
+				calls.Add(1)
+				return impersonateAll{}
+			})
+			cfg.Ordering, cfg.MaxAttempts = ordering, 1
+			// A short bound: without the fix Run never fails, it loops.
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := offsetkeeper.Run(ctx, cfg)
+			if err == nil {
+				t.Fatalf("Run(%s) = nil, want the handler failure", name)
+			}
+			if !errors.Is(err, impersonateAll{}) {
+				t.Errorf("Run error %v does not wrap the handler error", err)
+			}
+			harness.MustContain(t, "Run error", err.Error(), "offset 0 failed after 1 attempt")
+			if n := calls.Load(); n != 1 {
+				t.Errorf("handler ran %d times, want 1: a failed record must stop Run", n)
+			}
+		})
+	}
+}
+
 // A record that fails after MaxAttempts without a DLQ stops Run; nothing at or
 // past it is committed or handled.
 func TestNoCommitPastFailedRecord(t *testing.T) {
