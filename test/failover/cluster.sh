@@ -2,11 +2,12 @@
 # Three-node KRaft cluster, RF 3, min ISR 2, for the failover harness.
 #
 # Ownership: every object this script creates carries a run id in its name:
-# okw-fo-k1-<id> .. okw-fo-k3-<id> and okw-fo-net-<id>. The id comes from
+# okw-fo-k1-<id> .. okw-fo-k3-<id> and okw-fo-net-<id>; the only volumes are the
+# containers' anonymous ones, which "rm -v" takes with them. The id comes from
 # OKW_FO_RUN (the harness generates one per run and passes it to every
 # invocation); a manual up without one generates a random id and prints it.
 # "down" removes exactly the names carrying this run's id, so no other run's
-# container, volume or network can ever be touched: there is no state to keep
+# container or network is touched: there is no state to keep
 # and nothing to prove, only names no one else can have. The host ports stay
 # fixed (127.0.0.1:29091-29093), so a second concurrent run fails to start
 # instead of colliding on names, and its teardown removes only its own (usually
@@ -17,6 +18,9 @@ set -euo pipefail
 runid=${OKW_FO_RUN:-}
 
 refuse() { echo "cluster.sh: $1" >&2; exit 1; }
+# docker reads a name filter as a regular expression: a "." in the id would
+# match, and remove, another run's objects.
+[[ $runid =~ ^[a-z0-9-]*$ ]] || refuse "OKW_FO_RUN may hold only a-z, 0-9 and -"
 
 # remove_run removes every container and network whose name carries this run's
 # id, containers first: the network still holds a broker while it is attached.

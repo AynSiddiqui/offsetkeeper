@@ -54,7 +54,7 @@ Every object the harness creates carries a random run id in its name:
 `okw-fo-k1-<id>` .. `okw-fo-k3-<id>` and `okw-fo-net-<id>`. `TestMain`
 generates the id (or takes `OKW_FO_RUN` from the environment) and passes it to
 every `cluster.sh` invocation, so `down` removes exactly the names carrying
-this run's id — no other run's container, volume or network can ever be
+this run's id — no other run's container or network can be
 matched. The host ports stay fixed (`localhost:29091-29093`): a second
 concurrent run fails to start instead of colliding on names, and its teardown
 removes only its own (usually no) names. `down` treats an already-absent object

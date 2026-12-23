@@ -25,7 +25,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// runID is this run's id, suffixing every container, volume and network the
+// runID is this run's id, suffixing every container and network the
 // cluster uses. TestMain sets it before any test runs; the tests name this
 // run's containers with broker, so a fault can only ever touch what this run
 // created.
