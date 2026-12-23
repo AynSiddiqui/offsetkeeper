@@ -31,23 +31,29 @@ var brokers = []string{"localhost:29091", "localhost:29092", "localhost:29093"}
 var t0 time.Time
 
 func TestMain(m *testing.M) {
-	cluster := func(args ...string) {
+	run := func(args ...string) error {
 		cmd := exec.Command("./cluster.sh", args...)
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-		if err := cmd.Run(); err != nil {
-			fmt.Fprintf(os.Stderr, "cluster.sh %s: %v\n", strings.Join(args, " "), err)
-			os.Exit(1)
+		return cmd.Run()
+	}
+	down := func() {
+		if err := run("down"); err != nil {
+			fmt.Fprintf(os.Stderr, "cluster.sh down: %v\n", err)
 		}
 	}
-	cluster("down") // start from a clean slate; it removes only okw-fo-* names
-	cluster("up")
+	down() // start from a clean slate; it removes only okw-fo-* names
+	if err := run("up"); err != nil {
+		fmt.Fprintf(os.Stderr, "cluster.sh up: %v\n", err)
+		down() // a partial start can still leave containers behind
+		os.Exit(1)
+	}
 	if !waitBrokers() {
 		fmt.Fprintln(os.Stderr, "the cluster did not answer metadata within 3m")
-		cluster("down")
+		down()
 		os.Exit(1)
 	}
 	code := m.Run()
-	cluster("down")
+	down()
 	os.Exit(code)
 }
 
@@ -78,6 +84,24 @@ func docker(args ...string) error {
 	out, err := exec.Command("docker", args...).CombinedOutput()
 	logf("docker %s: %s %v", strings.Join(args, " "), strings.TrimSpace(string(out)), err)
 	return err
+}
+
+// waitForState polls docker inspect until the container's running and paused
+// flags match, for up to 15s. A fault whose command returned an error, or whose
+// state never reached the intended one, is reported by the caller.
+func waitForState(c string, running, paused bool) bool {
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		out, err := exec.Command("docker", "inspect", "-f", "{{.State.Running}} {{.State.Paused}}", c).Output()
+		if err == nil {
+			var r, p bool
+			if _, serr := fmt.Sscanf(string(out), "%t %t", &r, &p); serr == nil && r == running && p == paused {
+				return true
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return false
 }
 
 // short collapses an error to one line of at most 160 characters.
