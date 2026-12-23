@@ -366,7 +366,12 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     protocol or configuration error) stops `Run`. As franz-go treats them, that
     includes an EOF on a connection's first read (often a TLS or SASL
     misconfiguration; `kgo.AlwaysRetryEOF` in `ClientOpts` retries it) and a
-    dial that cannot succeed (no such host, permission denied).
+    dial that cannot succeed (no such host, permission denied). Once this `Run`
+    has confirmed a commit, however, its configuration is proven, so an EOF on a
+    connection's first read is a broker that died mid-connection rather than a
+    misconfiguration: it is retried like the other transient connection errors
+    and the records stay uncommitted meanwhile. A dial that cannot succeed and a
+    fatal code the broker reports still stop `Run` either way.
     No new background commit is sent while an earlier request is still
     outstanding; the final commit of a revoke or shutdown does not wait for it.
     Exception to ordering: any attempt that was sent and not answered, including

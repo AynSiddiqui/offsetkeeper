@@ -128,11 +128,17 @@ type Config struct {
 	// ClientOpts are extra kgo options (TLS, SASL, tuning). offsetkeeper appends
 	// its own group, commit and rebalance opts last, so those cannot be undone.
 	// Setting a partition callback or an eager balancer keeps ByKey on the batch
-	// path (see ByKey). Where ByKey streams, a commit that fails as franz-go
-	// would not retry stops Run: for example an EOF on a connection's first read,
-	// often a TLS or SASL misconfiguration (kgo.AlwaysRetryEOF retries it), or a
-	// dial that cannot succeed (no such host, permission denied). A refused or
-	// timed out connection is retried.
+	// path (see ByKey). Where ByKey streams, before this Run has confirmed a
+	// commit, a commit that fails as franz-go would not retry stops Run: for
+	// example an EOF on a connection's first read, often a TLS or SASL
+	// misconfiguration (kgo.AlwaysRetryEOF retries it), or a dial that cannot
+	// succeed (no such host, permission denied). A refused or timed out
+	// connection is retried. Once a commit has succeeded, the configuration is
+	// proven, so a first-read EOF — a broker killed mid-connection rather than a
+	// misconfiguration — is retried like the other transient connection errors
+	// and the records stay uncommitted meanwhile; a dial that cannot succeed
+	// and a fatal code the broker reports (authorization, for example) still
+	// stop Run.
 	// Producer options are not protected: kgo.RequiredAcks(kgo.LeaderAck()) or
 	// kgo.NoAck(), and kgo.DisableIdempotentWrite, weaken the DLQ produce and void
 	// the guarantee that a dead letter is durable before its source is committed.
@@ -242,8 +248,12 @@ func (c Config) withDefaults() (Config, error) {
 type worker struct {
 	cfg    Config
 	cl     *kgo.Client
-	sem    chan struct{}              // MaxConcurrency handler slots; nil means no bound (ByPartition)
-	closed atomic.Bool                // set when Run is returning: no hook starts after it
+	sem    chan struct{} // MaxConcurrency handler slots; nil means no bound (ByPartition)
+	closed atomic.Bool   // set when Run is returning: no hook starts after it
+	// proven is set once this Run has confirmed a commit, so its broker
+	// addresses, TLS and SASL worked: a connection error since then is a broker
+	// that died, not a misconfiguration (commit.go, transient).
+	proven atomic.Bool
 	urgent chan struct{}              // cap 1: a window just reached half full of settled records, so commit now
 	warned bool                       // MaxConcurrency Warn logged; set on the batch and streaming paths
 	path   path                       // ByKey path, selected while the client is created
