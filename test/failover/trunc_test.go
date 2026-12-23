@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,10 +17,44 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
+// captureHandler collects a Run's log lines, so the test can assert which
+// consumption path the library selected for each group.
+type captureHandler struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (h *captureHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.msgs = append(h.msgs, r.Message)
+	return nil
+}
+func (h *captureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *captureHandler) WithGroup(string) slog.Handler      { return h }
+
+// contains reports whether any logged line contains sub.
+func (h *captureHandler) contains(sub string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, m := range h.msgs {
+		if strings.Contains(m, sub) {
+			return true
+		}
+	}
+	return false
+}
+
 // TestTruncation makes a real unclean leader election truncate the log under
-// two running consumers (CONTRACT.md guarantee 19). Both Runs must stop with an
-// error wrapping *kgo.ErrDataLoss within 45s of the truncation, and neither
-// group may move the committed offset it held at the truncation (150).
+// three running consumers (CONTRACT.md guarantee 19): the two streaming
+// orderings under the new default, and a forced cooperative batch variant on
+// the classic protocol, the path the slow-rejoin stall lived on, which must
+// keep its coverage. Every Run must stop with an error wrapping
+// *kgo.ErrDataLoss within 45s of the observed election, the log end must have
+// shrunk below the committed 150, the reset must land within the truncated
+// log, and no group may move the committed offset it held at the truncation
+// (150), not even between samples.
 func TestTruncation(t *testing.T) {
 	t0 = time.Now()
 	topic := fmt.Sprintf("trunc-%d", time.Now().Unix())
@@ -29,7 +64,7 @@ func TestTruncation(t *testing.T) {
 		"--replica-assignment", "1:2", "--config", "min.insync.replicas=1", "--config", "unclean.leader.election.enable=true"); err != nil {
 		t.Fatalf("create topic %s: %v", topic, err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RequiredAcks(kgo.LeaderAck()), kgo.DisableIdempotentWrite(), kgo.MetadataMinAge(200*time.Millisecond))
 	if err != nil {
@@ -57,14 +92,29 @@ func TestTruncation(t *testing.T) {
 			t.Fatalf("produce %d..%d = %v", from, from+n-1, err)
 		}
 	}
-	groups := map[string]offsetkeeper.Ordering{topic + "-part": offsetkeeper.ByPartition, topic + "-key": offsetkeeper.ByKey}
+	// The forced-batch variant keeps the batch path with a caller partition
+	// callback while the default cooperative-sticky balancer keeps the group on
+	// the classic protocol.
+	batchLog := &captureHandler{}
+	partLog, keyLog := &captureHandler{}, &captureHandler{}
+	groups := map[string]struct {
+		ord  offsetkeeper.Ordering
+		opts []kgo.Opt
+		log  *captureHandler
+	}{
+		topic + "-part": {ord: offsetkeeper.ByPartition, log: partLog},
+		topic + "-key":  {ord: offsetkeeper.ByKey, log: keyLog},
+		topic + "-batch": {ord: offsetkeeper.ByPartition,
+			opts: []kgo.Opt{kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) {})},
+			log:  batchLog},
+	}
 	var mu sync.Mutex
 	returned := map[string]error{} // group -> the error its Run returned
 	var wg sync.WaitGroup
-	for g, ord := range groups {
+	for g, tc := range groups {
 		wg.Go(func() {
-			err := offsetkeeper.Run(ctx, offsetkeeper.Config{Brokers: brokers, Group: g, Topics: []string{topic}, Ordering: ord,
-				Logger: slog.New(slog.DiscardHandler), Handler: func(context.Context, *kgo.Record) error { return nil }})
+			err := offsetkeeper.Run(ctx, offsetkeeper.Config{Brokers: brokers, Group: g, Topics: []string{topic}, Ordering: tc.ord, ClientOpts: tc.opts,
+				Logger: slog.New(tc.log), Handler: func(context.Context, *kgo.Record) error { return nil }})
 			mu.Lock()
 			returned[g] = err
 			mu.Unlock()
@@ -95,13 +145,31 @@ func TestTruncation(t *testing.T) {
 		}
 	}
 	produce(0, 100)
-	wait("both groups committed 100", committed(100))
+	wait("all groups committed 100", committed(100))
+	// The forced-batch variant must really run the batch path, and the streaming
+	// variants must not: the library logs the selected path once per Run.
+	if !batchLog.contains("keeps the batch path") {
+		t.Error("the forced-batch variant did not log the batch path")
+	}
+	for g, tc := range groups {
+		if g == topic+"-batch" {
+			continue
+		}
+		if tc.log.contains("keeps the batch path") {
+			t.Errorf("group %s logged the batch path; it must stream", g)
+		}
+		// The groups run on the classic protocol, client-driven and cooperative.
+		ds, err := adm.DescribeGroups(ctx, g)
+		if err == nil && ds[g].Err == nil && ds[g].Protocol != "cooperative-sticky" {
+			t.Errorf("group %s runs protocol %q on the broker, want cooperative-sticky", g, ds[g].Protocol)
+		}
+	}
 	if err := docker("kill", "-s", "KILL", "okw-fo-k2"); err != nil {
 		t.Fatalf("kill okw-fo-k2: %v", err)
 	}
 	wait("ISR is only node 1", state(func(p kadm.PartitionDetail) bool { return len(p.ISR) == 1 && p.ISR[0] == 1 }))
 	produce(100, 50)
-	wait("both groups committed 150", committed(150))
+	wait("all groups committed 150", committed(150))
 	if err := docker("kill", "-s", "KILL", "okw-fo-k1"); err != nil {
 		t.Fatalf("kill okw-fo-k1: %v", err)
 	}
@@ -109,15 +177,83 @@ func TestTruncation(t *testing.T) {
 		t.Fatalf("start okw-fo-k2: %v", err)
 	}
 	wait("node 2 leads after an unclean election", state(func(p kadm.PartitionDetail) bool { return p.Leader == 2 }))
+	// The 45s clock starts at the observed election, not after the replacement
+	// records are produced.
+	electionAt := time.Now()
 	ends, err := adm.ListEndOffsets(ctx, topic)
 	if err != nil {
 		t.Fatalf("ListEndOffsets = %v", err)
 	}
-	if e, ok := ends.Lookup(topic, 0); ok {
-		logf("log end after truncation: %d (both groups had committed 150)", e.Offset)
+	truncatedEnd := int64(-1)
+	if e, ok := ends.Lookup(topic, 0); !ok {
+		t.Fatalf("ListEndOffsets did not answer for the truncated topic")
+	} else if e.Offset >= 150 {
+		t.Fatalf("log end after the election is %d, want a shrink below 150: the truncation did not happen", e.Offset)
+	} else {
+		truncatedEnd = e.Offset
+		logf("log end after truncation: %d (the groups had committed 150)", truncatedEnd)
 	}
+	// Sample the committed offsets while the Runs stop: no group may move off
+	// 150, not even between the final check and the truncation. Each sample
+	// uses a fresh client: a coordinator migration can leave a long-lived
+	// client's route stale, and one stale read must not fail the run. A
+	// deviation is only recorded when two re-reads agree on it: a real backward
+	// commit persists, a migration read does not.
+	type deviation struct {
+		group string
+		at    time.Duration
+		off   int64
+	}
+	var devMu sync.Mutex
+	var deviations []deviation
+	sampleStop := make(chan struct{})
+	go func() {
+		tick := time.NewTicker(500 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-sampleStop:
+				return
+			case <-tick.C:
+				scl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+				if err != nil {
+					continue
+				}
+				sadm := kadm.NewClient(scl)
+				for g := range groups {
+					os, err := sadm.FetchOffsetsForTopics(context.Background(), g, topic)
+					if err != nil {
+						continue // the cluster may be faulted; the next tick retries
+					}
+					o, ok := os.Lookup(topic, 0)
+					if !ok || o.At == 150 {
+						continue
+					}
+					confirmed := o.At
+					for range 2 {
+						time.Sleep(300 * time.Millisecond)
+						os2, err := sadm.FetchOffsetsForTopics(context.Background(), g, topic)
+						if err != nil {
+							confirmed = -1
+							break
+						}
+						if o2, ok := os2.Lookup(topic, 0); !ok || o2.At != confirmed {
+							confirmed = -1
+							break
+						}
+					}
+					if confirmed != -1 {
+						devMu.Lock()
+						deviations = append(deviations, deviation{g, time.Since(electionAt).Round(10 * time.Millisecond), confirmed})
+						devMu.Unlock()
+					}
+				}
+				scl.Close()
+			}
+		}
+	}()
 	produce(1000, 10) // fresh records on the truncated log
-	deadline := time.Now().Add(45 * time.Second)
+	deadline := electionAt.Add(45 * time.Second)
 	for {
 		mu.Lock()
 		n := len(returned)
@@ -127,6 +263,7 @@ func TestTruncation(t *testing.T) {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+	close(sampleStop)
 	// Snapshot who has returned before cancelling: a Run that is still going is
 	// one the truncation failed to stop, and cancelling would let it exit nil.
 	mu.Lock()
@@ -142,7 +279,7 @@ func TestTruncation(t *testing.T) {
 	mu.Lock()
 	for g := range groups {
 		if stalled[g] {
-			t.Errorf("%s: Run did not return within 45s of the truncation", g)
+			t.Errorf("%s: Run did not return within 45s of the observed election", g)
 			continue
 		}
 		err := returned[g]
@@ -151,9 +288,20 @@ func TestTruncation(t *testing.T) {
 			t.Errorf("%s: Run returned %v, want an error wrapping *kgo.ErrDataLoss", g, err)
 		} else {
 			logf("%s: Run stopped on the truncation (consumed to %d, reset to %d)", g, dl.ConsumedTo, dl.ResetTo)
+			if dl.ConsumedTo < 150 {
+				t.Errorf("%s: ErrDataLoss consumed to %d, want at least 150: the groups had committed 150", g, dl.ConsumedTo)
+			}
+			if dl.ResetTo >= 150 {
+				t.Errorf("%s: ErrDataLoss reset to %d, want below 150: a reset at or past the committed offset would not honour the truncation", g, dl.ResetTo)
+			}
 		}
 	}
 	mu.Unlock()
+	devMu.Lock()
+	for _, d := range deviations {
+		t.Errorf("%s: committed %d at %.1fs after the election, want it to stay at 150", d.group, d.off, d.at.Seconds())
+	}
+	devMu.Unlock()
 	fctx, fcancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer fcancel()
 	for g := range groups {

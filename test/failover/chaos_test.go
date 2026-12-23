@@ -30,6 +30,7 @@ const (
 	chaosHold    = 15 * time.Second  // how long a killed or paused broker stays away
 	chaosSettle  = 10 * time.Second  // between faults
 	chaosMembers = 2                 // group members per variant
+	chaosPoison  = 499               // every chaosPoison'th record is a poison record
 )
 
 // rec is one record of a variant's source topic.
@@ -45,22 +46,23 @@ type variant struct {
 	ordering                offsetkeeper.Ordering
 	opts                    []kgo.Opt
 
-	mu          sync.Mutex
-	acked       map[rec]int64
-	produceErr  int
-	handled     map[rec]int
-	dlqSettled  map[rec]int       // settled by an acked DLQ record, not by the handler
-	settledAt   map[rec]time.Time // settlement timeline for the commit observer
-	checked     map[int32]int64   // furthest offset a successful commit hook covered
-	violations  []string          // early commits, from hooks and the observer
-	overcommits map[int32]string  // partitions committed past the log end
-	restarts    []string
-	commits     int
-	commitErrs  map[string]int
-	lastCommit  time.Time
-	maxGap      time.Duration
-	gapAt       time.Time
-	finalLag    int64
+	mu              sync.Mutex
+	acked           map[rec]int64    // source coordinate -> the record id acked there
+	produceErr      int              // produce callbacks that failed
+	started         map[rec]bool     // the handler was entered for the coordinate, at any attempt
+	handled         map[rec]int      // settled successfully by the handler
+	prefix          map[int32]int64  // contiguous offsets started from 0, per partition (ByPartition variants)
+	checked         map[int32]int64  // furthest offset a successful commit hook covered
+	violations      []string         // early commits and order breaks, from hooks and the observer
+	overcommits     map[int32]string // partitions committed past the log end
+	restarts        []string
+	commits         int
+	commitErrs      map[string]int
+	lastCommit      time.Time
+	maxGap          time.Duration
+	gapAt           time.Time
+	observerSamples int // polls where the broker-commit observer saw the group
+	finalLag        int64
 }
 
 // groupOn returns a group name whose __consumer_offsets partition is want, so
@@ -95,28 +97,36 @@ func (v *variant) member(ctx context.Context, n int) {
 				id, _ := strconv.ParseInt(string(r.Value), 10, 64)
 				v.mu.Lock()
 				defer v.mu.Unlock()
-				if id%499 == 0 {
-					// Handler entry is not settlement: a poison record counts
-					// as settled only once its DLQ record is acked (OnSettled
-					// below), so a commit covering it before that ack is a
-					// violation.
+				// Handler entry is the settlement floor the commit oracles use:
+				// a commit may never cover a coordinate no handler was entered
+				// for. Hook arrival is not that floor: a settle is published
+				// before its hooks run, so a commit hook or a broker-commit
+				// sample can observe a settled record before its OnSettled hook
+				// fires, which would be a false violation (the kfake oracle in
+				// test/oracle pins the settlement-level oracles).
+				v.started[k] = true
+				if v.ordering != offsetkeeper.ByKey {
+					// Per-partition order: a record is entered only after every
+					// lower offset of its partition was entered at least once.
+					// The prefix tracks the contiguous offsets started from 0;
+					// a redelivery re-enters an offset already inside it.
+					for v.started[rec{r.Partition, v.prefix[r.Partition]}] {
+						v.prefix[r.Partition]++
+					}
+					if v.prefix[r.Partition] <= r.Offset {
+						v.violations = append(v.violations, fmt.Sprintf("handler entered %d/%d: a lower offset of the partition was never started (contiguous prefix %d)", r.Partition, r.Offset, v.prefix[r.Partition]))
+					}
+				}
+				if id%chaosPoison == 0 {
+					// A poison record is settled only once its DLQ record is acked;
+					// the DLQ payload reconciliation in countDLQ is the
+					// settlement-level oracle for it.
 					return offsetkeeper.Permanent(fmt.Errorf("poison %d", id))
 				}
 				v.handled[k]++
 				return nil
 			},
 			Hooks: offsetkeeper.Hooks{
-				OnSettled: func(e offsetkeeper.SettleEvent) {
-					v.mu.Lock()
-					defer v.mu.Unlock()
-					k := rec{e.Partition, e.Offset}
-					if e.DeadLettered {
-						v.dlqSettled[k]++
-					}
-					if _, ok := v.settledAt[k]; !ok {
-						v.settledAt[k] = time.Now()
-					}
-				},
 				OnCommit: func(e offsetkeeper.CommitEvent) {
 					v.mu.Lock()
 					defer v.mu.Unlock()
@@ -132,8 +142,11 @@ func (v *variant) member(ctx context.Context, n int) {
 					v.lastCommit = now
 					for o := v.checked[e.Partition]; o < e.Offset; o++ {
 						k := rec{e.Partition, o}
-						if v.handled[k] == 0 && v.dlqSettled[k] == 0 {
-							v.violations = append(v.violations, fmt.Sprintf("commit %d/%d covers unsettled %d", e.Partition, e.Offset, o))
+						if _, acked := v.acked[k]; !acked {
+							continue // never acked: a produce error, not a commit issue
+						}
+						if !v.started[k] {
+							v.violations = append(v.violations, fmt.Sprintf("commit %d/%d covers %d, which no handler ever started", e.Partition, e.Offset, o))
 						}
 					}
 					v.checked[e.Partition] = max(v.checked[e.Partition], e.Offset)
@@ -153,11 +166,15 @@ func (v *variant) member(ctx context.Context, n int) {
 }
 
 // watchCommits polls the group's actual committed offsets and checks them
-// against the settlement timeline: a commit the broker applied must not cover a
-// record that was still unsettled when the observer saw it. This also catches a
-// commit whose hook reply timed out but that the broker applied anyway. The
-// observer is independent of the OnCommit hooks, which see no reply at all when
-// a commit times out.
+// against the handler-entry floor: a commit the broker applied must not cover
+// an acked record no handler was ever entered for. This also catches a commit
+// whose hook reply timed out but that the broker applied anyway, which the
+// OnCommit hooks, seeing no reply at all when a commit times out, cannot.
+// Sampling is at 500ms: the observer sees the committed offsets as the broker
+// reports them between polls, so it can miss a commit that was applied and
+// superseded within one interval. The kfake oracle in test/oracle captures the
+// commit sends and the DLQ acks independently for a stronger, deterministic
+// oracle.
 func (v *variant) watchCommits(ctx context.Context, adm *kadm.Client) {
 	last := map[int32]int64{}
 	tick := time.NewTicker(500 * time.Millisecond)
@@ -168,8 +185,8 @@ func (v *variant) watchCommits(ctx context.Context, adm *kadm.Client) {
 		if err != nil || cs.Error() != nil {
 			continue // the cluster may be faulted; the next tick retries
 		}
-		now := time.Now()
 		v.mu.Lock()
+		v.observerSamples++
 		cs.Each(func(or kadm.OffsetResponse) {
 			if or.Topic != v.topic {
 				return
@@ -180,10 +197,8 @@ func (v *variant) watchCommits(ctx context.Context, adm *kadm.Client) {
 				if _, ok := v.acked[k]; !ok {
 					continue // never acked: a produce error, not a commit issue
 				}
-				if st, ok := v.settledAt[k]; !ok {
-					v.violations = append(v.violations, fmt.Sprintf("broker commit %d/%d observed at %.1fs covers unsettled %d", or.Partition, or.At, now.Sub(t0).Seconds(), off))
-				} else if st.After(now) {
-					v.violations = append(v.violations, fmt.Sprintf("broker commit %d/%d observed at %.1fs covers %d, settled after the observation", or.Partition, or.At, now.Sub(t0).Seconds(), off))
+				if !v.started[k] {
+					v.violations = append(v.violations, fmt.Sprintf("broker commit %d/%d observed at %.1fs covers %d, which no handler ever started", or.Partition, or.At, time.Since(t0).Seconds(), off))
 				}
 			}
 			last[or.Partition] = or.At
@@ -220,32 +235,54 @@ func (v *variant) produce(ctx context.Context, cl *kgo.Client, rate int) {
 	wg.Wait()
 }
 
-// countDLQ reads the variant's DLQ topic and counts records per source record.
-// An incomplete read, or a record whose source identity headers are missing,
-// malformed, wrong-topic or invalid, fails the test: a partial or
-// unattributable DLQ makes the loss verdict meaningless.
-func countDLQ(t *testing.T, adm *kadm.Client, dlqTopic, sourceTopic string) map[rec]int {
+// countDLQ reads the variant's DLQ topic and reconciles every record against
+// the source: its partition and offset headers must name a coordinate this
+// variant acked, and the payload must be the very value acked at that
+// coordinate, so a swapped or foreign pair of poison values fails. The
+// partition header is parsed with width 32: a value that does not fit an int32
+// is malformed, not a partition. Every acked poison record must be in the DLQ
+// at least once: the groups drained to lag 0, and a commit may not cover a
+// poison record before its DLQ ack.
+func countDLQ(t *testing.T, adm *kadm.Client, v *variant) map[rec]int {
 	t.Helper()
 	counts := map[rec]int{}
-	dctx, dc := context.WithTimeout(context.Background(), 20*time.Second)
+	bad := map[string]int{}
+	dctx, dc := context.WithTimeout(context.Background(), 60*time.Second)
 	defer dc()
-	ends, err := adm.ListEndOffsets(dctx, dlqTopic)
+	ends, err := adm.ListEndOffsets(dctx, v.dlq)
 	if err != nil {
-		t.Fatalf("ListEndOffsets(%s) = %v", dlqTopic, err)
+		t.Fatalf("ListEndOffsets(%s) = %v", v.dlq, err)
 	}
 	var want int64
-	ends.Each(func(o kadm.ListedOffset) { want += o.Offset })
-	dcl, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumeTopics(dlqTopic))
+	ends.Each(func(o kadm.ListedOffset) {
+		if o.Err != nil || o.Offset < 0 {
+			bad["end offset of DLQ partition "+strconv.Itoa(int(o.Partition))]++
+			return
+		}
+		want += o.Offset
+	})
+	if len(bad) > 0 {
+		t.Fatalf("ListEndOffsets(%s): %d partitions with an error or a negative offset", v.dlq, len(bad))
+	}
+	dcl, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumeTopics(v.dlq))
 	if err != nil {
 		t.Fatalf("kgo.NewClient for the DLQ = %v", err)
 	}
 	defer dcl.Close()
-	var n, malformed int64
-	for n < want {
-		if dctx.Err() != nil {
-			break
-		}
+	v.mu.Lock()
+	acked := make(map[rec]int64, len(v.acked))
+	for k, n := range v.acked {
+		acked[k] = n
+	}
+	v.mu.Unlock()
+	// Read until the topic goes quiet twice: every record the log holds is
+	// attributed, and the read is exact against the end offsets above.
+	var n int64
+	quiet := 0
+	for dctx.Err() == nil && quiet < 2 {
+		got := int64(0)
 		dcl.PollFetches(dctx).EachRecord(func(r *kgo.Record) {
+			got++
 			n++
 			var (
 				k        rec
@@ -257,7 +294,7 @@ func countDLQ(t *testing.T, adm *kadm.Client, dlqTopic, sourceTopic string) map[
 				case dlq.HeaderSourceTopic:
 					topic = string(h.Value)
 				case dlq.HeaderSourcePartition:
-					if x, err := strconv.Atoi(string(h.Value)); err == nil && x >= 0 {
+					if x, err := strconv.ParseInt(string(h.Value), 10, 32); err == nil && x >= 0 {
 						k.p, okP = int32(x), true
 					}
 				case dlq.HeaderSourceOffset:
@@ -266,20 +303,58 @@ func countDLQ(t *testing.T, adm *kadm.Client, dlqTopic, sourceTopic string) map[
 					}
 				}
 			}
-			if topic != sourceTopic || !okP || !okO {
-				malformed++
-				return
+			switch {
+			case topic != v.topic || !okP || !okO:
+				bad["missing, malformed, wrong-topic or invalid source headers"]++
+			case acked[k] == 0:
+				bad[fmt.Sprintf("source %d/%d was never acked", k.p, k.o)]++
+			default:
+				id := acked[k]
+				if pid, perr := strconv.ParseInt(string(r.Value), 10, 64); perr != nil || pid != id {
+					bad[fmt.Sprintf("payload %q at source %d/%d is not the value %d acked there", r.Value, k.p, k.o, id)]++
+				} else if id%chaosPoison != 0 {
+					bad[fmt.Sprintf("source %d/%d (id %d) is not a poison record", k.p, k.o, id)]++
+				} else {
+					counts[k]++
+				}
 			}
-			counts[k]++
 		})
+		if got == 0 {
+			quiet++
+		} else {
+			quiet = 0
+		}
 	}
 	if n < want {
-		t.Errorf("DLQ %s: read %d of %d records (incomplete)", dlqTopic, n, want)
+		t.Errorf("DLQ %s: read %d of %d records (incomplete)", v.dlq, n, want)
 	}
-	if malformed > 0 {
-		t.Errorf("DLQ %s: %d records with missing, malformed, wrong-topic or invalid source headers", dlqTopic, malformed)
+	for _, what := range sortedKeys(bad) {
+		t.Errorf("DLQ %s: %dx %s", v.dlq, bad[what], what)
+	}
+	// Every acked poison record must have reached the DLQ.
+	var missing int
+	for k, id := range acked {
+		if id%chaosPoison == 0 && counts[k] == 0 {
+			missing++
+			if missing <= 5 {
+				t.Errorf("DLQ %s: poison record %d at source %d/%d never reached the DLQ", v.dlq, id, k.p, k.o)
+			}
+		}
+	}
+	if missing > 5 {
+		t.Errorf("DLQ %s: %d poison records never reached the DLQ", v.dlq, missing)
 	}
 	return counts
+}
+
+// sortedKeys returns the keys of m sorted, for deterministic reporting.
+func sortedKeys(m map[string]int) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
 }
 
 // dumpDiagnostics writes the process goroutine stacks (once) and the group's
@@ -312,12 +387,91 @@ func dumpDiagnostics(dumped *bool, adm *kadm.Client, ctx context.Context, v *var
 	}
 }
 
+// readLag returns the group's lag to zero for v and notes any partition
+// committed past the log end in v.overcommits. ok is false while the cluster
+// does not answer, a partition carries an end error, or the end offsets do not
+// cover every partition of the topic: with no produced data all ends are zero
+// and an empty reconciliation must not pass as a clean drain.
+func readLag(ctx context.Context, adm *kadm.Client, v *variant) (lag int64, ok bool) {
+	ends, e1 := adm.ListEndOffsets(ctx, v.topic)
+	cs, e2 := adm.FetchOffsetsForTopics(ctx, v.group, v.topic)
+	if e1 != nil || e2 != nil || ends.Error() != nil || cs.Error() != nil {
+		return 0, false
+	}
+	lag, ok, n := 0, true, 0
+	ends.Each(func(o kadm.ListedOffset) {
+		n++
+		if o.Err != nil || o.Offset < 0 {
+			ok = false // no end offset for the partition: retry
+			return
+		}
+		c, found := cs.Lookup(v.topic, o.Partition)
+		if !found {
+			ok = false
+			return
+		}
+		at := max(c.At, 0)
+		if at > o.Offset {
+			if _, seen := v.overcommits[o.Partition]; !seen {
+				v.overcommits[o.Partition] = fmt.Sprintf("partition %d: committed %d > log end %d", o.Partition, at, o.Offset)
+			}
+			ok = false
+			return
+		}
+		lag += o.Offset - at
+	})
+	if n != chaosParts {
+		ok = false // the topic does not hold every partition: retry
+	}
+	return lag, ok
+}
+
+// verifyProtocol checks that each group runs the broker-side protocol its
+// variant promises. The broker lists a KIP-848 group under group type
+// "consumer" and a classic group under "classic" (kadm's sharded DescribeGroups
+// does not answer for KIP-848 groups, so the type listing is the check there);
+// the classic variants additionally describe as cooperative-sticky. A silent
+// downgrade to another protocol would void the variant, so the run fails
+// instead of measuring the wrong path.
+func verifyProtocol(t *testing.T, adm *kadm.Client, v *variant, want848 bool) {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	types := "classic"
+	if want848 {
+		types = "consumer"
+	}
+	for time.Now().Before(deadline) {
+		if ls, err := adm.ListGroupsByType(context.Background(), []string{types}); err == nil {
+			if g, ok := ls[v.group]; ok {
+				if want848 {
+					logf("%s: group listed as KIP-848 (broker type consumer), state %s", v.name, g.State)
+					return
+				}
+				if ds, err := adm.DescribeGroups(context.Background(), v.group); err == nil && ds[v.group].Err == nil {
+					got := ds[v.group].Protocol
+					if got != "cooperative-sticky" {
+						t.Errorf("%s: the group runs protocol %q on the broker, want cooperative-sticky", v.name, got)
+						return
+					}
+					logf("%s: group protocol %q on the classic protocol", v.name, got)
+					return
+				}
+			}
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	t.Errorf("%s: the group never appeared under broker group type %q within 60s", v.name, types)
+}
+
 // TestChaosFailover faults the brokers of a replicated cluster under load and
 // reconciles every acked record. It fails on any lost record, any commit that
-// covers an unsettled record (from the hooks or from the broker-commit
-// observer), any partition committed past the log end, or any variant that
-// does not drain to final lag 0. Duplicates are reported, not failed: the
-// contract is at-least-once.
+// covers a record no handler was entered for (from the hooks or from the
+// broker-commit observer), any partition-order break, any partition committed
+// past the log end, any variant that does not drain to final lag 0 (re-read
+// after every member has exited), or any variant whose run was vacuous: no
+// acked records, no successful observer sample, or no dead-lettered poison
+// record. Duplicates are reported, not failed: the contract is
+// at-least-once.
 func TestChaosFailover(t *testing.T) {
 	t0 = time.Now()
 	run := strconv.FormatInt(time.Now().Unix()%100000, 10) + "p" + strconv.Itoa(os.Getpid())
@@ -329,17 +483,23 @@ func TestChaosFailover(t *testing.T) {
 	}
 	defer cl.Close()
 	adm := kadm.NewClient(cl)
+	// A no-op partition callback keeps a Run on the batch path (the library
+	// treats a caller callback as ineligible for streaming) while the default
+	// cooperative-sticky balancer keeps the group on the classic protocol: the
+	// path the rebalance-loop bug lived on, which the weekly run must keep
+	// covering next to the streaming variants.
 	vs := []*variant{
 		{name: "ByPartition", ordering: offsetkeeper.ByPartition},
 		{name: "ByKey-stream", ordering: offsetkeeper.ByKey},
 		{name: "ByPartition-848", ordering: offsetkeeper.ByPartition, opts: []kgo.Opt{kgo.ServerSideBalancer()}},
+		{name: "ByPartition-batch", ordering: offsetkeeper.ByPartition, opts: []kgo.Opt{kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) {})}},
 	}
 	var members, producers, watchers sync.WaitGroup
 	pctx, pstop := context.WithCancel(ctx)
 	for i, v := range vs {
 		v.topic, v.dlq = fmt.Sprintf("chaos-%s-%d", run, i), fmt.Sprintf("chaos-%s-%d.dlq", run, i)
 		v.group = groupOn(fmt.Sprintf("chaos-%s-%d-", run, i), 7)
-		v.acked, v.handled, v.dlqSettled, v.settledAt = map[rec]int64{}, map[rec]int{}, map[rec]int{}, map[rec]time.Time{}
+		v.acked, v.started, v.handled, v.prefix = map[rec]int64{}, map[rec]bool{}, map[rec]int{}, map[int32]int64{}
 		v.checked, v.commitErrs, v.overcommits = map[int32]int64{}, map[string]int{}, map[int32]string{}
 		for _, tp := range []string{v.topic, v.dlq} {
 			if _, err := adm.CreateTopic(ctx, chaosParts, 3, nil, tp); err != nil {
@@ -352,6 +512,10 @@ func TestChaosFailover(t *testing.T) {
 		producers.Go(func() { v.produce(pctx, cl, chaosRate) })
 		watchers.Go(func() { v.watchCommits(ctx, adm) })
 	}
+	time.Sleep(chaosSettle)
+	for _, v := range vs {
+		verifyProtocol(t, adm, v, v.name == "ByPartition-848")
+	}
 	coordinator := func() string {
 		for {
 			ds, err := adm.DescribeGroups(ctx, vs[0].group)
@@ -361,7 +525,6 @@ func TestChaosFailover(t *testing.T) {
 			time.Sleep(500 * time.Millisecond)
 		}
 	}
-	time.Sleep(chaosSettle)
 	for _, f := range strings.Split(chaosPlan, ",") {
 		c := coordinator()
 		logf("CHAOS %s coordinator %s", f, c)
@@ -427,34 +590,10 @@ func TestChaosFailover(t *testing.T) {
 		// consume the deadline and leave the others reporting a misleading -1.
 		deadline := time.Now().Add(150 * time.Second)
 		for time.Now().Before(deadline) {
-			ends, e1 := adm.ListEndOffsets(ctx, v.topic)
-			cs, e2 := adm.FetchOffsetsForTopics(ctx, v.group, v.topic)
-			if e1 == nil && e2 == nil && ends.Error() == nil && cs.Error() == nil {
-				lag, valid := int64(0), true
-				// Validate each partition on its own: summing signed lags
-				// could cancel an overcommit in one partition against lag in
-				// another.
-				ends.Each(func(o kadm.ListedOffset) {
-					c, ok := cs.Lookup(v.topic, o.Partition)
-					if !ok || o.Offset < 0 {
-						valid = false // no end offset for the partition: retry
-						return
-					}
-					at := max(c.At, 0)
-					if at > o.Offset {
-						if _, seen := v.overcommits[o.Partition]; !seen {
-							v.overcommits[o.Partition] = fmt.Sprintf("partition %d: committed %d > log end %d", o.Partition, at, o.Offset)
-						}
-						valid = false
-						return
-					}
-					lag += o.Offset - at
-				})
-				if valid {
-					v.finalLag = lag
-					if lag == 0 {
-						break
-					}
+			if lag, ok := readLag(ctx, adm, v); ok {
+				v.finalLag = lag
+				if lag == 0 {
+					break
 				}
 			}
 			time.Sleep(time.Second)
@@ -467,9 +606,23 @@ func TestChaosFailover(t *testing.T) {
 	cancel()
 	members.Wait()
 	watchers.Wait()
+	// Re-read every partition after every member has exited: a late rewind or a
+	// commit landing after the drain loop must not pass as lag 0.
+	rctx, rcancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer rcancel()
 	for _, v := range vs {
-		dlqCounts := countDLQ(t, adm, v.dlq, v.topic)
+		lag, ok := readLag(rctx, adm, v)
+		switch {
+		case !ok:
+			t.Errorf("%s: the re-read after every member exited did not answer for all %d partitions", v.name, chaosParts)
+		case lag != 0:
+			t.Errorf("%s: lag after every member exited = %d, want 0 (a late rewind must not pass)", v.name, lag)
+		}
+	}
+	for _, v := range vs {
+		dlqCounts := countDLQ(t, adm, v)
 		lost, dup, dlqDup := 0, 0, 0
+		v.mu.Lock()
 		for k := range v.acked {
 			if v.handled[k] == 0 && dlqCounts[k] == 0 {
 				lost++
@@ -481,8 +634,10 @@ func TestChaosFailover(t *testing.T) {
 		for _, n := range dlqCounts {
 			dlqDup += n - 1
 		}
-		fmt.Printf("\n== %s acked=%d produce-errors=%d lost=%d duplicates=%d dlq=%d dlq-duplicates=%d commits=%d longest-commit-gap=%s (from %.1fs) Run-returned=%d early-commit-violations=%d final-lag=%d\n",
-			v.name, len(v.acked), v.produceErr, lost, dup, len(dlqCounts), dlqDup, v.commits, v.maxGap.Round(100*time.Millisecond), v.gapAt.Sub(t0).Seconds(), len(v.restarts), len(v.violations), v.finalLag)
+		acked, started, samples := len(v.acked), len(v.started), v.observerSamples
+		v.mu.Unlock()
+		fmt.Printf("\n== %s acked=%d produce-errors=%d lost=%d duplicates=%d dlq=%d dlq-duplicates=%d commits=%d longest-commit-gap=%s (from %.1fs) Run-returned=%d violations=%d final-lag=%d observer-samples=%d\n",
+			v.name, acked, v.produceErr, lost, dup, len(dlqCounts), dlqDup, v.commits, v.maxGap.Round(100*time.Millisecond), v.gapAt.Sub(t0).Seconds(), len(v.restarts), len(v.violations), v.finalLag, samples)
 		for _, r := range v.restarts {
 			fmt.Println("   returned:", r)
 		}
@@ -497,11 +652,25 @@ func TestChaosFailover(t *testing.T) {
 		for _, x := range v.violations[:min(5, len(v.violations))] {
 			fmt.Println("   VIOLATION:", x)
 		}
+		// A vacuous run proves nothing: require real production, a successful
+		// broker-commit observation, and poison actually dead-lettered.
+		if acked == 0 {
+			t.Errorf("%s: no record was acked: the run produced nothing to reconcile", v.name)
+		}
+		if started == 0 {
+			t.Errorf("%s: no handler was ever entered", v.name)
+		}
+		if samples == 0 {
+			t.Errorf("%s: the broker-commit observer never saw the group's offsets", v.name)
+		}
+		if len(dlqCounts) == 0 {
+			t.Errorf("%s: no poison record was dead-lettered", v.name)
+		}
 		if lost > 0 {
 			t.Errorf("%s: lost %d acked records", v.name, lost)
 		}
 		if len(v.violations) > 0 {
-			t.Errorf("%s: %d commits covered unsettled records (first: %s)", v.name, len(v.violations), v.violations[0])
+			t.Errorf("%s: %d commit or order violations (first: %s)", v.name, len(v.violations), v.violations[0])
 		}
 		if v.finalLag != 0 {
 			t.Errorf("%s: final lag = %d, want 0", v.name, v.finalLag)

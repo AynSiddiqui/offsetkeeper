@@ -21,5 +21,7 @@ jobs:
         # The harness starts and stops its own okw-fo-* cluster (TestMain).
         run: go test -tags failover -count=1 -timeout 25m -v ./test/failover/
       - name: remove the cluster if a run left it behind
+        # cluster.sh down removes only the containers and network the run
+        # recorded as its own, so it can never touch another run's cluster.
         if: always()
         run: ./test/failover/cluster.sh down
