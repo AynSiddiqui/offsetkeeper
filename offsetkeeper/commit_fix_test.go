@@ -310,6 +310,59 @@ func TestCommitFloorAfterLockWait(t *testing.T) {
 	}
 }
 
+// The window is freed by commits, and one commit per 100ms caps a partition at
+// about window/10 records per second however fast the handlers are. A commit
+// goes out at once when half the window is settled, without waiting out the
+// floor of an attempt already in flight.
+func TestHalfWindowSettledCommitsAtOnce(t *testing.T) {
+	_, brokers, topic := faults(t, 1)
+	g := newGated()
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{
+		g:   g,
+		mut: func(c *Config) { c.PartitionWindow = 4 },
+	})
+	l.assigned(1)
+	l.w.wg.Go(l.w.commitLoop)
+	l.produce(0, "a0", "b1", "c2", "d3")
+	g.await(t, "a0", "b1", "c2", "d3")
+
+	// The first commit covers a0 alone and starts the floor: the next one waits
+	// it out unless the half window settles first.
+	g.release("a0")
+	eventually(t, "the first commit", func() bool {
+		for _, e := range l.commits() {
+			if e.Offset == 1 {
+				return true
+			}
+		}
+		return false
+	})
+
+	settledHalf := time.Now()
+	g.release("b1", "c2")
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	var d time.Duration
+	for d == 0 {
+		select {
+		case <-deadline.C:
+			t.Fatal("no commit after half the window settled")
+		case <-tick.C:
+			for _, e := range l.commits() {
+				if e.Offset == 3 { // a0, b1 and c2: the window's settled half
+					d = time.Since(settledHalf)
+				}
+			}
+		}
+	}
+	if d > 60*time.Millisecond {
+		t.Errorf("commit came %s after half the window settled, want under %s (the floor of an attempt in flight is %s)", d, 60*time.Millisecond, commitFloor)
+	}
+	g.releaseAll()
+}
+
 // InFlight is what the window holds once the outcome is applied, and for a final
 // commit what it held at the teardown, less what was committed.
 func TestCommitEventReportsRetainedWindow(t *testing.T) {

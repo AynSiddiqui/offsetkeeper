@@ -48,13 +48,16 @@ cluster, Apache Kafka and Redpanda.
    `TestDLQProduceTimeoutStopsRun` (kfake only).
 4. **Commit.** Offsets are committed synchronously after each poll batch, at the
    highest contiguous settled offset per partition (offset plus one). Never past an
-   unsettled record. When `Run` stops on an error, the settled prefix of every
+   unsettled record. A commit succeeds only when the broker confirms every
+   requested partition: a response that leaves one out makes `Run` return an
+   error. When `Run` stops on an error, the settled prefix of every
    partition is committed first, not only the failing one's. A commit error makes
    `Run` return it. Handlers cannot change the committed offset by modifying
    their record.
    Proof: `TestNoCommitPastFailedRecord`, `TestHandlerReturnOwnsSettlement`,
    `TestErrorExitCommitsOtherPartitions`, `TestBatchErrorCommitsOtherPartitions` (internal),
-   `TestCommitErrorStopsRun` (kfake only), `TestHandlerCannotMoveCommit`.
+   `TestCommitErrorStopsRun`, `TestCommitMustConfirmEveryPartition` (kfake only),
+   `TestHandlerCannotMoveCommit`.
    Where the consumer streams (see "Streaming"), commits do not wait for a poll batch:
    guarantee 17 replaces "after each poll batch" and "A commit error makes `Run`
    return it"; the prefix rules stand.
@@ -80,7 +83,10 @@ cluster, Apache Kafka and Redpanda.
    bounded at 10s and the group leave at 5s (a static member skips it), then
    kgo's close adds up to 2s,
    so about 17s after the cancel (handlers excluded; they are not bounded, and
-   neither are `OnPartitionsRevoked`/`Lost` callbacks set through `ClientOpts`).
+   neither are `OnPartitionsRevoked`/`Lost` callbacks set through `ClientOpts`,
+   `Config.Hooks`, the log sink or kgo callbacks such as a
+   `PreCommitFnContext` function: the bound assumes caller code outside
+   handlers returns).
    While a group join or sync is in flight (the first join, or a rebalance),
    `Run` also waits for it: an unanswered join takes about 70s (10s
    `RequestTimeoutOverhead` + 60s `RebalanceTimeout`). An unanswered join is
@@ -159,7 +165,10 @@ cluster, Apache Kafka and Redpanda.
    or `dlq list`, as another flag's value (an exact `-dry-run`/`--dry-run`, or a `-dry-run=`/`--dry-run=`
    prefix) is a usage error: exit 2 before any connection, with a fixed message
    that echoes no value, instead of a live replay; `-topic=-dry-run` still
-   names a topic literally. When the consumed value also fails to parse (for
+   names a topic literally. A swallowed `-max-rows` is refused the same way:
+   exit 2 before any connection, instead of a live replay; `-topic=-max-rows`
+   still names a topic literally, and a repeated genuine `-max-rows` still
+   parses. When the consumed value also fails to parse (for
    example `-max-rows -dry-run`), the reworded flag error `invalid value for
    -<flag>` answers first: still a fixed message that echoes nothing, still
    exit 2 before any connection. The `dlq list` refusal is its own message pointing
@@ -174,7 +183,7 @@ cluster, Apache Kafka and Redpanda.
    `TestPreviewUncertainty`, `TestPreviewIncomplete`, `TestPreviewFrozenParity`,
    `TestPreviewFlagsAndWire`, `TestPreviewMetadataFloor`,
    `TestPreviewMultiBrokerFetchStall`, `TestPreviewSwallowedDryRun`,
-   `TestPreviewUnsetCheckpointWarns`.
+   `TestPreviewSwallowedMaxRows`, `TestPreviewUnsetCheckpointWarns`.
    A stop between the DLQ ack and the source commit writes the dead letter again
    on redelivery.
 8. **Publish.** `Publisher.Publish` returns nil only after the broker has
@@ -313,7 +322,11 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
 15. **Window.** At most `PartitionWindow` records (default 1000) of a partition
     are queued, running or settled and not yet confirmed committed. A full
     partition's fetch is paused; it resumes once the records held beyond the
-    window have entered it and at most half of it is in use. Beyond the window
+    window have entered it and at most half of it is in use. A resumed
+    partition is fetched only after the broker answers the fetch in flight,
+    which with idle partitions beside it lasts up to `kgo.FetchMaxWait`: where
+    `ByKey` streams, offsetkeeper bounds that wait at 500ms, the Java client's
+    default, and a `ClientOpts` value wins. Beyond the window
     `Run` holds at most one poll (500 records) per paused partition; franz-go's
     own fetch buffers are separate. franz-go drops a paused partition's buffered
     fetch and fetches it again after the resume, which costs memory and fetch
@@ -329,7 +342,7 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     at worst `PartitionWindow` batches per partition for the admitted ledger,
     plus the batches of the separately held poll (up to 500 records, so up to 500
     batches, per paused partition).
-    Proof: `TestWindowBound`, `TestWindowResumesAfterCommit`,
+    Proof: `TestWindowBound`, `TestWindowResumesAfterCommit`, `TestFetchMaxWaitDefault`,
     `TestResumeAfterRevokeWhilePaused`, `TestHeldBoundManyPartitions`,
     `TestDeadEraDropsQueued`, `TestRepeatedLossStuckDLQRetention`,
     `TestCrashRedeliversBeyondPrefix`, `TestCrashReplayWithinWindow`,
@@ -358,15 +371,20 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     `TestTakenReleasedAfterHandoff`,
     `TestBrokerLossDuringShutdown` (kfake only).
 
-17. **Ownership and commits.** Every commit carries the member id and generation
-    under which its prefix was read, never an empty member, and the broker
-    rejects it once either is stale. The broker does not check partition
-    ownership itself: `Run` sends only for partitions it still owns under a
+17. **Ownership and commits.** Every commit carries a member id and generation,
+    never an empty member, and the broker rejects it once either is stale. A
+    background commit carries the pair under which its prefix was read; a final
+    commit of a revoke or a shutdown checks the member id only and carries the
+    member's current generation, which a join in flight may have moved after the
+    prefix was read. The broker does not check partition ownership itself: `Run`
+    sends only for partitions it still owns under a
     generation whose revocations it has processed. Commits are sent while records
     are being handled; background commits start at most every 100ms (client
-    retries inside one commit are not spaced by this). One background commit may
-    be two concurrent requests, one for topics with an id and one for topics
-    without. A commit is bounded at 10s; one that times out may or may not have
+    retries inside one commit are not spaced by this), except that a commit goes
+    out at once when half a partition's window has settled, so a full window is
+    freed as soon as its settled half is, not one 100ms floor later. One
+    background commit may be two concurrent requests, one for topics with an id
+    and one for topics without. A commit is bounded at 10s; one that times out may or may not have
     been applied and advances nothing in `Run`.
     A background commit is retried when it fails because of membership, a
     rebalance, a timeout, a retriable broker error, a refused or timed out
@@ -411,6 +429,7 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     `TestCommitResultMatchedByTopicID`, `TestZeroTopicIDCommitsByName`,
     `TestMixedIdentityCommitsSeparately`, `TestForcedZeroIDTakeover`,
     `TestStreamingStaticMembershipFenced`, `TestCommitErrorRearms`,
+    `TestHalfWindowSettledCommitsAtOnce`,
     `TestCommitFatalErrorStopsRun`, `TestTransientCommitErrors`,
     `TestPermanentDialClassification`, `TestFirstReadEOFClassification`,
     `TestMissingResultWarnsOnce`, `TestCommitDoesNotCrossTopicRecreation`,
@@ -429,7 +448,8 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     and stays until its session expires. `Run` returns
     within `DrainTimeout` plus 25s (two 10s commit waits and the 5s leave), plus
     up to 2s for kgo's close; a join or sync in flight is waited for as in
-    guarantee 6. A final commit refused because ownership moved (illegal
+    guarantee 6, and as there the bound assumes caller code outside handlers
+    returns. A final commit refused because ownership moved (illegal
     generation, unknown member, fenced instance, rebalance in progress, or
     membership already gone) is logged only; the records are handled again. Any
     other final commit failure is returned as `commit: …`, joined after the first

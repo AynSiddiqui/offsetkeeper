@@ -369,6 +369,68 @@ func TestPreviewSwallowedDryRun(t *testing.T) {
 	})
 }
 
+// TestPreviewSwallowedMaxRows proves a swallowed -max-rows exits 2 before any
+// connection, like a swallowed -dry-run: Go's flag package accepts -max-rows=1
+// as the value of any string flag, so -topic -max-rows=1 -topic dlq would
+// otherwise run a live replay of the second topic. Every argument spelling the
+// flag must be accounted for: more spellings than the flag itself parsed means
+// one was swallowed. -topic=-max-rows, which names a topic literally, must
+// still replay, and a repeated genuine -max-rows must still parse.
+func TestPreviewSwallowedMaxRows(t *testing.T) {
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(3, "dlq", "src", "-max-rows"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cluster.Close)
+	var log wireLog
+	cluster.Control(log.observe)
+	brokers := strings.Join(cluster.ListenAddrs(), ",")
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"swallowed by -topic", []string{"-brokers", brokers, "-topic", "-max-rows=1", "-topic", "dlq"}},
+		{"swallowed by --topic", []string{"-brokers", brokers, "--topic", "--max-rows=1", "--topic", "dlq"}},
+		{"swallowed bare", []string{"-brokers", brokers, "-topic", "-max-rows", "-topic", "dlq"}},
+		{"swallowed double dash", []string{"-brokers", brokers, "-topic", "--max-rows", "-topic", "dlq"}},
+		{"swallowed by -sasl-user", []string{"-brokers", brokers, "-topic", "dlq", "-sasl-user", "-max-rows"}},
+		{"swallowed then genuine -dry-run", []string{"-brokers", brokers, "-topic", "-max-rows=1", "-topic", "dlq", "-dry-run"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			log.reset()
+			ctx, cancel := previewCtx(t)
+			defer cancel()
+			var stdout, stderr bytes.Buffer
+			if code := run(ctx, append([]string{"dlq", "replay"}, tc.args...), &stdout, &stderr); code != 2 {
+				t.Fatalf("run(%v) = %d, want 2; stderr: %s", tc.args, code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "-max-rows was taken as another flag's value") {
+				t.Errorf("stderr lacks the fixed refusal: %s", stderr.String())
+			}
+			if n := len(log.snapshot()); n != 0 {
+				t.Errorf("swallowed -max-rows observed %d requests, want 0 before any connection", n)
+			}
+		})
+	}
+
+	t.Run("-topic=-max-rows still replays", func(t *testing.T) {
+		log.reset()
+		seedReplayRecords(t, cluster.ListenAddrs(), "-max-rows", "src", 0, 1)
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", brokers, "-topic=-max-rows"}
+		if code := run(ctx, args, &stdout, &stderr); code != 0 {
+			t.Fatalf("run(%v) = %d, want 0; stderr: %s", args, code, stderr.String())
+		}
+		if got := stdout.String(); !strings.HasPrefix(got, "replayed ") {
+			t.Errorf("stdout = %q, want a replay result", got)
+		}
+	})
+}
+
 // TestPreviewUnsetCheckpointWarns proves a preview says in words that a
 // partition for which no checkpoint was reported is replayed from its retained
 // start: the status column alone is too easy to miss. With any checkpoint the

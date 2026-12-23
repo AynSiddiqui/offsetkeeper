@@ -32,6 +32,49 @@ import (
 // fastGroup lets a SIGKILLed member expire quickly on real brokers.
 var fastGroup = []kgo.Opt{kgo.SessionTimeout(6 * time.Second)}
 
+// impersonateAll claims every error target, including the internal sentinels a
+// handler can never see: its Is method is caller code.
+type impersonateAll struct{}
+
+func (impersonateAll) Error() string { return "handler error that matches every target" }
+func (impersonateAll) Is(error) bool { return true }
+
+// A handler error's Is method must not be able to impersonate the internal
+// era-ended sentinel: the failed record then came back "unsettled without an
+// error", the lane stopped, nothing was committed and Run kept polling with no
+// progress and no failure. Both orderings share the check, so both are covered.
+func TestHandlerErrorCannotImpersonateEraEnded(t *testing.T) {
+	for name, ordering := range map[string]offsetkeeper.Ordering{
+		"ByPartition": offsetkeeper.ByPartition,
+		"ByKey":       offsetkeeper.ByKey,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := harness.NewEnv(t, 1)
+			e.Produce(t, "r", 1)
+			var calls atomic.Int64
+			cfg := e.Cfg(func(_ context.Context, _ *kgo.Record) error {
+				calls.Add(1)
+				return impersonateAll{}
+			})
+			cfg.Ordering, cfg.MaxAttempts = ordering, 1
+			// A short bound: without the fix Run never fails, it loops.
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := offsetkeeper.Run(ctx, cfg)
+			if err == nil {
+				t.Fatalf("Run(%s) = nil, want the handler failure", name)
+			}
+			if !errors.Is(err, impersonateAll{}) {
+				t.Errorf("Run error %v does not wrap the handler error", err)
+			}
+			harness.MustContain(t, "Run error", err.Error(), "offset 0 failed after 1 attempt")
+			if n := calls.Load(); n != 1 {
+				t.Errorf("handler ran %d times, want 1: a failed record must stop Run", n)
+			}
+		})
+	}
+}
+
 // A record that fails after MaxAttempts without a DLQ stops Run; nothing at or
 // past it is committed or handled.
 func TestNoCommitPastFailedRecord(t *testing.T) {
@@ -804,6 +847,40 @@ func TestCommitErrorStopsRun(t *testing.T) {
 				t.Errorf("committed %v though every commit failed", got)
 			}
 		})
+	}
+}
+
+// A success-shaped response that names no partition makes Run return an error,
+// not a clean commit: franz-go's own scan only sees the codes a response
+// carries, so a response leaving every requested partition out used to pass.
+// Needs fault injection, so kfake only.
+func TestCommitMustConfirmEveryPartition(t *testing.T) {
+	if os.Getenv("OFFSETKEEPER_BROKERS") != "" {
+		t.Skip("injects an OffsetCommit response with kfake's ControlKey; a real broker cannot be told to")
+	}
+	cluster, ctx := testenv.Kfake(t), harness.Ctx(t)
+	brokers := cluster.ListenAddrs()
+	e := harness.Env{Brokers: brokers, Topic: testenv.Topic(t, brokers, 1), Group: testenv.Group(t), Partitions: 1}
+	e.Produce(t, "r", 2)
+
+	// Success-shaped, version v1 or above, no topics: every partition left out.
+	cluster.ControlKey(int16(kmsg.OffsetCommit), func(req kmsg.Request) (kmsg.Response, error, bool) {
+		cluster.KeepControl()
+		return req.ResponseKind().(*kmsg.OffsetCommitResponse), nil, true
+	})
+
+	// The batch path commits through kgo, where this response lands; streaming
+	// sends raw requests and checks omissions itself.
+	cfg := e.Cfg(func(_ context.Context, _ *kgo.Record) error { return nil })
+	cfg.ClientOpts = append(cfg.ClientOpts, kgo.OnPartitionsRevoked(func(context.Context, *kgo.Client, map[string][]int32) {}))
+	r := harness.Start(t, ctx, cfg)
+	err := r.Wait(t, 5*time.Second) // without the fix Run polls on: it must not outwait the bound
+	if err == nil {
+		t.Fatal("Run returned nil, want the unconfirmed-commit error")
+	}
+	harness.MustContain(t, "Run error", err.Error(), "no result for the partition")
+	if got := e.Committed(t); len(got) != 0 {
+		t.Errorf("committed %v though no partition was confirmed", got)
 	}
 }
 

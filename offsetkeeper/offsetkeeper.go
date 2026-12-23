@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 	"github.com/twmb/franz-go/pkg/kversion"
@@ -26,6 +27,11 @@ const (
 	// batch must not be unbounded.
 	maxPollRecords        = 500
 	defaultMaxConcurrency = 64
+	// fetchMaxWait bounds how long the broker may hold a fetch before answering:
+	// a resumed partition is fetched only after the fetch in flight ends, so a
+	// full window beside idle partitions moves about one window per FetchMaxWait.
+	// The Java client's default; kgo's is 5s.
+	fetchMaxWait = 500 * time.Millisecond
 	// leaveTimeout bounds the LeaveGroup at shutdown. kgo's own Close leaves with
 	// a ctx that never expires, so an unreachable broker would stall Run for a minute.
 	leaveTimeout = 5 * time.Second
@@ -235,6 +241,7 @@ type worker struct {
 	cl     *kgo.Client
 	sem    chan struct{}              // MaxConcurrency handler slots; nil means no bound (raw test workers only)
 	closed atomic.Bool                // set when Run is returning: no hook starts after it
+	urgent chan struct{}              // cap 1: a window just reached half full of settled records, so commit now
 	warned bool                       // MaxConcurrency Warn logged; set on the batch and streaming paths
 	path   path                       // streaming path, selected while the client is created
 	owner  atomic.Pointer[kgo.Client] // the client path was selected on
@@ -317,7 +324,7 @@ func prefixLen(items []*item) int {
 
 // newWorker returns the worker for cfg, which withDefaults has validated.
 func newWorker(cfg Config, cl *kgo.Client) *worker {
-	w := &worker{cfg: cfg, cl: cl}
+	w := &worker{cfg: cfg, cl: cl, urgent: make(chan struct{}, 1)}
 	// Both orderings bound the Handler calls; raw test workers may skip this and
 	// leave sem nil for no bound.
 	w.sem = make(chan struct{}, cfg.MaxConcurrency)
@@ -383,15 +390,20 @@ type partBatch struct {
 // settled prefixes and leaves the group. The leave is best effort: a dynamic
 // member sends LeaveGroup; a static member (kgo.InstanceID) skips it and stays
 // until its session expires. Run returns within DrainTimeout plus 25s, plus up
-// to 2s for kgo's close, provided Config.Hooks return. A final commit refused
+// to 2s for kgo's close, provided caller code outside handlers returns:
+// Config.Hooks, the log sink and kgo callbacks. A final commit refused
 // because the group moved on is only logged. A dead-letter produce still
 // unanswered at the drain deadline is abandoned.
 //
 // On the batch paths, shutdown waits for in-flight handlers to return before
 // committing (there is no drain timeout; handlers must honour ctx). With an
-// unreachable broker Run returns about 17s after the cancel, not counting handler
-// time or ClientOpts OnPartitionsRevoked/Lost callbacks, which are unbounded
-// like handlers.
+// unreachable broker Run returns about 17s after the cancel, not counting
+// handler time, ClientOpts OnPartitionsRevoked/Lost callbacks, Config.Hooks,
+// the log sink or kgo callbacks, which are unbounded like handlers.
+//
+// A live batch's commit can wait for a rejoin for up to the larger of
+// RebalanceTimeout and 10s before the 10s commit clock starts. Cancelling Run
+// starts that clock if the commit has not already started.
 //
 // A live batch's commit can wait for a rejoin for up to the larger of
 // RebalanceTimeout and 10s before the 10s commit clock starts. Cancelling Run
@@ -603,6 +615,9 @@ func (w *worker) newClient() (*kgo.Client, error) {
 	// Ours go first: a ClientOpts callback replaces ours, never the reverse, and
 	// our hook (WithHooks appends) runs before a caller's can see this client.
 	opts = append(opts, kgo.WithHooks(selectHook{w}), kgo.OnPartitionsAssigned(w.onAssigned), kgo.OnPartitionsRevoked(w.onRevoked), kgo.OnPartitionsLost(w.onLost))
+	// After the callbacks, which a test replays by index; a ClientOpts value
+	// later still wins.
+	opts = append(opts, kgo.FetchMaxWait(fetchMaxWait))
 	opts = append(opts, cfg.ClientOpts...)
 	// These go last: later options win, so a ClientOpts value cannot turn
 	// auto-commit back on or drop the rebalance gate the commit path relies on.
@@ -716,7 +731,7 @@ func (w *worker) commitBatch(ctx context.Context, records []*kgo.Record, stoppin
 		// The settled prefix still commits on shutdown or a processing error.
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
 		defer cancel()
-		return w.cl.CommitRecords(cctx, records...)
+		return commitConfirmed(cctx, w.cl, records)
 	}
 
 	rebalance := w.cl.OptValue(kgo.RebalanceTimeout).(time.Duration)
@@ -740,11 +755,67 @@ func (w *worker) commitBatch(ctx context.Context, records []*kgo.Record, stoppin
 		start()
 		return nil
 	})
-	err := w.cl.CommitRecords(commitClockContext{cctx, hook}, records...)
+	err := commitConfirmed(commitClockContext{cctx, hook}, w.cl, records)
 	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(cctx), context.DeadlineExceeded) {
 		return context.DeadlineExceeded
 	}
 	return err
+}
+
+// commitConfirmed commits records like kgo.CommitRecords, which reports only
+// the errors a response carries: a response may leave a requested partition
+// out, and that partition is then not confirmed. Here every requested
+// partition must come back with code 0, or the error names the first left out.
+func commitConfirmed(ctx context.Context, cl *kgo.Client, records []*kgo.Record) error {
+	offsets := map[string]map[int32]kgo.EpochOffset{}
+	for _, r := range records {
+		ps := offsets[r.Topic]
+		if ps == nil {
+			ps = map[int32]kgo.EpochOffset{}
+			offsets[r.Topic] = ps
+		}
+		if at, ok := ps[r.Partition]; ok && at.Offset >= r.Offset+1 {
+			continue // the highest offset per partition wins, as CommitRecords does
+		}
+		ps[r.Partition] = kgo.EpochOffset{Epoch: r.LeaderEpoch, Offset: r.Offset + 1}
+	}
+	var rerr error
+	cl.CommitOffsetsSync(ctx, offsets, func(_ *kgo.Client, req *kmsg.OffsetCommitRequest, resp *kmsg.OffsetCommitResponse, err error) {
+		if err != nil {
+			rerr = err
+			return
+		}
+		for _, rt := range req.Topics {
+			for _, rp := range rt.Partitions {
+				code, ok := confirmed(resp, rt, rp.Partition)
+				if !ok {
+					rerr = fmt.Errorf("%s/%d: %w", rt.Topic, rp.Partition, errNoResult)
+					return
+				}
+				if e := kerr.ErrorForCode(code); e != nil {
+					rerr = e
+					return
+				}
+			}
+		}
+	})
+	return rerr
+}
+
+// confirmed finds the response's code for reqTopic's partition: a response
+// names its topics by id when the request did, else by name.
+func confirmed(resp *kmsg.OffsetCommitResponse, reqTopic kmsg.OffsetCommitRequestTopic, partition int32) (int16, bool) {
+	for _, t := range resp.Topics {
+		if t.TopicID != noID && t.TopicID != reqTopic.TopicID || t.TopicID == noID && t.Topic != reqTopic.Topic {
+			continue
+		}
+		for _, p := range t.Partitions {
+			if p.Partition == partition {
+				return p.ErrorCode, true
+			}
+		}
+	}
+	return 0, false
 }
 
 // commitClockContext composes kgo's pre-commit context callback with one the
@@ -889,7 +960,10 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 	if err == nil {
 		return attempts, false, true, nil
 	}
-	if errors.Is(err, errEraEnded) {
+	// By identity, never errors.Is: the error may be a handler's own, whose Is
+	// method is caller code and must not impersonate this sentinel. Only
+	// acquireUnless returns it, and retryNotify hands it on unwrapped.
+	if err == errEraEnded {
 		return 0, false, false, nil
 	}
 	if ctx.Err() != nil {

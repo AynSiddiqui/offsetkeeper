@@ -261,6 +261,50 @@ func dryRunSpellings(args []string) int {
 // a misplaced password.
 const errSwallowedDryRun = "error: -dry-run was taken as another flag's value; pass it on its own, as -dry-run or -dry-run=true"
 
+// errSwallowedMaxRows is the same refusal for -max-rows, which bounds the
+// preview only.
+const errSwallowedMaxRows = "error: -max-rows was taken as another flag's value; pass it on its own, as -max-rows N or -max-rows=N, with -dry-run"
+
+// maxRowsSpellings counts the raw arguments that spell the -max-rows flag: the
+// exact -max-rows and --max-rows, and the -max-rows=<value> and --max-rows=<value>
+// prefixes. -topic=-max-rows does not match: it names a topic literally.
+func maxRowsSpellings(args []string) int {
+	n := 0
+	for _, a := range args {
+		if a == "-max-rows" || a == "--max-rows" || strings.HasPrefix(a, "-max-rows=") || strings.HasPrefix(a, "--max-rows=") {
+			n++
+		}
+	}
+	return n
+}
+
+// maxRowsFlag is -max-rows: the row cap of the preview. It counts its own
+// parses, because a spelling the flag package took as another flag's value
+// never reaches Set: runDLQReplay matches the count against the arguments'
+// spellings and refuses a surplus before connecting.
+type maxRowsFlag struct {
+	seen  int
+	value int
+}
+
+func (m *maxRowsFlag) String() string { return strconv.Itoa(m.value) }
+
+func (m *maxRowsFlag) Set(v string) error {
+	n, err := strconv.ParseInt(v, 0, strconv.IntSize)
+	if err != nil {
+		// Worded as the flag package's own int flag words them: the value is
+		// not echoed (it may be a misplaced password), only the flag is named.
+		var ne *strconv.NumError
+		if errors.As(err, &ne) && ne.Err == strconv.ErrRange {
+			return errors.New("value out of range")
+		}
+		return errors.New("parse error")
+	}
+	m.seen++
+	m.value = int(n)
+	return nil
+}
+
 // errSwallowedDryRunList is the same refusal for dlq list, which has no
 // -dry-run flag: it points at the subcommand that does.
 const errSwallowedDryRunList = "error: -dry-run was taken as another flag's value; dlq list has no -dry-run flag; to preview a replay, use dlq replay -dry-run"
@@ -273,7 +317,8 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	conn := addConnFlags(fs)
 	partition := fs.Int("partition", -1, "partition of the DLQ record to replay (must be given with -offset)")
 	offset := fs.Int64("offset", -1, "offset of the DLQ record to replay (must be given with -partition)")
-	maxRows := fs.Int("max-rows", previewRowCap, "rows -dry-run prints at most (positive; -dry-run only)")
+	maxRows := &maxRowsFlag{value: previewRowCap}
+	fs.Var(maxRows, "max-rows", "rows -dry-run prints at most (positive; -dry-run only)")
 	var dry dryRun
 	fs.Var(&dry, "dry-run", "preview a bulk replay, read-only: accepts only -dry-run or -dry-run=true, once; bulk only")
 	if !parseFlags(fs, args) {
@@ -297,6 +342,13 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		fmt.Fprintln(stderr, errSwallowedDryRun)
 		return 2
 	}
+	// The same swallowing hole as -dry-run: -topic -max-rows=1 -topic dlq takes
+	// the cap as a string value and would run a live replay. A repeated genuine
+	// -max-rows parses once per spelling, so only a surplus was swallowed.
+	if n := maxRowsSpellings(args); n > maxRows.seen {
+		fmt.Fprintln(stderr, errSwallowedMaxRows)
+		return 2
+	}
 
 	var partitionSet, offsetSet, maxRowsSet bool
 	fs.Visit(func(f *flag.Flag) {
@@ -316,7 +368,7 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		fs.Usage()
 		return 2
 	}
-	if maxRowsSet && *maxRows <= 0 {
+	if maxRowsSet && maxRows.value <= 0 {
 		fmt.Fprintln(stderr, "error: -max-rows must be positive")
 		fs.Usage()
 		return 2
@@ -360,7 +412,7 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	withSASL := secret != ""
 
 	if dry.seen {
-		return runDLQReplayPreview(ctx, brokerList, *topic, *maxRows, connOpts, stdout, stderr)
+		return runDLQReplayPreview(ctx, brokerList, *topic, maxRows.value, connOpts, stdout, stderr)
 	}
 
 	cl, err := newClient(ctx, brokerList, connOpts)
