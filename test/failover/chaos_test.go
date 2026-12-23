@@ -531,67 +531,65 @@ func TestChaosFailover(t *testing.T) {
 	for _, v := range vs {
 		verifyProtocol(t, adm, v, v.name == "ByPartition-848")
 	}
-	coordinator := func() string {
+	coordinator := func() int {
 		for {
 			ds, err := adm.DescribeGroups(ctx, vs[0].group)
 			if err == nil && ds[vs[0].group].Err == nil && ds[vs[0].group].Coordinator.NodeID > 0 {
-				return "okw-fo-k" + strconv.Itoa(int(ds[vs[0].group].Coordinator.NodeID))
+				return int(ds[vs[0].group].Coordinator.NodeID)
 			}
 			time.Sleep(500 * time.Millisecond)
 		}
 	}
 	for _, f := range strings.Split(chaosPlan, ",") {
-		c := coordinator()
-		// Fault the recorded ID, never the name: a name can be reused by another
-		// run once this run's container is gone, and the harness must only touch
-		// what it created.
-		id := brokerID(t, c)
-		logf("CHAOS %s coordinator %s (%s)", f, c, id)
+		// Fault this run's container by name: the name carries the run id, so
+		// it can only ever name a container this run created.
+		target := broker(coordinator())
+		logf("CHAOS %s coordinator %s", f, target)
 		// Every operation is judged on its own, and the intended state
 		// transition is verified: a failed kill followed by a successful
 		// start must not pass as if the fault had happened.
 		switch f {
 		case "kill":
-			if err := docker("kill", "-s", "KILL", id); err != nil {
-				t.Errorf("fault %s: kill %s: %v", f, id, err)
+			if err := docker("kill", "-s", "KILL", target); err != nil {
+				t.Errorf("fault %s: kill %s: %v", f, target, err)
 			}
-			if !waitForState(id, false, false) {
-				t.Errorf("fault %s: %s did not stop after kill", f, id)
+			if !waitForState(target, false, false) {
+				t.Errorf("fault %s: %s did not stop after kill", f, target)
 			}
 			time.Sleep(chaosHold)
-			if err := docker("start", id); err != nil {
-				t.Errorf("fault %s: start %s: %v", f, id, err)
+			if err := docker("start", target); err != nil {
+				t.Errorf("fault %s: start %s: %v", f, target, err)
 			}
-			if !waitForState(id, true, false) {
-				t.Errorf("fault %s: %s did not run after start", f, id)
+			if !waitForState(target, true, false) {
+				t.Errorf("fault %s: %s did not run after start", f, target)
 			}
 		case "pause":
-			if err := docker("pause", id); err != nil {
-				t.Errorf("fault %s: pause %s: %v", f, id, err)
+			if err := docker("pause", target); err != nil {
+				t.Errorf("fault %s: pause %s: %v", f, target, err)
 			}
-			if !waitForState(id, true, true) {
-				t.Errorf("fault %s: %s did not pause", f, id)
+			if !waitForState(target, true, true) {
+				t.Errorf("fault %s: %s did not pause", f, target)
 			}
 			time.Sleep(chaosHold)
-			if err := docker("unpause", id); err != nil {
-				t.Errorf("fault %s: unpause %s: %v", f, id, err)
+			if err := docker("unpause", target); err != nil {
+				t.Errorf("fault %s: unpause %s: %v", f, target, err)
 			}
-			if !waitForState(id, true, false) {
-				t.Errorf("fault %s: %s did not unpause", f, id)
+			if !waitForState(target, true, false) {
+				t.Errorf("fault %s: %s did not unpause", f, target)
 			}
 		case "stop":
-			if err := docker("stop", "-t", "30", id); err != nil {
-				t.Errorf("fault %s: stop %s: %v", f, id, err)
+			if err := docker("stop", "-t", "30", target); err != nil {
+				t.Errorf("fault %s: stop %s: %v", f, target, err)
 			}
-			if !waitForState(id, false, false) {
-				t.Errorf("fault %s: %s did not stop", f, id)
+			if !waitForState(target, false, false) {
+				t.Errorf("fault %s: %s did not stop", f, target)
 			}
 			time.Sleep(5 * time.Second)
-			if err := docker("start", id); err != nil {
-				t.Errorf("fault %s: start %s: %v", f, id, err)
+			if err := docker("start", target); err != nil {
+				t.Errorf("fault %s: start %s: %v", f, target, err)
 			}
-			if !waitForState(id, true, false) {
-				t.Errorf("fault %s: %s did not run after start", f, id)
+			if !waitForState(target, true, false) {
+				t.Errorf("fault %s: %s did not run after start", f, target)
 			}
 		default:
 			t.Errorf("unknown fault %q", f)

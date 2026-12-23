@@ -50,23 +50,28 @@ also be triggered manually with **Run workflow**.
 
 ## Cleanup
 
-The harness never removes a container it did not create in the current run:
-`cluster.sh up` refuses to start over an existing `okw-fo-*` name or network,
-labels everything it creates with a per-invocation token, and records the
-created IDs in a private state file, published to the shared state path only
-once everything is up and no other start published first: two concurrent
-starts cannot share or overwrite one state file, and a losing start removes
-nothing. `TestMain` removes exactly the recorded IDs when the tests finish;
-if a run is interrupted, the weekly job's `always` step runs the same
-ownership-checked teardown, including any private state a killed start kept.
-The state path is per job when CI sets `RUNNER_TEMP`. To remove a leftover
-cluster by hand:
+Every object the harness creates carries a random run id in its name:
+`okw-fo-k1-<id>` .. `okw-fo-k3-<id>` and `okw-fo-net-<id>`. `TestMain`
+generates the id (or takes `OKW_FO_RUN` from the environment) and passes it to
+every `cluster.sh` invocation, so `down` removes exactly the names carrying
+this run's id — no other run's container, volume or network can ever be
+matched. The host ports stay fixed (`localhost:29091-29093`): a second
+concurrent run fails to start instead of colliding on names, and its teardown
+removes only its own (usually no) names. `down` treats an already-absent object
+as success and returns non-zero if anything with the run id still exists
+afterwards or docker cannot be queried; `TestMain` fails the run when down
+fails, so a leftover cluster never passes as green. The weekly job's `always`
+step passes the same run id (`OKW_FO_RUN`), so it tears down exactly that job's
+cluster even if the test process was killed.
+
+To remove a leftover cluster by hand, use the run id `up` printed (a manual
+`up` without `OKW_FO_RUN` generates one and prints the teardown command):
 
 ```sh
-./test/failover/cluster.sh down
+OKW_FO_RUN=<run-id> ./test/failover/cluster.sh down
 ```
 
 `cluster.sh up` brings the three brokers up on `localhost:29091-29093`; the
-tests connect to those. If the names are already taken by a leftover cluster,
-`up` fails instead of removing it; run `down` first. Nothing outside the
-recorded, token-checked IDs is touched.
+tests connect to those. If those ports are already bound by a running cluster,
+`up` fails instead of removing it; run `down` with that run's id first. Nothing
+outside the names carrying this run's id is touched.

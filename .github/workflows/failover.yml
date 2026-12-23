@@ -9,6 +9,11 @@ permissions:
 jobs:
   failover:
     runs-on: ubuntu-latest
+    # The run id every cluster.sh invocation of this job uses, unique per
+    # attempt: the test run and the always step below tear down exactly this
+    # job's cluster, and nothing of any other run can be matched by name.
+    env:
+      OKW_FO_RUN: fo-${{ github.run_id }}-${{ github.run_attempt }}
     # Cluster up + chaos failover + truncation; the go test timeout is 25m,
     # leaving 5m for checkout, setup and teardown.
     timeout-minutes: 30
@@ -18,18 +23,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with: {go-version: "1.27.x"}
       - name: failover and truncation harness
-        # The harness starts and stops its own okw-fo-* cluster (TestMain).
+        # The harness starts and stops its own okw-fo-* cluster (TestMain);
+        # every object carries OKW_FO_RUN in its name.
         run: go test -tags failover -count=1 -timeout 25m -v ./test/failover/
       - name: remove the cluster if a run left it behind
-        # cluster.sh down removes only the containers and network the run
-        # recorded as its own, and the state path is per job (RUNNER_TEMP), so
-        # this step can never see another run's cluster. A start killed before
-        # it could clean up keeps a private state file beside the shared one;
-        # each of those is torn down the same way.
+        # down removes exactly the containers and network whose names carry
+        # this job's run id, so this step can never see another run's cluster,
+        # even if the test process was killed before its own teardown.
         if: always()
-        run: |
-          ./test/failover/cluster.sh down
-          for f in "${RUNNER_TEMP:-${TMPDIR:-/tmp}}"/okw-fo-harness-"$(id -u)".state.*; do
-            [ -e "$f" ] || continue
-            OKW_FO_STATE="$f" ./test/failover/cluster.sh down
-          done
+        run: ./test/failover/cluster.sh down

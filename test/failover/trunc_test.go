@@ -62,7 +62,7 @@ func TestTruncation(t *testing.T) {
 	topic := fmt.Sprintf("trunc-%d", time.Now().Unix())
 	// Replicas on nodes 1 and 2 only, min ISR 1, unclean election on: killing
 	// both in turn leaves node 2 leading with a stale, shorter log.
-	if err := docker("exec", "okw-fo-k3", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "okw-fo-k3:19092", "--create", "--topic", topic,
+	if err := docker("exec", broker(3), "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", broker(3)+":19092", "--create", "--topic", topic,
 		"--replica-assignment", "1:2", "--config", "min.insync.replicas=1", "--config", "unclean.leader.election.enable=true"); err != nil {
 		t.Fatalf("create topic %s: %v", topic, err)
 	}
@@ -168,10 +168,9 @@ func TestTruncation(t *testing.T) {
 			t.Errorf("group %s runs protocol %q on the broker, want cooperative-sticky", g, ds[g].Protocol)
 		}
 	}
-	// Fault the recorded IDs, never the names: a name can be reused by another
-	// run once this run's container is gone, and the harness must only touch
-	// what it created.
-	k1, k2 := brokerID(t, "okw-fo-k1"), brokerID(t, "okw-fo-k2")
+	// Fault this run's containers by name: the names carry the run id, so they
+	// can only ever name containers this run created.
+	k1, k2 := broker(1), broker(2)
 	if err := docker("kill", "-s", "KILL", k2); err != nil {
 		t.Fatalf("kill %s: %v", k2, err)
 	}
