@@ -4,6 +4,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ## [Unreleased]
 
+## [v0.6.0] - 2026-12-24
+
+No exported identifier changed. Upgrade from v0.5.0: it fixes a handler error that could commit past a failed record.
+
 ### Added
 
 - CLI: `offsetkeeper dlq replay -dry-run` takes `-max-rows N` (positive, `-dry-run` only, default 10,000) to bound the rows the preview prints: raising it lets a DLQ larger than the default cap preview clean, within the 30-second deadline. Every Fetch request is capped at 1 MiB, so a byte-heavy queue takes proportionally more requests and a slow or high-latency broker can still cut a large scan off, labelled incomplete; reaching the cap is incomplete even when it equals the record count, so a clean preview of N records needs `-max-rows` greater than N. `-max-rows` without `-dry-run` is a usage error and exits 2 before connecting. Contract guarantee 7.
@@ -142,7 +146,8 @@ First release.
 - `offsetkeeper dlq list` (streams rows, escapes free text) and `offsetkeeper dlq replay` (one record, or every record not yet replayed), with `-tls` and a 15s connection check.
 - `CONTRACT.md`, with a named test for every guarantee. Contract and edge-case suites run on kfake, Apache Kafka and Redpanda.
 
-[Unreleased]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.6.0...HEAD
+[v0.6.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.5.0...v0.6.0
 [v0.5.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.4.1...v0.5.0
 [v0.4.1]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.4.0...v0.4.1
 [v0.4.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.3.0...v0.4.0
