@@ -224,8 +224,13 @@ func TestTransientCommitErrors(t *testing.T) {
 		"version below MinVersions": {errors.New("request key 8 version returned has max version 9 below the user defined min of 10"), false},
 		"anything else":             {errors.New("broker is too old"), false},
 	} {
-		if got := transient(tc.err); got != tc.want {
+		// A first-read EOF is the one error the proven commit changes; kgo's own
+		// classification is what the rest of the table pins, so proven is off.
+		if got := transient(tc.err, false); got != tc.want {
 			t.Errorf("%s: transient(%v) = %v, want %v", name, tc.err, got, tc.want)
+		}
+		if got := transient(tc.err, true); got != tc.want {
+			t.Errorf("%s: transient(%v, proven) = %v, want %v", name, tc.err, got, tc.want)
 		}
 	}
 }
@@ -308,6 +313,59 @@ func TestCommitFloorAfterLockWait(t *testing.T) {
 	if d := sent[1].Sub(sent[0]); d < commitFloor-5*time.Millisecond {
 		t.Errorf("background commits %s apart, want %s", d, commitFloor)
 	}
+}
+
+// The window is freed by commits, and one commit per 100ms caps a partition at
+// about window/10 records per second however fast the handlers are. A commit
+// goes out at once when half the window is settled, without waiting out the
+// floor of an attempt already in flight.
+func TestHalfWindowSettledCommitsAtOnce(t *testing.T) {
+	_, brokers, topic := faults(t, 1)
+	g := newGated()
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{
+		g:   g,
+		mut: func(c *Config) { c.PartitionWindow = 4 },
+	})
+	l.assigned(1)
+	l.w.wg.Go(l.w.commitLoop)
+	l.produce(0, "a0", "b1", "c2", "d3")
+	g.await(t, "a0", "b1", "c2", "d3")
+
+	// The first commit covers a0 alone and starts the floor: the next one waits
+	// it out unless the half window settles first.
+	g.release("a0")
+	eventually(t, "the first commit", func() bool {
+		for _, e := range l.commits() {
+			if e.Offset == 1 {
+				return true
+			}
+		}
+		return false
+	})
+
+	settledHalf := time.Now()
+	g.release("b1", "c2")
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	var d time.Duration
+	for d == 0 {
+		select {
+		case <-deadline.C:
+			t.Fatal("no commit after half the window settled")
+		case <-tick.C:
+			for _, e := range l.commits() {
+				if e.Offset == 3 { // a0, b1 and c2: the window's settled half
+					d = time.Since(settledHalf)
+				}
+			}
+		}
+	}
+	if d > 60*time.Millisecond {
+		t.Errorf("commit came %s after half the window settled, want under %s (the floor of an attempt in flight is %s)", d, 60*time.Millisecond, commitFloor)
+	}
+	g.releaseAll()
 }
 
 // InFlight is what the window holds once the outcome is applied, and for a final
@@ -430,6 +488,8 @@ func TestRecreatedPartitionsStayPaused(t *testing.T) {
 }
 
 // kgo's permanent dial errors are terminal; any other failed dial is retried.
+// A proven commit does not change either: a dial that cannot succeed is a
+// configuration problem, not a broker that died mid-connection.
 func TestPermanentDialClassification(t *testing.T) {
 	dial := func(err error) error { return &net.OpError{Op: "dial", Err: err} }
 	for name, tc := range map[string]struct {
@@ -447,14 +507,18 @@ func TestPermanentDialClassification(t *testing.T) {
 		"read timeout":     {&net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}, true},
 		"closed":           {net.ErrClosed, true},
 	} {
-		if got := transient(tc.err); got != tc.want {
-			t.Errorf("%s: transient(%v) = %v, want %v", name, tc.err, got, tc.want)
+		for _, proven := range []bool{false, true} {
+			if got := transient(tc.err, proven); got != tc.want {
+				t.Errorf("%s: transient(%v, proven %v) = %v, want %v", name, tc.err, proven, got, tc.want)
+			}
 		}
 	}
 }
 
-// An EOF on a connection's first read often means TLS or SASL is wrong: kgo
-// decides whether to retry it, and AlwaysRetryEOF changes that.
+// An EOF on a connection's first read often means TLS or SASL is wrong: before
+// a commit is proven, kgo decides whether to retry it and AlwaysRetryEOF
+// changes that; once one succeeded, the configuration worked, so the EOF is a
+// broker that died mid-connection and is retried whatever kgo says.
 func TestFirstReadEOFClassification(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -479,8 +543,11 @@ func TestFirstReadEOFClassification(t *testing.T) {
 		if !errors.As(err, &first) {
 			t.Fatalf("error %T %v, want a *kgo.ErrFirstReadEOF", err, err)
 		}
-		if got := transient(err); got != always {
-			t.Errorf("AlwaysRetryEOF %v, dialer error %T: transient(%v) = %v", always, tc.dial, err, got)
+		if got := transient(err, false); got != always {
+			t.Errorf("AlwaysRetryEOF %v, dialer error %T: transient(%v, unproven) = %v, want %v", always, tc.dial, err, got, always)
+		}
+		if !transient(err, true) {
+			t.Errorf("AlwaysRetryEOF %v, dialer error %T: transient(%v, proven) = false, want true", always, tc.dial, err)
 		}
 	}
 }
@@ -507,7 +574,7 @@ func TestMissingCoordinatorUsesTypedRetry(t *testing.T) {
 	})
 	req := kmsg.NewPtrOffsetCommitRequest()
 	req.Group = testenv.Group(t)
-	if _, err = req.RequestWith(ctx, cl); err == nil || !transient(err) {
+	if _, err = req.RequestWith(ctx, cl); err == nil || !transient(err, false) {
 		t.Fatalf("error %T %v, want a retried coordinator lookup failure", err, err)
 	}
 }
@@ -567,4 +634,62 @@ func TestTimelyReplyBlockedByStateLock(t *testing.T) {
 	if _, n := l.state(0); n != 0 || l.sent.n.Load() != 1 || len(w.kick) != 0 {
 		t.Errorf("window %d, %d requests, %d kicks; want popped, nothing resent, no kick", n, l.sent.n.Load(), len(w.kick))
 	}
+}
+
+// A contradictory response that repeats a partition — code 0 then a failure —
+// fails the commit on the nonzero code instead of reporting the first result's
+// success: the batch path, whose commit a full Run makes.
+func TestPriorDuplicateResult(t *testing.T) {
+	cluster := testenv.Kfake(t)
+	bs := cluster.ListenAddrs()
+	topic := testenv.Topic(t, bs, 1)
+	group := testenv.Group(t)
+	testenv.Produce(t, bs, records(topic, 1)...)
+	cluster.ControlKey(int16(kmsg.OffsetCommit), func(req kmsg.Request) (kmsg.Response, error, bool) {
+		cluster.KeepControl()
+		q := req.(*kmsg.OffsetCommitRequest).Topics[0]
+		resp := req.ResponseKind().(*kmsg.OffsetCommitResponse)
+		resp.Topics = []kmsg.OffsetCommitResponseTopic{{Topic: q.Topic, TopicID: q.TopicID,
+			Partitions: []kmsg.OffsetCommitResponseTopicPartition{{Partition: 0}, {Partition: 0, ErrorCode: kerr.TopicAuthorizationFailed.Code}}}}
+		return resp, nil, true
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cfg := streamConfig(bs, topic, group, kgo.OnPartitionsRevoked(func(context.Context, *kgo.Client, map[string][]int32) {}))
+	cfg.Ordering = ByPartition
+	var ev CommitEvent
+	cfg.Hooks.OnCommit = func(e CommitEvent) { ev = e; cancel() }
+	err := Run(ctx, cfg)
+	got := testenv.Committed(t, bs, group, topic)
+	t.Log("event", ev, "commit", got, "err", err)
+	if err == nil || ev.Err == nil {
+		t.Fail()
+	}
+}
+
+// The streaming verdict takes the same rule: any nonzero code among a
+// partition's results is the verdict, even after a code 0.
+func TestDuplicateCommitResultFails(t *testing.T) {
+	c, brokers, topic := faults(t, 1)
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{})
+	l.assigned(1)
+	l.produce(0, "a0")
+	l.settled(0, 1, 1)
+	c.ControlKey(int16(kmsg.OffsetCommit), func(r kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		req := r.(*kmsg.OffsetCommitRequest)
+		q := req.Topics[0]
+		resp := req.ResponseKind().(*kmsg.OffsetCommitResponse)
+		resp.Topics = []kmsg.OffsetCommitResponseTopic{{Topic: q.Topic, TopicID: q.TopicID,
+			Partitions: []kmsg.OffsetCommitResponseTopicPartition{{Partition: 0}, {Partition: 0, ErrorCode: kerr.TopicAuthorizationFailed.Code}}}}
+		return resp, nil, true
+	})
+	l.w.commitBackground()
+	if got := l.commits(); len(got) != 1 || !errors.Is(got[0].Err, kerr.TopicAuthorizationFailed) {
+		t.Errorf("events %+v, want the duplicate's failure, not its first result", got)
+	}
+	if _, n := l.state(0); n != 1 {
+		t.Errorf("window %d, want the record kept uncommitted", n)
+	}
+	stopped(t, l.w, "offsetkeeper: commit: "+topic+"/0 offset 1: TOPIC_AUTHORIZATION_FAILED")
 }

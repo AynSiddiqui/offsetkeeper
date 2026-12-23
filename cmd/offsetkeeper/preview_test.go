@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -342,6 +343,15 @@ func TestPreviewSwallowedDryRun(t *testing.T) {
 		if code := run(ctx, args, &stdout, &stderr); code != 2 {
 			t.Fatalf("run(%v) = %d, want 2; stderr: %s", args, code, stderr.String())
 		}
+		// list has no -dry-run flag: the refusal must be list's own message,
+		// not replay's advice to pass -dry-run on its own.
+		got := stderr.String()
+		if !strings.Contains(got, "dlq list") {
+			t.Errorf("list refusal lacks its own message: %q", got)
+		}
+		if strings.Contains(got, "-dry-run=true") {
+			t.Errorf("list refusal tells the user to pass -dry-run, which list does not have: %q", got)
+		}
 		if n := len(log.snapshot()); n != 0 {
 			t.Errorf("swallowed -dry-run in list observed %d requests, want 0 before any connection", n)
 		}
@@ -355,6 +365,68 @@ func TestPreviewSwallowedDryRun(t *testing.T) {
 		args := []string{"dlq", "list", "-brokers", brokers, "-topic=-dry-run"}
 		if code := run(ctx, args, &stdout, &stderr); code != 0 {
 			t.Fatalf("run(%v) = %d, want 0; stderr: %s", args, code, stderr.String())
+		}
+	})
+}
+
+// TestPreviewSwallowedMaxRows proves a swallowed -max-rows exits 2 before any
+// connection, like a swallowed -dry-run: Go's flag package accepts -max-rows=1
+// as the value of any string flag, so -topic -max-rows=1 -topic dlq would
+// otherwise run a live replay of the second topic. Every argument spelling the
+// flag must be accounted for: more spellings than the flag itself parsed means
+// one was swallowed. -topic=-max-rows, which names a topic literally, must
+// still replay, and a repeated genuine -max-rows must still parse.
+func TestPreviewSwallowedMaxRows(t *testing.T) {
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(3, "dlq", "src", "-max-rows"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cluster.Close)
+	var log wireLog
+	cluster.Control(log.observe)
+	brokers := strings.Join(cluster.ListenAddrs(), ",")
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"swallowed by -topic", []string{"-brokers", brokers, "-topic", "-max-rows=1", "-topic", "dlq"}},
+		{"swallowed by --topic", []string{"-brokers", brokers, "--topic", "--max-rows=1", "--topic", "dlq"}},
+		{"swallowed bare", []string{"-brokers", brokers, "-topic", "-max-rows", "-topic", "dlq"}},
+		{"swallowed double dash", []string{"-brokers", brokers, "-topic", "--max-rows", "-topic", "dlq"}},
+		{"swallowed by -sasl-user", []string{"-brokers", brokers, "-topic", "dlq", "-sasl-user", "-max-rows"}},
+		{"swallowed then genuine -dry-run", []string{"-brokers", brokers, "-topic", "-max-rows=1", "-topic", "dlq", "-dry-run"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			log.reset()
+			ctx, cancel := previewCtx(t)
+			defer cancel()
+			var stdout, stderr bytes.Buffer
+			if code := run(ctx, append([]string{"dlq", "replay"}, tc.args...), &stdout, &stderr); code != 2 {
+				t.Fatalf("run(%v) = %d, want 2; stderr: %s", tc.args, code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "-max-rows was taken as another flag's value") {
+				t.Errorf("stderr lacks the fixed refusal: %s", stderr.String())
+			}
+			if n := len(log.snapshot()); n != 0 {
+				t.Errorf("swallowed -max-rows observed %d requests, want 0 before any connection", n)
+			}
+		})
+	}
+
+	t.Run("-topic=-max-rows still replays", func(t *testing.T) {
+		log.reset()
+		seedReplayRecords(t, cluster.ListenAddrs(), "-max-rows", "src", 0, 1)
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		args := []string{"dlq", "replay", "-brokers", brokers, "-topic=-max-rows"}
+		if code := run(ctx, args, &stdout, &stderr); code != 0 {
+			t.Fatalf("run(%v) = %d, want 0; stderr: %s", args, code, stderr.String())
+		}
+		if got := stdout.String(); !strings.HasPrefix(got, "replayed ") {
+			t.Errorf("stdout = %q, want a replay result", got)
 		}
 	})
 }
@@ -1149,6 +1221,142 @@ func TestPreviewRanges(t *testing.T) {
 	}
 	if got := recordRowOffsets(t, stdout.String()); len(got) != 2 || got[0] != 4 || got[1] != 5 {
 		t.Errorf("preview rows = %v, want offsets 4 and 5", got)
+	}
+}
+
+// TestPreviewMaxRows proves -max-rows bounds the rows one preview prints:
+// it applies only with -dry-run, must be positive, and a bad use exits 2
+// before any connection. With -dry-run it replaces the 10,000-row default.
+// Every case gets its own DLQ topic: a mutant that runs a live replay must
+// not advance the checkpoint another case previews.
+func TestPreviewMaxRows(t *testing.T) {
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "src"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cluster.Close)
+	var log wireLog
+	cluster.Control(log.observe)
+	addrs := cluster.ListenAddrs()
+	brokers := strings.Join(addrs, ",")
+
+	// dlq returns a fresh topic with n valid DLQ records, for one case.
+	dlq := func(t *testing.T, n int) string {
+		t.Helper()
+		topic := testenv.Topic(t, addrs, 1)
+		seedReplayRecords(t, addrs, topic, "src", 0, n)
+		return topic
+	}
+	runPreview := func(t *testing.T, topic string, want int, args ...string) (string, string) {
+		t.Helper()
+		ctx, cancel := previewCtx(t)
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		full := append([]string{"dlq", "replay", "-brokers", brokers, "-topic", topic}, args...)
+		if code := run(ctx, full, &stdout, &stderr); code != want {
+			t.Fatalf("run(%v) = %d, want %d; stderr: %s", full, code, want, stderr.String())
+		}
+		return stdout.String(), stderr.String()
+	}
+
+	t.Run("without -dry-run exits 2 before connecting", func(t *testing.T) {
+		topic := dlq(t, 5)
+		log.reset()
+		_, stderr := runPreview(t, topic, 2, "-max-rows", "5")
+		if !strings.Contains(stderr, "-max-rows applies to -dry-run only") {
+			t.Errorf("stderr lacks the fixed refusal: %s", stderr)
+		}
+		if n := len(log.snapshot()); n != 0 {
+			t.Errorf("-max-rows without -dry-run observed %d requests, want 0 before any connection", n)
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{"zero", "0"},
+		{"negative", "-1"},
+	} {
+		t.Run(tc.name+" exits 2", func(t *testing.T) {
+			topic := dlq(t, 5)
+			log.reset()
+			_, stderr := runPreview(t, topic, 2, "-dry-run", "-max-rows", tc.value)
+			if !strings.Contains(stderr, "-max-rows must be positive") {
+				t.Errorf("stderr lacks the fixed refusal: %s", stderr)
+			}
+			if n := len(log.snapshot()); n != 0 {
+				t.Errorf("-max-rows %s observed %d requests, want 0 before any connection", tc.value, n)
+			}
+		})
+	}
+
+	// A -max-rows value that fails to parse never reaches the swallowed-flag
+	// guard: the reworded flag error (a fixed message that echoes nothing)
+	// answers first, still exit 2 and no connection. Including a -dry-run
+	// spelling consumed as the value: -topic=-dry-run stays literal, but
+	// -max-rows -dry-run is a parse error, not a live replay.
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"non-numeric value", []string{"-dry-run", "-max-rows", "abc"}},
+		{"out-of-range value", []string{"-dry-run", "-max-rows", "9223372036854775808"}},
+		{"missing value", []string{"-dry-run", "-max-rows"}},
+		{"-dry-run as the value", []string{"-max-rows", "-dry-run"}},
+		{"--dry-run as the value", []string{"-max-rows", "--dry-run"}},
+		{"--dry-run=true as the value", []string{"-max-rows", "--dry-run=true"}},
+		{"-dry-run=false as the value", []string{"-max-rows", "-dry-run=false"}},
+	} {
+		t.Run(tc.name+" exits 2 before connecting", func(t *testing.T) {
+			topic := dlq(t, 0)
+			log.reset()
+			_, stderr := runPreview(t, topic, 2, tc.args...)
+			if !strings.Contains(stderr, "invalid value for -max-rows") && !strings.Contains(stderr, "flag needs an argument: -max-rows") {
+				t.Errorf("stderr lacks the reworded flag error: %s", stderr)
+			}
+			if n := len(log.snapshot()); n != 0 {
+				t.Errorf("%v observed %d requests, want 0 before any connection", tc.args, n)
+			}
+		})
+	}
+
+	t.Run("repeated flags take the last", func(t *testing.T) {
+		topic := dlq(t, 5)
+		out, _ := runPreview(t, topic, 1, "-dry-run", "-max-rows", "2", "-max-rows", "3")
+		if !strings.Contains(out, "row cap of 3") {
+			t.Errorf("stdout does not report the last cap of 3:\n%s", out)
+		}
+		if got := recordRowOffsets(t, out); len(got) != 3 {
+			t.Errorf("preview printed %d rows, want the last cap of 3:\n%s", len(got), out)
+		}
+	})
+
+	t.Run("caps the rows", func(t *testing.T) {
+		topic := dlq(t, 5)
+		out, _ := runPreview(t, topic, 1, "-dry-run", "-max-rows", "2")
+		if !strings.Contains(out, "row cap of 2") {
+			t.Errorf("stdout does not report the cap of 2:\n%s", out)
+		}
+		if got := recordRowOffsets(t, out); len(got) != 2 {
+			t.Errorf("preview printed %d rows, want the cap of 2:\n%s", len(got), out)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		cap  string
+	}{
+		{"above the record count previews clean", "6"},
+		{"maximum int previews clean", strconv.Itoa(math.MaxInt)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			topic := dlq(t, 5)
+			out, _ := runPreview(t, topic, 0, "-dry-run", "-max-rows", tc.cap)
+			if got := recordRowOffsets(t, out); len(got) != 5 {
+				t.Errorf("preview printed %d rows, want all 5:\n%s", len(got), out)
+			}
+		})
 	}
 }
 

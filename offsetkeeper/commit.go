@@ -178,6 +178,9 @@ wait:
 	for i := range cs {
 		c := &cs[i]
 		c.ev.Err = verdict(*c, got[c.route()])
+		if c.ev.Err == nil {
+			w.proven.Store(true) // this Run has confirmed a commit: its config worked
+		}
 		current := w.parts[c.p.tp] == c.p
 		if current && c.ev.Err == nil {
 			w.popCommitted(c.p, c.ev.Records)
@@ -195,7 +198,9 @@ wait:
 }
 
 // verdict is what r says about c: nil only for an explicit code 0. A response
-// names its topics by id when the request did, else by name.
+// names its topics by id when the request did, else by name. A response may
+// repeat a partition, so any nonzero code among its results for the partition
+// is the verdict, even one after a code 0.
 func verdict(c claim, r reply) error {
 	if r.err != nil {
 		return r.err
@@ -203,17 +208,24 @@ func verdict(c claim, r reply) error {
 	if r.resp.Version < 1 { // v0 has no member or generation: nothing fenced it
 		return errOffsetCommitV0
 	}
+	var found bool
 	for _, t := range r.resp.Topics {
 		if t.TopicID != noID && t.TopicID != c.topicID || t.TopicID == noID && t.Topic != c.ev.Topic {
 			continue
 		}
 		for _, p := range t.Partitions {
 			if p.Partition == c.ev.Partition {
-				return kerr.ErrorForCode(p.ErrorCode)
+				found = true
+				if e := kerr.ErrorForCode(p.ErrorCode); e != nil {
+					return e
+				}
 			}
 		}
 	}
-	return errNoResult
+	if !found {
+		return errNoResult
+	}
+	return nil
 }
 
 // ownershipMoved reports whether the broker refused a commit because the group
@@ -228,15 +240,29 @@ func ownershipMoved(err error) bool {
 // confirms nothing, a failed dial, or a request kgo too would retry. Anything
 // else, such as a protocol or configuration error, would fail the same way each
 // time.
-func transient(err error) bool {
+//
+// proven says this Run has confirmed a commit already, so its broker addresses,
+// TLS and SASL worked at least once. Then an EOF on a connection's first read
+// is a broker that died mid-connection rather than a misconfiguration, and is
+// retried like the other transient connection errors; before any commit, kgo's
+// own verdict decides (kgo.IsRetryableBrokerErr, which kgo.AlwaysRetryEOF
+// changes) and an EOF usually stops Run, as documented. A dial that cannot
+// succeed (no such host, permission denied) and a fatal code the broker
+// reports stay fatal either way: they are configuration problems no amount of
+// retrying mends, unlike a broker killed mid-connection.
+func transient(err error, proven bool) bool {
 	var ke *kerr.Error
 	if errors.As(err, &ke) {
 		return ke.Retriable || ownershipMoved(err)
 	}
-	// A first-read EOF first: it may wrap a dial error, and kgo's policy for it
-	// (kgo.AlwaysRetryEOF) decides, not the dial rule below.
+	// A first-read EOF first: it may wrap a dial error, and before a commit is
+	// proven kgo's policy for it (kgo.AlwaysRetryEOF) decides, not the dial
+	// rule below.
 	var first *kgo.ErrFirstReadEOF
 	if errors.As(err, &first) {
+		if proven {
+			return true
+		}
 		return kgo.IsRetryableBrokerErr(err)
 	}
 	var op *net.OpError
@@ -265,8 +291,9 @@ func (w *worker) wake() {
 }
 
 // commitLoop is the committer goroutine: a background attempt per wake, at most
-// one per commitFloor, and one per commitRetry while a prefix stays uncommitted.
-// It ends with the Run's ctx.
+// one per commitFloor and one per commitRetry while a prefix stays uncommitted,
+// and at once when w.urgent says a window just reached half full of settled
+// records. It ends with the Run's ctx.
 func (w *worker) commitLoop() {
 	retry := time.NewTimer(commitRetry)
 	retry.Stop()
@@ -284,6 +311,7 @@ func (w *worker) commitLoop() {
 		case <-w.ctx.Done():
 			return
 		case <-time.After(floor):
+		case <-w.urgent:
 		}
 		if w.commitBackground() {
 			retry.Reset(commitRetry)
@@ -322,7 +350,7 @@ func (w *worker) report(cs []claim) {
 	for _, c := range cs {
 		switch err := c.ev.Err; {
 		case err == nil:
-		case !transient(err):
+		case !transient(err, w.proven.Load()):
 			w.fail(commitError(c))
 		case errors.Is(err, kerr.UnknownTopicOrPartition) || errors.Is(err, kerr.UnknownTopicID):
 			w.warnOnce(w.unknown, "offsetkeeper: commit for an unknown topic, will retry", c)

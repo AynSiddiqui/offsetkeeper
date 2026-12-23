@@ -27,9 +27,10 @@ var pingTimeout = 15 * time.Second
 // var so tests can shorten it.
 var previewTimeout = 30 * time.Second
 
-// previewRowCap bounds the rows one -dry-run preview prints. Reaching it makes
-// the result incomplete, even when the cap happens to coincide with the last
-// row: the preview cannot tell. var so tests can shorten it.
+// previewRowCap is the default of -max-rows: the rows one -dry-run preview
+// prints. Reaching it makes the result incomplete, even when the cap happens
+// to coincide with the last row: the preview cannot tell. var so tests can
+// shorten it.
 var previewRowCap = 10_000
 
 // dryRun is -dry-run: a bool flag that accepts only the bare form or
@@ -194,9 +195,10 @@ func runDLQList(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		return 2
 	}
 	// list has no -dry-run flag: any argument spelling it was taken as
-	// another flag's value. The same fixed refusal as replay.
+	// another flag's value. Its own fixed refusal: replay's advice to pass
+	// -dry-run on its own does not apply to a subcommand without the flag.
 	if dryRunSpellings(args) > 0 {
-		fmt.Fprintln(stderr, errSwallowedDryRun)
+		fmt.Fprintln(stderr, errSwallowedDryRunList)
 		return 2
 	}
 	connOpts, secret, err := conn.options(fs, stderr)
@@ -259,14 +261,64 @@ func dryRunSpellings(args []string) int {
 // a misplaced password.
 const errSwallowedDryRun = "error: -dry-run was taken as another flag's value; pass it on its own, as -dry-run or -dry-run=true"
 
+// errSwallowedMaxRows is the same refusal for -max-rows, which bounds the
+// preview only.
+const errSwallowedMaxRows = "error: -max-rows was taken as another flag's value; pass it on its own, as -max-rows N or -max-rows=N, with -dry-run"
+
+// maxRowsSpellings counts the raw arguments that spell the -max-rows flag: the
+// exact -max-rows and --max-rows, and the -max-rows=<value> and --max-rows=<value>
+// prefixes. -topic=-max-rows does not match: it names a topic literally.
+func maxRowsSpellings(args []string) int {
+	n := 0
+	for _, a := range args {
+		if a == "-max-rows" || a == "--max-rows" || strings.HasPrefix(a, "-max-rows=") || strings.HasPrefix(a, "--max-rows=") {
+			n++
+		}
+	}
+	return n
+}
+
+// maxRowsFlag is -max-rows: the row cap of the preview. It counts its own
+// parses, because a spelling the flag package took as another flag's value
+// never reaches Set: runDLQReplay matches the count against the arguments'
+// spellings and refuses a surplus before connecting.
+type maxRowsFlag struct {
+	seen  int
+	value int
+}
+
+func (m *maxRowsFlag) String() string { return strconv.Itoa(m.value) }
+
+func (m *maxRowsFlag) Set(v string) error {
+	n, err := strconv.ParseInt(v, 0, strconv.IntSize)
+	if err != nil {
+		// Worded as the flag package's own int flag words them: the value is
+		// not echoed (it may be a misplaced password), only the flag is named.
+		var ne *strconv.NumError
+		if errors.As(err, &ne) && ne.Err == strconv.ErrRange {
+			return errors.New("value out of range")
+		}
+		return errors.New("parse error")
+	}
+	m.seen++
+	m.value = int(n)
+	return nil
+}
+
+// errSwallowedDryRunList is the same refusal for dlq list, which has no
+// -dry-run flag: it points at the subcommand that does.
+const errSwallowedDryRunList = "error: -dry-run was taken as another flag's value; dlq list has no -dry-run flag; to preview a replay, use dlq replay -dry-run"
+
 func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	fs := initFlagSet("dlq replay", "offsetkeeper dlq replay -brokers <brokers> -topic <topic> [-partition <partition> -offset <offset>] [-dry-run] "+connUsage+"\n\n"+
-		"-dry-run previews a bulk replay without publishing, committing or joining anything. It accepts only the bare -dry-run or -dry-run=true, once, and rejects -partition and -offset with it. It prints the per-partition ranges and the records the replay would publish; a completed scan with no anomaly exits 0, anything else is incomplete and exits 1, and a usage error exits 2.", stderr)
+	fs := initFlagSet("dlq replay", "offsetkeeper dlq replay -brokers <brokers> -topic <topic> [-partition <partition> -offset <offset>] [-dry-run] [-max-rows N] "+connUsage+"\n\n"+
+		"-dry-run previews a bulk replay without publishing, committing or joining anything. It accepts only the bare -dry-run or -dry-run=true, once, and rejects -partition and -offset with it. -max-rows N bounds the rows the preview prints (positive, -dry-run only). It prints the per-partition ranges and the records the replay would publish; a completed scan with no anomaly exits 0, anything else is incomplete and exits 1, and a usage error exits 2.", stderr)
 	brokers := fs.String("brokers", "", "comma-separated Kafka broker addresses (required)")
 	topic := fs.String("topic", "", "DLQ topic name (required)")
 	conn := addConnFlags(fs)
 	partition := fs.Int("partition", -1, "partition of the DLQ record to replay (must be given with -offset)")
 	offset := fs.Int64("offset", -1, "offset of the DLQ record to replay (must be given with -partition)")
+	maxRows := &maxRowsFlag{value: previewRowCap}
+	fs.Var(maxRows, "max-rows", "rows -dry-run prints at most (positive; -dry-run only)")
 	var dry dryRun
 	fs.Var(&dry, "dry-run", "preview a bulk replay, read-only: accepts only -dry-run or -dry-run=true, once; bulk only")
 	if !parseFlags(fs, args) {
@@ -290,16 +342,37 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		fmt.Fprintln(stderr, errSwallowedDryRun)
 		return 2
 	}
+	// The same swallowing hole as -dry-run: -topic -max-rows=1 -topic dlq takes
+	// the cap as a string value and would run a live replay. A repeated genuine
+	// -max-rows parses once per spelling, so only a surplus was swallowed.
+	if n := maxRowsSpellings(args); n > maxRows.seen {
+		fmt.Fprintln(stderr, errSwallowedMaxRows)
+		return 2
+	}
 
-	var partitionSet, offsetSet bool
+	var partitionSet, offsetSet, maxRowsSet bool
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "partition" {
+		switch f.Name {
+		case "partition":
 			partitionSet = true
-		}
-		if f.Name == "offset" {
+		case "offset":
 			offsetSet = true
+		case "max-rows":
+			maxRowsSet = true
 		}
 	})
+	// -max-rows bounds the preview only: without -dry-run, or with a cap that
+	// cannot bound anything, it is a usage error, refused before connecting.
+	if maxRowsSet && !dry.seen {
+		fmt.Fprintln(stderr, "error: -max-rows applies to -dry-run only")
+		fs.Usage()
+		return 2
+	}
+	if maxRowsSet && maxRows.value <= 0 {
+		fmt.Fprintln(stderr, "error: -max-rows must be positive")
+		fs.Usage()
+		return 2
+	}
 	if dry.seen && (partitionSet || offsetSet) {
 		fmt.Fprintln(stderr, "error: -dry-run previews bulk replay only: drop -partition and -offset")
 		fs.Usage()
@@ -339,7 +412,7 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	withSASL := secret != ""
 
 	if dry.seen {
-		return runDLQReplayPreview(ctx, brokerList, *topic, connOpts, stdout, stderr)
+		return runDLQReplayPreview(ctx, brokerList, *topic, maxRows.value, connOpts, stdout, stderr)
 	}
 
 	cl, err := newClient(ctx, brokerList, connOpts)
@@ -412,7 +485,7 @@ func previewEscape(s string) string {
 // runDLQReplayPreview is dlq replay -dry-run: a read-only bulk preview. It
 // never produces, commits, creates topics or joins a group, and prints only
 // fixed diagnostics: raw broker, write and record errors stay off both streams.
-func runDLQReplayPreview(ctx context.Context, brokers []string, topic string, connOpts []kgo.Opt, stdout, stderr io.Writer) int {
+func runDLQReplayPreview(ctx context.Context, brokers []string, topic string, maxRows int, connOpts []kgo.Opt, stdout, stderr io.Writer) int {
 	// The deadline covers connection and scan together.
 	pctx, cancel := context.WithTimeout(ctx, previewTimeout)
 	defer cancel()
@@ -448,7 +521,7 @@ func runDLQReplayPreview(ctx context.Context, brokers []string, topic string, co
 
 	cl, err := newClient(pctx, brokers, connOpts)
 	if err != nil {
-		return previewFailure(ctx, pctx, out, err, anomaly, rows, stdout, stderr)
+		return previewFailure(ctx, pctx, out, err, anomaly, rows, maxRows, stdout, stderr)
 	}
 	defer cl.Close()
 
@@ -531,25 +604,25 @@ func runDLQReplayPreview(ctx context.Context, brokers []string, topic string, co
 			}
 			// The cap makes the result incomplete even when the cap happens to
 			// coincide with the last row: the preview cannot tell.
-			if rows >= previewRowCap {
+			if rows >= maxRows {
 				return errPreviewCap
 			}
 			return nil
 		})
 
-	return previewFailure(ctx, pctx, out, err, anomaly, rows, stdout, stderr)
+	return previewFailure(ctx, pctx, out, err, anomaly, rows, maxRows, stdout, stderr)
 }
 
 // previewFailure maps a preview outcome to its exit code and fixed message:
 // 0 only on a completed scan with no anomaly, 1 on everything else. It never
 // prints err itself: raw errors may quote broker text or record content.
-func previewFailure(ctx, pctx context.Context, out *previewWriter, err error, anomaly bool, rows int, stdout, stderr io.Writer) int {
+func previewFailure(ctx, pctx context.Context, out *previewWriter, err error, anomaly bool, rows int, maxRows int, stdout, stderr io.Writer) int {
 	switch {
 	case out.err != nil:
 		fmt.Fprintln(stderr, "offsetkeeper: preview could not write its output")
 		return 1
 	case errors.Is(err, errPreviewCap):
-		fmt.Fprintf(stdout, "result incomplete: row cap of %d reached\n", previewRowCap)
+		fmt.Fprintf(stdout, "result incomplete: row cap of %d reached\n", maxRows)
 		return 1
 	case errors.Is(err, errPreviewRoute):
 		fmt.Fprintln(stdout, "result incomplete: a record has no source route; replay stops there")

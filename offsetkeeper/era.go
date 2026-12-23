@@ -34,11 +34,12 @@ type part struct {
 	ctx    context.Context // of its handlers
 	cancel context.CancelFunc
 
-	window []*item // the ledger: admitted, not yet committed, in offset order
-	held   []*item // polled beyond a full window
-	lanes  map[laneKey]*lane
-	paused bool
-	next   int64 // offset+1 of the last record received, admitted or held; 0 for a fresh era
+	window  []*item // the ledger: admitted, not yet committed, in offset order
+	held    []*item // polled beyond a full window
+	lanes   map[laneKey]*lane
+	paused  bool
+	next    int64 // offset+1 of the last record received, admitted or held; 0 for a fresh era
+	settled int   // done records in the window, for the commit at half of it
 
 	topicID [16]byte // its records' topic id, zero while it commits by name
 
@@ -351,6 +352,7 @@ func (w *worker) popCommitted(p *part, k int) {
 		return
 	}
 	p.window = slices.Delete(p.window, 0, k)
+	p.settled -= k
 	n := min(len(p.held), w.path.window-len(p.window))
 	for _, it := range p.held[:n] {
 		w.enqueue(p, it)
@@ -546,6 +548,15 @@ func (w *worker) runRecord(p *part, it *item) bool {
 		w.failLocked(o.err)
 	case o.ok:
 		it.done, it.settledAt, it.lastErr = true, own.settledAt, own.lastErr
+		// Once per crossing, so a failing commit is not hammered: the window is
+		// freed by commits, and the floor of an attempt in flight would otherwise
+		// cap a partition at about window/10 records per second.
+		if p.settled++; p.settled == max(1, w.path.window/2) {
+			select {
+			case w.urgent <- struct{}{}:
+			default:
+			}
+		}
 		if p.dead {
 			p.drained++
 			p.left--

@@ -383,6 +383,23 @@ func TestStreamingConfigValidation(t *testing.T) {
 	})
 }
 
+// A resumed partition is fetched only after the broker answers the fetch in
+// flight, which with idle partitions beside it lasts up to FetchMaxWait: a
+// full window then moves about one window per FetchMaxWait, whatever the
+// handler speed. Streaming bounds that wait at the Java client's default;
+// a ClientOpts value still wins.
+func TestFetchMaxWaitDefault(t *testing.T) {
+	brokers := testenv.Brokers(t)
+	w := selected(t, streamConfig(brokers, "t", testenv.Group(t)))
+	if got := w.cl.OptValue(kgo.FetchMaxWait).(time.Duration); got != 500*time.Millisecond {
+		t.Errorf("FetchMaxWait = %v, want 500ms", got)
+	}
+	w = selected(t, streamConfig(brokers, "t", testenv.Group(t), kgo.FetchMaxWait(2*time.Second)))
+	if got := w.cl.OptValue(kgo.FetchMaxWait).(time.Duration); got != 2*time.Second {
+		t.Errorf("FetchMaxWait = %v, want the ClientOpts value 2s", got)
+	}
+}
+
 func TestDrainTimeoutDerived(t *testing.T) {
 	brokers := testenv.Brokers(t)
 	for name, tc := range map[string]struct {

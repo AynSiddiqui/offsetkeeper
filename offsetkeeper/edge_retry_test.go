@@ -435,6 +435,7 @@ func TestEdgeOffsetCommitRetriableOnce(t *testing.T) {
 			for _, rt := range req.(*kmsg.OffsetCommitRequest).Topics {
 				st := kmsg.NewOffsetCommitResponseTopic()
 				st.Topic = rt.Topic
+				st.TopicID = rt.TopicID // the commit is matched by the id it was sent under
 				for _, rp := range rt.Partitions {
 					sp := kmsg.NewOffsetCommitResponseTopicPartition()
 					sp.Partition = rp.Partition
@@ -832,6 +833,7 @@ func TestEdgeCommitErrorWinsOverShutdown(t *testing.T) {
 		for _, rt := range req.(*kmsg.OffsetCommitRequest).Topics {
 			st := kmsg.NewOffsetCommitResponseTopic()
 			st.Topic = rt.Topic
+			st.TopicID = rt.TopicID // the commit is matched by the id it was sent under
 			for _, rp := range rt.Partitions {
 				sp := kmsg.NewOffsetCommitResponseTopicPartition()
 				sp.Partition = rp.Partition
