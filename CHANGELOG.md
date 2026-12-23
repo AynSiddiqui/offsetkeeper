@@ -4,7 +4,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ## [Unreleased]
 
-Upgrade note: no exported identifier changed, but the default `ByPartition` Run still rejects `Config.MaxConcurrency` and `Config.DrainTimeout` (as v0.5.0 already did; they have no effect on the batch path), and streaming `ByPartition` is opt-in: set `Config.PartitionWindow` to get it. A v0.5.0 or v0.6.0 `ByKey` Run needs no configuration change; it gains the warning under *Added* and the earlier commit under *Changed*. Where the consumer streams, `Run` returns only the first processing error, not every error of the run; a handler abandoned at `DrainTimeout` can overlap the next owner's; and after a crash up to `PartitionWindow` settled records per partition are redelivered. See *Changed*.
+Upgrade note: no exported identifier changed, but the default `ByPartition` Run still rejects `Config.MaxConcurrency` and `Config.DrainTimeout` (as v0.5.0 already did; they have no effect on the batch path), and streaming `ByPartition` is opt-in: set `Config.PartitionWindow` to get it. A v0.5.0 or v0.6.0 `ByKey` Run needs no configuration change; it gains the warning under *Added* and, where it streams, the earlier commit under *Changed*. Where the consumer streams, `Run` returns only the first processing error, not every error of the run; a handler abandoned at `DrainTimeout` can overlap the next owner's; and after a crash up to `PartitionWindow` settled records per partition are redelivered. See *Changed*.
 
 ### Added
 
