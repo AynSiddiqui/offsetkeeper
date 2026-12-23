@@ -524,7 +524,7 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
 - **Exactly-once side effects.** Make handlers idempotent.
 - **Order across partitions.**
 - **Skipping records settled beyond an unsettled one after a crash.** The commit
-  is the contiguous prefix, so with `ByKey` a restart handles those records again.
+  is the contiguous prefix, so a restart handles those records again.
 - **Protection when `ClientOpts` weaken acks** (for example `kgo.RequiredAcks`
   below all, or disabling idempotence). Such options void guarantees 3, 7 and 8.
 - **Handler batches longer than the rebalance timeout** (batch paths only). A poll batch, retries

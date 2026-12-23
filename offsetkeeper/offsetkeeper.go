@@ -355,7 +355,11 @@ type partBatch struct {
 // Run consumes until ctx is cancelled (returns nil) or a record cannot be settled
 // (returns the error). If a final commit fails, or a poll delivers a backward log
 // reset (below), that error is returned even after a cancel. It creates and closes its own kgo.Client and validates cfg
-// first. A deleted topic is logged as a fetch error and Run keeps running.
+// first. A deleted topic is logged as a fetch error and Run keeps running. A
+// poll that resumes a partition above the log's start is logged as records
+// deleted before they were handled. The check is an offset comparison that
+// cannot see inside the gap, so a partition that is empty and one whose gap
+// held only transaction control markers or aborted records stay silent.
 //
 // Run returns an error before it handles anything if the effective
 // kgo.MaxVersions caps OffsetCommit below v1 or omits it, or if a kgo.MinVersions
@@ -457,6 +461,7 @@ func Run(ctx context.Context, cfg Config) error {
 			}
 		}
 		w.logFetchErrors(fetches, ctx.Err() != nil, fatal)
+		w.warnSkips(fetches, nil)
 		if err != nil {
 			return err
 		}
@@ -531,6 +536,57 @@ func (w *worker) logFetchErrors(fetches kgo.Fetches, resetsOnly bool, logged map
 			continue // a cancelled poll's own error says nothing
 		}
 		w.cfg.Logger.Warn("offsetkeeper: fetch error", "topic", fe.Topic, "partition", fe.Partition, "err", fe.Err)
+	}
+}
+
+// warnSkips warns when a poll resumes a partition above the offset the group
+// committed for it: the records between that commit and the log's start were
+// deleted before they were handled (retention or truncation). The expectation
+// is the group's committed offset, the highest of what this Run committed for
+// the partition's current era and what the client last read of the group. It
+// is not this member's last record, so a partition another member advanced is
+// not warned about on a rebalance, and a streaming era's own raw commits, which
+// update no kgo cache, are still accounted for. A compaction gap keeps the log's
+// start, and a partition with no commit has no expectation: where it begins is
+// the reset policy. Both are silent. The check is an offset comparison and
+// cannot see inside the gap: a partition kgo stripped for being empty, and a
+// gap that held only transaction control markers, aborted records or records
+// compacted away, are not distinguishable from deleted user records (README,
+// "Plan for these limits"). mixed names the partitions of a changed topic id,
+// which are not this Run's records to account for. Only the poll loops call it.
+// mu guards the era and recreated set read here; the committed offsets and the
+// log run after it is released, so no user handler runs under mu.
+func (w *worker) warnSkips(fetches kgo.Fetches, mixed map[topicPart]bool) {
+	type gap struct {
+		tp        topicPart
+		start     int64
+		committed int64 // what this Run's era committed; 0 for a fresh era or the batch path
+	}
+	var gaps []gap
+	w.mu.Lock()
+	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
+		tp := topicPart{fp.Topic, fp.Partition}
+		if len(fp.Records) == 0 || fp.LogStartOffset < 0 || mixed[tp] || w.recreated[fp.Topic] {
+			return
+		}
+		g := gap{tp: tp, start: fp.LogStartOffset}
+		if p := w.parts[tp]; p != nil {
+			g.committed = p.committed
+		}
+		gaps = append(gaps, g)
+	})
+	w.mu.Unlock()
+	committed := w.cl.CommittedOffsets()
+	for _, g := range gaps {
+		want, has := g.committed, g.committed > 0
+		if eo, ok := committed[g.tp.topic][g.tp.partition]; ok {
+			has, want = true, max(want, eo.Offset)
+		}
+		if has && want < g.start {
+			w.cfg.Logger.Warn("offsetkeeper: records deleted before handled",
+				"topic", g.tp.topic, "partition", g.tp.partition,
+				"expected_offset", want, "start_offset", g.start)
+		}
 	}
 }
 
