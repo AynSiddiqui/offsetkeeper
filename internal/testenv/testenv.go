@@ -287,7 +287,10 @@ func Eventually(t testing.TB, timeout time.Duration, cond func() bool, what ...s
 
 func client(t testing.TB, brokers []string, opts ...kgo.Opt) *kgo.Client {
 	t.Helper()
-	cl, err := kgo.NewClient(append([]kgo.Opt{kgo.SeedBrokers(brokers...)}, opts...)...)
+	// No client metrics: a default client pushes telemetry to a broker
+	// advertising the subscription, and tests that count the cluster's wire
+	// requests (a preview promises none) would see it.
+	cl, err := kgo.NewClient(append([]kgo.Opt{kgo.SeedBrokers(brokers...), kgo.DisableClientMetrics()}, opts...)...)
 	if err != nil {
 		t.Fatalf("kgo client: %v", err)
 	}
