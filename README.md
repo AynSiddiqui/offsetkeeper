@@ -193,6 +193,7 @@ offsetkeeper dlq replay -brokers localhost:9092 -topic my-topic.dlq
 offsetkeeper dlq replay -brokers localhost:9092 -topic my-topic.dlq -partition 0 -offset 42
 
 # Preview what a bulk replay would publish, without changing anything
+# (on main; not in any release yet)
 offsetkeeper dlq replay -brokers localhost:9092 -topic my-topic.dlq -dry-run
 ```
 

@@ -145,8 +145,8 @@ type Config struct {
 	// (ByKey only; only the Handler call holds a slot, not a retry backoff, the
 	// failure log or a DLQ produce). 0 means 64.
 	// Negative, or nonzero with ByPartition, is rejected. If one poll spans more
-	// partitions than MaxConcurrency, Run logs a Warn once: v0.2 runs one handler
-	// per partition.
+	// partitions than MaxConcurrency, Run logs a Warn once (docs/CONTRACT.md,
+	// guarantee 10).
 	MaxConcurrency int
 	// PartitionWindow (streaming ByKey only, see ByKey) is the most records of
 	// one partition that may be queued, running, or settled and not yet confirmed
@@ -238,7 +238,7 @@ type worker struct {
 	cl     *kgo.Client
 	sem    chan struct{}              // MaxConcurrency handler slots; nil means no bound (ByPartition)
 	closed atomic.Bool                // set when Run is returning: no hook starts after it
-	warned bool                       // MaxConcurrency Warn logged; touched only by batch
+	warned bool                       // MaxConcurrency Warn logged; set on the batch and streaming paths
 	path   path                       // ByKey path, selected while the client is created
 	owner  atomic.Pointer[kgo.Client] // the client path was selected on
 
@@ -580,7 +580,7 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 	byPart := byPartition(fetches) // one lane per key (or per partition) holds by construction
 	if w.cfg.Ordering == ByKey && len(byPart) > w.cfg.MaxConcurrency && !w.warned {
 		w.warned = true
-		w.cfg.Logger.Warn("offsetkeeper: Config.MaxConcurrency is below the partitions of one poll; v0.2 runs one handler per partition", "max_concurrency", w.cfg.MaxConcurrency, "partitions", len(byPart))
+		w.cfg.Logger.Warn("offsetkeeper: Config.MaxConcurrency is below the partitions of one poll; each partition still gets one handler", "max_concurrency", w.cfg.MaxConcurrency, "partitions", len(byPart))
 	}
 
 	var (
