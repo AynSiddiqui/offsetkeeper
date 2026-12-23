@@ -311,6 +311,47 @@ func TestPreviewSwallowedDryRun(t *testing.T) {
 	})
 }
 
+// TestPreviewUnsetCheckpointWarns proves a preview says in words that a
+// partition with no saved checkpoint is replayed from its retained start:
+// the status column alone is too easy to miss. With a checkpoint the line
+// must not print.
+func TestPreviewUnsetCheckpointWarns(t *testing.T) {
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(2, "dlq", "src"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cluster.Close)
+	brokers := strings.Join(cluster.ListenAddrs(), ",")
+	seedReplayRecords(t, cluster.ListenAddrs(), "dlq", "src", 0, 2)
+
+	const want = "ADVISORY: partition 0 has no saved checkpoint: a bulk replay publishes every retained record there"
+	args := []string{"dlq", "replay", "-brokers", brokers, "-topic", "dlq", "-dry-run"}
+	ctx, cancel := previewCtx(t)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	if code := run(ctx, args, &stdout, &stderr); code != 0 {
+		t.Fatalf("run(%v) = %d, want 0; stderr: %s", args, code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), want) {
+		t.Errorf("stdout lacks the unset-checkpoint line %q:\n%s", want, stdout.String())
+	}
+	// Partition 1 retains nothing: the line must stay quiet for it.
+	if strings.Contains(stdout.String(), "partition 1 has no saved checkpoint") {
+		t.Errorf("stdout prints the unset-checkpoint line for an empty partition:\n%s", stdout.String())
+	}
+
+	// With a saved checkpoint the replay resumes there: no unset line.
+	commitDLQ(t, cluster.ListenAddrs(), "offsetkeeper-replay.dlq", "dlq", 0, 2)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(ctx, args, &stdout, &stderr); code != 0 {
+		t.Fatalf("run(%v) = %d, want 0; stderr: %s", args, code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "no saved checkpoint") {
+		t.Errorf("stdout prints the unset-checkpoint line with a checkpoint:\n%s", stdout.String())
+	}
+}
+
 // TestPreviewFlagsAndWire drives run(...) against kfake: the flag forms that
 // must fail before any connection, the read-only wire a preview may use, the
 // state it must leave alone, and a live positive control.

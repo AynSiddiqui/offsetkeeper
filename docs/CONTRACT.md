@@ -14,7 +14,9 @@ cluster, Apache Kafka and Redpanda.
    records of one partition are handled one at a
    time in offset order; the next starts only after the previous is settled,
    including across split fetches of the same partition.
-   Partitions run concurrently; there is no order across partitions.
+   Partitions run concurrently within one poll; under a backlog a poll can
+   hold records of one partition only, so a member may work through its
+   partitions one at a time. There is no order across partitions.
    With `Ordering: ByKey`, guarantee 9 replaces this one.
    Proof: `TestPartitionOrder`, `TestBatchSplitFetchSamePartition` (internal).
 3. **Settlement.** A handler returning nil settles the record. An error is
@@ -119,7 +121,9 @@ cluster, Apache Kafka and Redpanda.
    are informational; a record row with a malformed coordinate is also an
    anomaly and exits 1. Only a checkpoint past End is
    past-end: one at End is caught up, and a fully replayed DLQ previews clean
-   and exits 0. The flag accepts only the bare `-dry-run` or
+   and exits 0. A partition with no saved checkpoint that still retains records
+   also prints one line saying a bulk replay publishes every retained record
+   there. The flag accepts only the bare `-dry-run` or
    `-dry-run=true`, once, and rejects `-partition`/`-offset` with it before any
    connection. A `-dry-run` that the flag package would consume as another
    flag's value (an exact `-dry-run`/`--dry-run`, or a `-dry-run=`/`--dry-run=`

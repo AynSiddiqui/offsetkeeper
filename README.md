@@ -128,6 +128,8 @@ Both are Java; notes checked 2026-12-02.
 - **No commit past failure.** Offsets never advance beyond an unsettled record (a record that failed without a DLQ, or whose DLQ write failed).
 - **Rebalance timeout.** On the batch paths, handlers and retries must finish within the rebalance timeout if a rebalance begins mid-batch. Streaming `ByKey` drains a revoke for at most `DrainTimeout`.
 
+**Plan for these limits.** The default ordering finishes one poll before the next, so under a backlog a member may work through its partitions one at a time. It also returns an error when a commit fails or takes over 10 seconds: run it under a supervisor. `Run` does not report records that retention deleted unread. On brokers without `OffsetCommit` v10 (Apache Kafka 3.9, Redpanda v26.2), stop consumers before you delete and recreate a topic: a late commit can skip records of the new one.
+
 ## Key-ordered concurrency
 
 By default each partition is handled in order. With `Ordering: offsetkeeper.ByKey`, distinct keys of a partition run concurrently, and records with the same key run one at a time in offset order while this member owns the partition. Records with a nil key share one lane, and `MaxConcurrency` (default 64) bounds handler calls at once in a `Run`.
@@ -240,7 +242,7 @@ offsetkeeper dlq replay -brokers broker:9094 -topic my-topic.dlq \
   -tls-ca ca.pem -tls-cert client.crt -tls-key client.key
 ```
 
-The SASL and mutual TLS paths are tested against Apache Kafka 4.4.0 outside CI, from a checkout with Docker:
+The SASL and mutual TLS paths are tested against Apache Kafka 4.4.0 in CI (job `kafka-auth`); to run them from a local checkout with Docker:
 
 ```bash
 OFFSETKEEPER_AUTH_KAFKA=1 go test -race -count=1 -run TestAuthKafka -v ./cmd/offsetkeeper/

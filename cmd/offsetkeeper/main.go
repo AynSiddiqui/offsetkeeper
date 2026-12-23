@@ -463,6 +463,15 @@ func runDLQReplayPreview(ctx context.Context, brokers []string, topic string, co
 				}
 				fmt.Fprintf(out, "%d\t%d\t%s\t%d\t[%d,%d)\t%s\n", r.Partition, r.Start, saved, r.End, r.From, effEnd, r.Status)
 			}
+			// A partition with no saved checkpoint and retained records is
+			// replayed from its retained start, so the replay publishes every
+			// retained record there: say it in words, not only in the status
+			// column. An empty partition publishes nothing and stays quiet.
+			for _, r := range ranges {
+				if r.Status == dlq.PreviewUnset && r.End > r.From {
+					fmt.Fprintf(out, "ADVISORY: partition %d has no saved checkpoint: a bulk replay publishes every retained record there\n", r.Partition)
+				}
+			}
 			return out.err
 		},
 		func(row dlq.PreviewRow) error {
