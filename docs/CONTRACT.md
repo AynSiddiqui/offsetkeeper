@@ -127,8 +127,8 @@ cluster, Apache Kafka and Redpanda.
    retained start and may republish all retained visible records. The flag
    accepts only the bare `-dry-run` or
    `-dry-run=true`, once, and rejects `-partition`/`-offset` with it before any
-   connection. A `-dry-run` that the flag package would consume as another
-   flag's value (an exact `-dry-run`/`--dry-run`, or a `-dry-run=`/`--dry-run=`
+   connection. A `-dry-run` that the flag package would consume, in `dlq replay`
+   or `dlq list`, as another flag's value (an exact `-dry-run`/`--dry-run`, or a `-dry-run=`/`--dry-run=`
    prefix) is a usage error: exit 2 before any connection, with a fixed message
    that echoes no value, instead of a live replay; `-topic=-dry-run` still
    names a topic literally. Exit 1 means incomplete or failed; a failure may
