@@ -301,7 +301,9 @@ cluster, Apache Kafka and Redpanda.
 
 ### Streaming
 
-`Ordering: ByPartition` (the default) and `Ordering: ByKey` stream when the
+`Ordering: ByKey` streams, and `Ordering: ByPartition` streams only when
+`Config.PartitionWindow` is set (0 keeps the batch path, with no handler cap and
+`Config.MaxConcurrency` and `Config.DrainTimeout` rejected), when the
 client uses the classic group protocol, every
 balancer is cooperative (the default), `ClientOpts` sets none of
 `OnPartitionsAssigned`, `OnPartitionsRevoked` and `OnPartitionsLost`, and its
@@ -319,10 +321,13 @@ Proof: `TestStreamingEligibility`, `TestIneligibleKeepsBatch`,
 `TestSelectionKeepsSASLOpen`, `TestFallbackAssignWaitsForBatch`. The tests of
 guarantees 15 to 18 that inject broker faults run on kfake only.
 
-15. **Window.** At most `PartitionWindow` records (default 1000) of a partition
-    are queued, running or settled and not yet confirmed committed. A full
+15. **Window.** At most `PartitionWindow` records of a partition (1000 by
+    default with `ByKey`; a streaming `ByPartition` takes the window you set)
+    are queued, running or settled and not yet confirmed committed, and a
+    partition holding 4 MiB of keys and values is paused too. A full
     partition's fetch is paused; it resumes once the records held beyond the
-    window have entered it and at most half of it is in use. A resumed
+    window have entered it, at most half of it is in use and it holds at most
+    half the byte bound. A resumed
     partition is fetched only after the broker answers the fetch in flight,
     which with idle partitions beside it lasts up to `kgo.FetchMaxWait`: where
     `ByKey` streams, offsetkeeper bounds that wait at 500ms, the Java client's
@@ -337,12 +342,12 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     to its final commit); up to `PartitionWindow` unfinished
     handlers or dead-letter produces per such loss remain until they return.
     `Run` stops waiting for them after `DrainTimeout` and logs their number at
-    `Error`. The bounds count records, not bytes: franz-go decodes a fetch batch
-    into one block, so a single retained record keeps its whole batch in memory:
-    at worst `PartitionWindow` batches per partition for the admitted ledger,
-    plus the batches of the separately held poll (up to 500 records, so up to 500
-    batches, per paused partition).
+    `Error`. The record bounds do not bound bytes: franz-go decodes a fetch batch
+    into one block, so a single retained record keeps its whole batch in memory,
+    and the 4 MiB byte bound counts keys and values, not those blocks: a single
+    huge record can still exceed it.
     Proof: `TestWindowBound`, `TestWindowResumesAfterCommit`, `TestFetchMaxWaitDefault`,
+    `TestStreamByteBoundPauses`,
     `TestResumeAfterRevokeWhilePaused`, `TestHeldBoundManyPartitions`,
     `TestDeadEraDropsQueued`, `TestRepeatedLossStuckDLQRetention`,
     `TestCrashRedeliversBeyondPrefix`, `TestCrashReplayWithinWindow`,

@@ -53,12 +53,14 @@ type Ordering int
 const (
 	// ByPartition handles one record of a partition at a time, in offset order.
 	//
-	// Both orderings stream (see ByKey for when they cannot): a held record
-	// blocks no other partition that finds room in the partition's
-	// PartitionWindow and a free MaxConcurrency slot, and no later poll,
-	// offsets are committed while records are handled, and a revoke or a
-	// shutdown drains for at most Config.DrainTimeout (docs/CONTRACT.md,
-	// guarantees 15 to 18).
+	// It streams only when Config.PartitionWindow is set: a held record then
+	// blocks no other partition that finds room in the partition's window and a
+	// free MaxConcurrency slot, and no later poll, offsets are committed while
+	// records are handled, and a revoke or a shutdown drains for at most
+	// Config.DrainTimeout (docs/CONTRACT.md, guarantees 15 to 18). PartitionWindow
+	// 0 keeps the batch path: one poll settles and commits before the next, with
+	// no handler cap, and Config.MaxConcurrency and Config.DrainTimeout are
+	// rejected with it.
 	ByPartition Ordering = iota
 	// ByKey handles records of one partition in parallel across keys, and one
 	// at a time in offset order within a key.
@@ -378,10 +380,11 @@ type partBatch struct {
 // (returns the error). If a final commit fails, or a poll delivers a backward log
 // reset (below), that error is returned even after a cancel. It creates and closes its own kgo.Client and validates cfg
 // first. A deleted topic is logged as a fetch error and Run keeps running. A
-// poll that resumes a partition above the log's start is logged as records
-// deleted before they were handled. The check is an offset comparison that
-// cannot see inside the gap, so a partition that is empty and one whose gap
-// held only transaction control markers or aborted records stay silent.
+// poll that resumes a partition above the offsets already known for it is logged
+// once per partition, ownership and log start: "log start is past the last known
+// checkpoint, possible replay gap". The check is an offset comparison that
+// cannot see inside the gap, so a partition that is empty stays silent and a
+// transactional topic whose gap held only control markers can warn falsely.
 //
 // Run returns an error before it handles anything if the effective
 // kgo.MaxVersions caps OffsetCommit below v1 or omits it, or if a kgo.MinVersions

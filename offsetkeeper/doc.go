@@ -20,13 +20,16 @@
 // Config.MaxConcurrency handler calls at once), and the commit is still the
 // contiguous settled prefix of the partition.
 //
-// Both orderings stream (see [ByKey] for when they cannot): there is no batch
-// to wait for. Run keeps polling, a held record blocks only its own partition
-// or key, each partition holds at most Config.PartitionWindow records that are
-// not yet confirmed committed, and settled prefixes are committed while
-// records are handled. A revoke or a shutdown drains for at most
-// Config.DrainTimeout. Config.Hooks observes settlements, retries, commits,
-// full windows and drains.
+// ByKey streams (see [ByKey] for when it cannot): there is no batch to wait
+// for. Run keeps polling, a held record blocks only its own partition or key,
+// each partition holds at most Config.PartitionWindow records that are not yet
+// confirmed committed, and settled prefixes are committed while records are
+// handled. A revoke or a shutdown drains for at most Config.DrainTimeout.
+// Config.Hooks observes settlements, retries, commits, full windows and drains.
+//
+// ByPartition streams only when Config.PartitionWindow is set, which makes the
+// one record per partition a streaming lane; 0 keeps the batch path, with no
+// handler cap and Config.MaxConcurrency and Config.DrainTimeout rejected.
 //
 // With an eager or server-side balancer, a partition callback of your own, or
 // options replayed from another Run's client, the consumer keeps the batch

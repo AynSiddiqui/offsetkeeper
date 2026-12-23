@@ -8,7 +8,7 @@ Exact compatibility matrix for `offsetkeeper` across broker and version, group p
 - **documented** — Stated in repository documentation or code comments without a dedicated CI tuple.
 - **unknown** — Not tested here; no support claim is made.
 
-From v0.5.0, `Ordering: ByKey` **streams** with the default client options. It remains **batch-scoped** through v0.4.x and in the fallback configurations listed in [`CONTRACT.md`](CONTRACT.md#streaming). On the batch path, a poll batch settles and commits before the next poll.
+From v0.5.0, `Ordering: ByKey` **streams** with the default client options. From v0.7.0, `Ordering: ByPartition` streams only when `Config.PartitionWindow` is set; with it 0 (the default) `ByPartition` stays **batch-scoped**, as through v0.6.0, with no handler cap and `Config.MaxConcurrency` and `Config.DrainTimeout` rejected. Both orderings remain batch-scoped in the fallback configurations listed in [`CONTRACT.md`](CONTRACT.md#streaming). On the batch path, a poll batch settles and commits before the next poll.
 
 ## Matrix
 
