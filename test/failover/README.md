@@ -16,17 +16,26 @@ go test -tags failover -count=1 -timeout 25m -v ./test/failover/
 The run exits non-zero if any of these happens:
 
 - a produced record is **lost** (acked but neither handled nor dead-lettered),
-- a commit covers a record **no handler was ever entered for** (an early
-  commit), or a partition's records were **entered out of offset order**,
+- a sampled commit covers a record **no handler was entered for** (an early
+  commit), or a partition's records were **entered out of offset order**. The
+  entry check is a sampled first-entry check: commits are sampled at the
+  commit hooks and every 500ms, so a commit applied and superseded between
+  samples can be missed, and it establishes neither settlement (the loss and
+  DLQ reconciliation does that) nor the order of redeliveries,
 - a **poison record never reached the DLQ**, or a DLQ record does not reconcile
   against the source coordinate and payload it claims,
 - a consumer **variant does not drain** to final lag 0, re-read after every
   member has exited, or a variant's run was **vacuous** (nothing acked, no
   successful broker-commit observation, or no dead-lettered poison record),
 - the truncation does **not** make `Run` return an error wrapping
-  `*kgo.ErrDataLoss` within 45s of the observed election, the log end does not
-  shrink below the committed offset, a group's committed offset moves off the
-  value it held at the truncation, not even between samples.
+  `*kgo.ErrDataLoss` within 45s of the observed election (each Run's return
+  time is compared with the election, not just the wait), the log end does not
+  shrink below the committed offset, or a sample of a group's committed
+  offsets catches one off the value it held at the truncation. The offset
+  check samples every 500ms while the Runs stop and claims no more than those
+  samples: a move between samples can be missed, and a sample that cannot
+  answer (a faulted broker, a partition error, re-reads that disagreed) is
+  reported as inconclusive.
 
 The chaos variants pin the protocol each runs on the broker: `ByPartition-848`
 must be on KIP-848 and `ByPartition-batch` on the classic cooperative protocol
@@ -43,10 +52,15 @@ also be triggered manually with **Run workflow**.
 
 The harness never removes a container it did not create in the current run:
 `cluster.sh up` refuses to start over an existing `okw-fo-*` name or network,
-labels everything it creates with a per-run token, and records the created
-IDs in a state file. `TestMain` removes exactly those when the tests finish;
+labels everything it creates with a per-invocation token, and records the
+created IDs in a private state file, published to the shared state path only
+once everything is up and no other start published first: two concurrent
+starts cannot share or overwrite one state file, and a losing start removes
+nothing. `TestMain` removes exactly the recorded IDs when the tests finish;
 if a run is interrupted, the weekly job's `always` step runs the same
-ownership-checked teardown. To remove a leftover cluster by hand:
+ownership-checked teardown, including any private state a killed start kept.
+The state path is per job when CI sets `RUNNER_TEMP`. To remove a leftover
+cluster by hand:
 
 ```sh
 ./test/failover/cluster.sh down

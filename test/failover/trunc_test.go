@@ -51,10 +51,12 @@ func (h *captureHandler) contains(sub string) bool {
 // orderings under the new default, and a forced cooperative batch variant on
 // the classic protocol, the path the slow-rejoin stall lived on, which must
 // keep its coverage. Every Run must stop with an error wrapping
-// *kgo.ErrDataLoss within 45s of the observed election, the log end must have
+// *kgo.ErrDataLoss within 45s of the observed election (its return time is
+// compared with the election, not just the wait), the log end must have
 // shrunk below the committed 150, the reset must land within the truncated
-// log, and no group may move the committed offset it held at the truncation
-// (150), not even between samples.
+// log, and a sample of the group's committed offsets must not catch one off
+// the value it held at the truncation (150): the check claims no more than
+// its samples, and samples that cannot answer are reported as inconclusive.
 func TestTruncation(t *testing.T) {
 	t0 = time.Now()
 	topic := fmt.Sprintf("trunc-%d", time.Now().Unix())
@@ -110,14 +112,15 @@ func TestTruncation(t *testing.T) {
 			log:  batchLog},
 	}
 	var mu sync.Mutex
-	returned := map[string]error{} // group -> the error its Run returned
+	returned := map[string]error{}       // group -> the error its Run returned
+	returnedAt := map[string]time.Time{} // group -> when its Run returned
 	var wg sync.WaitGroup
 	for g, tc := range groups {
 		wg.Go(func() {
 			err := offsetkeeper.Run(ctx, offsetkeeper.Config{Brokers: brokers, Group: g, Topics: []string{topic}, Ordering: tc.ord, PartitionWindow: tc.window, ClientOpts: tc.opts,
 				Logger: slog.New(tc.log), Handler: func(context.Context, *kgo.Record) error { return nil }})
 			mu.Lock()
-			returned[g] = err
+			returned[g], returnedAt[g] = err, time.Now()
 			mu.Unlock()
 		})
 	}
@@ -195,11 +198,14 @@ func TestTruncation(t *testing.T) {
 		logf("log end after truncation: %d (the groups had committed 150)", truncatedEnd)
 	}
 	// Sample the committed offsets while the Runs stop: no group may move off
-	// 150, not even between the final check and the truncation. Each sample
-	// uses a fresh client: a coordinator migration can leave a long-lived
-	// client's route stale, and one stale read must not fail the run. A
-	// deviation is only recorded when two re-reads agree on it: a real backward
-	// commit persists, a migration read does not.
+	// 150. Each sample uses a fresh client: a coordinator migration can leave a
+	// long-lived client's route stale, and one stale read must not fail the
+	// run. A deviation is only recorded when two re-reads agree on it: a real
+	// backward commit persists, a migration read does not, and G17 allows
+	// rewinds, so a lone deviating read is only a hypothesis. A sample that
+	// cannot answer (a faulted broker, a partition error, re-reads that do not
+	// agree) is inconclusive and counted, not failed: the check claims no more
+	// than the confirmed samples.
 	type deviation struct {
 		group string
 		at    time.Duration
@@ -207,8 +213,11 @@ func TestTruncation(t *testing.T) {
 	}
 	var devMu sync.Mutex
 	var deviations []deviation
+	var inconclusive int // written by the sampler, read after it is joined
 	sampleStop := make(chan struct{})
+	sampleDone := make(chan struct{})
 	go func() {
+		defer close(sampleDone)
 		tick := time.NewTicker(500 * time.Millisecond)
 		defer tick.Stop()
 		for {
@@ -218,27 +227,34 @@ func TestTruncation(t *testing.T) {
 			case <-tick.C:
 				scl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
 				if err != nil {
+					inconclusive++
 					continue
 				}
 				sadm := kadm.NewClient(scl)
 				for g := range groups {
 					os, err := sadm.FetchOffsetsForTopics(context.Background(), g, topic)
 					if err != nil {
-						continue // the cluster may be faulted; the next tick retries
+						inconclusive++ // the cluster may be faulted; the sample cannot answer
+						continue
 					}
 					o, ok := os.Lookup(topic, 0)
-					if !ok || o.At == 150 {
+					if !ok || o.Err != nil {
+						inconclusive++
+						continue
+					}
+					if o.At == 150 {
 						continue
 					}
 					confirmed := o.At
 					for range 2 {
 						time.Sleep(300 * time.Millisecond)
 						os2, err := sadm.FetchOffsetsForTopics(context.Background(), g, topic)
-						if err != nil {
+						o2, ok := os2.Lookup(topic, 0)
+						if err != nil || !ok || o2.Err != nil {
 							confirmed = -1
 							break
 						}
-						if o2, ok := os2.Lookup(topic, 0); !ok || o2.At != confirmed {
+						if o2.At != confirmed {
 							confirmed = -1
 							break
 						}
@@ -247,6 +263,8 @@ func TestTruncation(t *testing.T) {
 						devMu.Lock()
 						deviations = append(deviations, deviation{g, time.Since(electionAt).Round(10 * time.Millisecond), confirmed})
 						devMu.Unlock()
+					} else {
+						inconclusive++
 					}
 				}
 				scl.Close()
@@ -265,6 +283,10 @@ func TestTruncation(t *testing.T) {
 		time.Sleep(500 * time.Millisecond)
 	}
 	close(sampleStop)
+	<-sampleDone // join the sampler before reporting: it may be mid re-read
+	if inconclusive > 0 {
+		logf("%d committed-offset samples were inconclusive (a faulted broker, a partition error or re-reads that disagreed); the stay-at-150 check claims no more than the confirmed samples", inconclusive)
+	}
 	// Snapshot who has returned before cancelling: a Run that is still going is
 	// one the truncation failed to stop, and cancelling would let it exit nil.
 	mu.Lock()
@@ -282,6 +304,11 @@ func TestTruncation(t *testing.T) {
 		if stalled[g] {
 			t.Errorf("%s: Run did not return within 45s of the observed election", g)
 			continue
+		}
+		// The wait ending on time is not enough: a Run that returns after the
+		// deadline still counts as returned. Compare the return itself.
+		if d := returnedAt[g].Sub(electionAt); d > 45*time.Second {
+			t.Errorf("%s: Run returned %s after the observed election, want within 45s", g, d.Round(100*time.Millisecond))
 		}
 		err := returned[g]
 		var dl *kgo.ErrDataLoss

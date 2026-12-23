@@ -41,17 +41,16 @@ func TestMain(m *testing.M) {
 			fmt.Fprintf(os.Stderr, "cluster.sh down: %v\n", err)
 		}
 	}
-	// up refuses to start over an existing okw-fo-* name and records only what
-	// it created, so a second run on a shared host never removes the first
-	// run's cluster; down removes only the recorded, token-checked IDs. A
-	// refused up (exit 2) wrote no state: the names belong to another run, and
-	// running down now would remove that run's cluster.
+	// up refuses to start over an existing okw-fo-* name and records what it
+	// creates in a private state file, published to the shared state path only
+	// once everything is up and no other start published first. A refused up
+	// (exit 2) owns nothing: the names belong to another run, and running down
+	// now would remove that run's cluster. A failed up removes its own records
+	// or keeps a private state file and prints how to tear it down; either way
+	// this process removes nothing here.
 	err := run("up")
 	if err != nil {
-		if _, ok := err.(*exec.ExitError); !ok || err.(*exec.ExitError).ExitCode() != 2 {
-			fmt.Fprintf(os.Stderr, "cluster.sh up: %v\n", err)
-			down() // a partial start can still leave containers behind
-		}
+		fmt.Fprintf(os.Stderr, "cluster.sh up: %v\n", err)
 		os.Exit(1)
 	}
 	if !waitBrokers() {

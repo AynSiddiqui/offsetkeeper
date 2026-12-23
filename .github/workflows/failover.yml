@@ -22,6 +22,14 @@ jobs:
         run: go test -tags failover -count=1 -timeout 25m -v ./test/failover/
       - name: remove the cluster if a run left it behind
         # cluster.sh down removes only the containers and network the run
-        # recorded as its own, so it can never touch another run's cluster.
+        # recorded as its own, and the state path is per job (RUNNER_TEMP), so
+        # this step can never see another run's cluster. A start killed before
+        # it could clean up keeps a private state file beside the shared one;
+        # each of those is torn down the same way.
         if: always()
-        run: ./test/failover/cluster.sh down
+        run: |
+          ./test/failover/cluster.sh down
+          for f in "${RUNNER_TEMP:-${TMPDIR:-/tmp}}"/okw-fo-harness-"$(id -u)".state.*; do
+            [ -e "$f" ] || continue
+            OKW_FO_STATE="$f" ./test/failover/cluster.sh down
+          done

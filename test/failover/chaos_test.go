@@ -54,6 +54,7 @@ type variant struct {
 	handled         map[rec]int      // settled successfully by the handler
 	prefix          map[int32]int64  // contiguous offsets started from 0, per partition (ByPartition variants)
 	checked         map[int32]int64  // furthest offset a successful commit hook covered
+	pending         map[rec]bool     // a commit or sample covered the coordinate with no handler entered and no ack yet: reconciled once the producers stop
 	violations      []string         // early commits and order breaks, from hooks and the observer
 	overcommits     map[int32]string // partitions committed past the log end
 	restarts        []string
@@ -143,11 +144,15 @@ func (v *variant) member(ctx context.Context, n int) {
 					v.lastCommit = now
 					for o := v.checked[e.Partition]; o < e.Offset; o++ {
 						k := rec{e.Partition, o}
-						if _, acked := v.acked[k]; !acked {
-							continue // never acked: a produce error, not a commit issue
+						if v.started[k] {
+							continue
 						}
-						if !v.started[k] {
+						if _, acked := v.acked[k]; acked {
 							v.violations = append(v.violations, fmt.Sprintf("commit %d/%d covers %d, which no handler ever started", e.Partition, e.Offset, o))
+						} else {
+							// The produce ack may still be in flight: recorded at
+							// observation time and reconciled once it cannot be.
+							v.pending[k] = true
 						}
 					}
 					v.checked[e.Partition] = max(v.checked[e.Partition], e.Offset)
@@ -168,7 +173,9 @@ func (v *variant) member(ctx context.Context, n int) {
 
 // watchCommits polls the group's actual committed offsets and checks them
 // against the handler-entry floor: a commit the broker applied must not cover
-// an acked record no handler was ever entered for. This also catches a commit
+// an acked record no handler was ever entered for. A coordinate covered with
+// no handler entered and no ack yet is recorded and reconciled once the
+// producers stop (see TestChaosFailover). This also catches a commit
 // whose hook reply timed out but that the broker applied anyway, which the
 // OnCommit hooks, seeing no reply at all when a commit times out, cannot.
 // Sampling is at 500ms: the observer sees the committed offsets as the broker
@@ -195,11 +202,13 @@ func (v *variant) watchCommits(ctx context.Context, adm *kadm.Client) {
 			prev := last[or.Partition]
 			for off := prev; off < or.At; off++ {
 				k := rec{p: or.Partition, o: off}
-				if _, ok := v.acked[k]; !ok {
-					continue // never acked: a produce error, not a commit issue
+				if v.started[k] {
+					continue
 				}
-				if !v.started[k] {
+				if _, ok := v.acked[k]; ok {
 					v.violations = append(v.violations, fmt.Sprintf("broker commit %d/%d observed at %.1fs covers %d, which no handler ever started", or.Partition, or.At, time.Since(t0).Seconds(), off))
+				} else {
+					v.pending[k] = true // the ack may still be in flight; reconciled once the producers stop
 				}
 			}
 			last[or.Partition] = or.At
@@ -471,7 +480,11 @@ func verifyProtocol(t *testing.T, adm *kadm.Client, v *variant, want848 bool) {
 // past the log end, any variant that does not drain to final lag 0 (re-read
 // after every member has exited), or any variant whose run was vacuous: no
 // acked records, no successful observer sample, or no dead-lettered poison
-// record. Duplicates are reported, not failed: the contract is
+// record. The entry check is a sampled first-entry check: it samples commits
+// at the hooks and every 500ms, so a commit applied and superseded between
+// samples can be missed, and it establishes neither settlement (the loss and
+// DLQ reconciliation does that) nor the order of redeliveries.
+// Duplicates are reported, not failed: the contract is
 // at-least-once.
 func TestChaosFailover(t *testing.T) {
 	t0 = time.Now()
@@ -502,6 +515,7 @@ func TestChaosFailover(t *testing.T) {
 		v.group = groupOn(fmt.Sprintf("chaos-%s-%d-", run, i), 7)
 		v.acked, v.started, v.handled, v.prefix = map[rec]int64{}, map[rec]bool{}, map[rec]int{}, map[int32]int64{}
 		v.checked, v.commitErrs, v.overcommits = map[int32]int64{}, map[string]int{}, map[int32]string{}
+		v.pending = map[rec]bool{}
 		for _, tp := range []string{v.topic, v.dlq} {
 			if _, err := adm.CreateTopic(ctx, chaosParts, 3, nil, tp); err != nil {
 				t.Fatalf("CreateTopic %s = %v", tp, err)
@@ -607,6 +621,19 @@ func TestChaosFailover(t *testing.T) {
 	cancel()
 	members.Wait()
 	watchers.Wait()
+	// Reconcile the coordinates a commit or sample covered with no handler
+	// entered and no ack yet: the producers have stopped, so one acked by now
+	// was covered by a commit before any handler started for it, and one never
+	// acked was a produce error, not a commit issue.
+	for _, v := range vs {
+		v.mu.Lock()
+		for k := range v.pending {
+			if _, acked := v.acked[k]; acked {
+				v.violations = append(v.violations, fmt.Sprintf("commit covered %d/%d before any handler started for it; its produce ack landed later", k.p, k.o))
+			}
+		}
+		v.mu.Unlock()
+	}
 	// Re-read every partition after every member has exited: a late rewind or a
 	// commit landing after the drain loop must not pass as lag 0.
 	rctx, rcancel := context.WithTimeout(context.Background(), 60*time.Second)
