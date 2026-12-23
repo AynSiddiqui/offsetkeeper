@@ -10,7 +10,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
-// Topic identity, streaming ByKey. A part commits under the topic id its records
+// Topic identity, streaming. A part commits under the topic id its records
 // were fetched with, so a commit at OffsetCommit v10 carries the id of the topic
 // as fetched: once the group's coordinator has applied a recreation, the tested
 // broker rejects that stale id, while one that has not may still accept the

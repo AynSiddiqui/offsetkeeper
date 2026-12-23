@@ -23,9 +23,10 @@ func TestConfigOrderingValidation(t *testing.T) {
 		mut   func(*Config)
 		field string
 	}{
-		"unknown ordering":                 {func(c *Config) { c.Ordering = 9 }, "Config.Ordering"},
-		"negative max concurrency":         {func(c *Config) { c.Ordering, c.MaxConcurrency = ByKey, -1 }, "Config.MaxConcurrency"},
-		"max concurrency with ByPartition": {func(c *Config) { c.MaxConcurrency = 4 }, "Config.MaxConcurrency"},
+		"unknown ordering":         {func(c *Config) { c.Ordering = 9 }, "Config.Ordering"},
+		"negative max concurrency": {func(c *Config) { c.MaxConcurrency = -1 }, "Config.MaxConcurrency"},
+		"negative window":          {func(c *Config) { c.PartitionWindow = -1 }, "Config.PartitionWindow"},
+		"negative drain":           {func(c *Config) { c.DrainTimeout = -time.Second }, "Config.DrainTimeout"},
 	} {
 		c := validConfig()
 		tc.mut(&c)
@@ -37,9 +38,10 @@ func TestConfigOrderingValidation(t *testing.T) {
 		o        Ordering
 		in, want int
 	}{
-		"ByKey default":    {ByKey, 0, 64},
-		"ByKey explicit":   {ByKey, 5, 5},
-		"ByPartition zero": {ByPartition, 0, 0},
+		"ByKey default":        {ByKey, 0, 64},
+		"ByKey explicit":       {ByKey, 5, 5},
+		"ByPartition default":  {ByPartition, 0, 64},
+		"ByPartition explicit": {ByPartition, 5, 5},
 	} {
 		c := validConfig()
 		c.Ordering, c.MaxConcurrency = tc.o, tc.in
@@ -50,15 +52,14 @@ func TestConfigOrderingValidation(t *testing.T) {
 	}
 }
 
-// ByPartition (the zero value) takes no semaphore; ByKey gets MaxConcurrency slots.
-func TestSemaphoreOnlyForByKey(t *testing.T) {
-	c := validConfig()
-	if w := newWorker(c, nil); w.sem != nil {
-		t.Errorf("ByPartition worker has a semaphore of %d slots, want none", cap(w.sem))
-	}
-	c.Ordering, c.MaxConcurrency = ByKey, 7
-	if w := newWorker(c, nil); cap(w.sem) != 7 {
-		t.Errorf("ByKey worker semaphore has %d slots, want 7", cap(w.sem))
+// Both orderings bound the Handler calls with MaxConcurrency slots.
+func TestSemaphoreForBothOrderings(t *testing.T) {
+	for _, o := range []Ordering{ByPartition, ByKey} {
+		c := validConfig()
+		c.Ordering, c.MaxConcurrency = o, 7
+		if w := newWorker(c, nil); cap(w.sem) != 7 {
+			t.Errorf("%s worker semaphore has %d slots, want 7", orderingName(o), cap(w.sem))
+		}
 	}
 }
 
@@ -76,24 +77,26 @@ func TestMaxConcurrencyWarn(t *testing.T) {
 		ft.Partitions = append(ft.Partitions, kgo.FetchPartition{Partition: p, Records: []*kgo.Record{{Topic: topic, Partition: p, Offset: 0}}})
 	}
 	fetches := kgo.Fetches{{Topics: []kgo.FetchTopic{ft}}}
-	for _, tc := range []struct {
-		max  int
-		want int
-	}{{1, 1}, {2, 0}} {
-		var buf strings.Builder
-		cfg := validConfig()
-		cfg.Ordering, cfg.MaxConcurrency, cfg.MaxAttempts = ByKey, tc.max, 1
-		cfg.Logger = slog.New(slog.NewTextHandler(&buf, nil))
-		w := newWorker(cfg, cl)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		for range 2 { // two batches, still one Warn
-			if err := w.batch(ctx, fetches); err != nil {
-				t.Fatalf("batch returned %v", err)
+	for _, o := range []Ordering{ByPartition, ByKey} {
+		for _, tc := range []struct {
+			max  int
+			want int
+		}{{1, 1}, {2, 0}} {
+			var buf strings.Builder
+			cfg := validConfig()
+			cfg.Ordering, cfg.MaxConcurrency, cfg.MaxAttempts = o, tc.max, 1
+			cfg.Logger = slog.New(slog.NewTextHandler(&buf, nil))
+			w := newWorker(cfg, cl)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			for range 2 { // two batches, still one Warn
+				if err := w.batch(ctx, fetches); err != nil {
+					t.Fatalf("batch returned %v", err)
+				}
 			}
-		}
-		cancel()
-		if got := strings.Count(buf.String(), "MaxConcurrency"); got != tc.want {
-			t.Errorf("MaxConcurrency=%d over 2 partitions: %d Warn lines, want %d; log:\n%s", tc.max, got, tc.want, buf.String())
+			cancel()
+			if got := strings.Count(buf.String(), "MaxConcurrency"); got != tc.want {
+				t.Errorf("%s MaxConcurrency=%d over 2 partitions: %d Warn lines, want %d; log:\n%s", orderingName(o), tc.max, got, tc.want, buf.String())
+			}
 		}
 	}
 }

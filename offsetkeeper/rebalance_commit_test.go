@@ -22,9 +22,14 @@ import (
 )
 
 // During a cooperative rebalance (the default balancer) a member keeps consuming
-// its partitions while its rejoin is in flight, and that batch's commit waits for
-// the join and sync to end. A rejoin within its configured budget must not
-// fail the batch simply because it outlasts the wire commit timeout.
+// its partitions while its rejoin is in flight. On the batch paths (pinned here
+// with a no-op partition callback, since both orderings stream by default) the
+// batch's commit waits for the join and sync to end, up to the batch's budget:
+// a rejoin within that budget must not fail the batch simply because it
+// outlasts the wire commit timeout, and one beyond it fails the commit with a
+// deadline error and the batch is redelivered. A streaming client of either
+// ordering instead commits as records settle, under the generation it was last
+// assigned.
 func TestCommitDuringSlowRebalance(t *testing.T) {
 	if os.Getenv("OFFSETKEEPER_BROKERS") != "" {
 		t.Skip("holds a JoinGroup with kfake's SleepControl; a real broker cannot be told to")
@@ -36,16 +41,19 @@ func TestCommitDuringSlowRebalance(t *testing.T) {
 		order                                                   offsetkeeper.Ordering
 		fallback, slow, joinTimeout, wireTimeout, cancelWaiting bool
 	}{
-		"quick join":                           {},
-		"join exceeds commit and leave limits": {slow: true},
+		// fallback pins the batch path with a no-op partition callback: both
+		// orderings stream by default, and these cases are the batch guarantees.
+		"quick join":                           {fallback: true},
+		"join exceeds commit and leave limits": {fallback: true, slow: true},
+		"ByPartition streaming":                {slow: true},
 		"ByKey callback fallback":              {order: offsetkeeper.ByKey, fallback: true, slow: true},
 		"ByKey streaming":                      {order: offsetkeeper.ByKey, slow: true},
-		"wire timeout after slow join":         {slow: true, wireTimeout: true},
-		"cancel during slow join":              {slow: true, cancelWaiting: true},
-		"join exhausts configured budget":      {slow: true, joinTimeout: true},
+		"wire timeout after slow join":         {fallback: true, slow: true, wireTimeout: true},
+		"cancel during slow join":              {fallback: true, slow: true, cancelWaiting: true},
+		"join exhausts configured budget":      {fallback: true, slow: true, joinTimeout: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			stream := tc.order == offsetkeeper.ByKey && !tc.fallback
+			stream := !tc.fallback
 			t.Parallel()
 			cluster, ctx := testenv.Kfake(t), harness.Ctx(t)
 			brokers := cluster.ListenAddrs()
@@ -281,4 +289,66 @@ func TestCommitDuringSlowRebalance(t *testing.T) {
 			}
 		})
 	}
+	t.Run("streaming commits during the rebalance", func(t *testing.T) {
+		t.Parallel()
+		cluster, ctx := testenv.Kfake(t), harness.Ctx(t)
+		brokers := cluster.ListenAddrs()
+		e := harness.Env{Brokers: brokers, Topic: testenv.Topic(t, brokers, 2), Group: testenv.Group(t), Partitions: 2}
+		e.Produce(t, "r", 2)
+		var c harness.Calls
+		cfg := e.Cfg(func(_ context.Context, rec *kgo.Record) error { c.Add(rec, ""); return nil })
+		cfg.ClientOpts = append(cfg.ClientOpts, kgo.HeartbeatInterval(100*time.Millisecond)) // eligible: it streams
+		a := harness.Start(t, ctx, cfg)
+		a.Until(t, "wave 1 committed", func() bool { return e.Drained(t) })
+
+		cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cl.Close)
+		gs, err := kadm.NewClient(cl).DescribeGroups(ctx, e.Group)
+		if err != nil || len(gs[e.Group].Members) != 1 {
+			t.Fatalf("describe group: %v, members %v", err, gs[e.Group].Members)
+		}
+		aID := gs[e.Group].Members[0].MemberID
+
+		held, release := make(chan struct{}), make(chan struct{})
+		var heldOnce, releaseOnce sync.Once
+		free := func() { releaseOnce.Do(func() { close(release) }) }
+		cluster.ControlKey(int16(kmsg.JoinGroup), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			cluster.KeepControl()
+			if req.(*kmsg.JoinGroupRequest).MemberID == aID {
+				heldOnce.Do(func() {
+					close(held)
+					cluster.SleepControl(func() { <-release })
+				})
+			}
+			return nil, nil, false // the cluster then answers as usual
+		})
+		b := e.Cfg(func(context.Context, *kgo.Record) error { return nil })
+		harness.Start(t, ctx, b)
+		t.Cleanup(free) // runs before the Start cleanups wait for the Runs
+		a.Until(t, "A's rejoin to be in flight", func() bool { return closed(held) })
+
+		e.Produce(t, "during", 2) // A still owns both partitions while the join is held
+		// The streaming commits carry the generation A was last assigned: they
+		// land during the rebalance instead of waiting for the join, and nothing
+		// is skipped or fenced away.
+		testenv.Eventually(t, 10*time.Second, func() bool {
+			got := e.Committed(t)
+			return got[0] == 4 && got[1] == 4
+		}, "the during-wave committed while the join is still held")
+		free()
+		if !a.Running() {
+			t.Fatalf("Run returned %v, want it still consuming", a.Err)
+		}
+		a.Until(t, "partitions drained", func() bool { return e.Drained(t) })
+		for p := range int32(2) {
+			for o := range int64(4) {
+				if n := c.Count(func(s harness.Seen) bool { return s.Partition == p && s.Offset == o }); n == 0 {
+					t.Errorf("%d/%d was never handled", p, o)
+				}
+			}
+		}
+	})
 }

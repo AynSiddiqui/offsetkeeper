@@ -10,9 +10,10 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// Streaming ByKey: each owned partition has one current era (part) holding its
-// ledger of records, one goroutine per key lane with records queued, and for
-// each record a child goroutine that settles it.
+// Streaming: each owned partition has one current era (part) holding its
+// ledger of records, one goroutine per lane with records queued, and for
+// each record a child goroutine that settles it. A lane is a key of ByKey and
+// the one constant lane of ByPartition.
 
 // laneKey names a key lane of a partition. A nil key is a lane of its own, apart
 // from the empty key.
@@ -138,7 +139,7 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	byPart := byPartition(fetches)
 	var changed []topicPart
 	defer func() { // after the unlock below
-		if len(byPart) > w.cfg.MaxConcurrency && !w.warned {
+		if w.sem != nil && len(byPart) > w.cfg.MaxConcurrency && !w.warned {
 			w.warned = true
 			w.cfg.Logger.Warn("offsetkeeper: Config.MaxConcurrency is below the partitions of one poll", "max_concurrency", w.cfg.MaxConcurrency, "partitions", len(byPart))
 		}
@@ -321,10 +322,15 @@ func runHookWaited[E any](w *worker, name string, f func(E), e E) {
 	<-done
 }
 
-// enqueue appends it to p's window and its key's lane. mu is held.
+// enqueue appends it to p's window and its lane's queue. mu is held.
 func (w *worker) enqueue(p *part, it *item) {
 	p.window = append(p.window, it)
-	k := laneKey{key: string(it.rec.Key), isNil: it.rec.Key == nil}
+	// One constant lane per partition for ByPartition: its records settle one
+	// at a time in offset order. ByKey names a lane by the record's key.
+	k := laneKey{}
+	if w.cfg.Ordering == ByKey {
+		k = laneKey{key: string(it.rec.Key), isNil: it.rec.Key == nil}
+	}
 	l := p.lanes[k]
 	if l == nil {
 		l = &lane{}

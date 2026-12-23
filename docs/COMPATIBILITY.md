@@ -35,7 +35,7 @@ From v0.5.0, `Ordering: ByKey` **streams** with the default client options. It r
 | Redpanda `v26.2.7` (`redpandadata/redpanda:v26.2.7`) | `classic` | `ByPartition`, `ByKey` | `1.26.x` | **unknown** | Real-broker CI jobs run `Go 1.27.x` only |
 | Redpanda `v26.2.7` (`redpandadata/redpanda:v26.2.7`) | `KIP-848` | `ByPartition`, `ByKey` | `1.26.x`, `1.27.x` | **unknown** | Not tested |
 | Other Kafka / wire-compatible brokers | `classic` | `ByPartition`, `ByKey` | `1.26.0+` | **documented** | `README.md` and `go.mod` (`franz-go v1.22.4`, `go 1.26.0`); other broker versions are not tested here |
-| Broker lacking KIP-848 | `KIP-848` (`kgo.ServerSideBalancer()`) | `ByPartition`, `ByKey` (batch) | `1.26.0+` | **documented** | [`internal/testenv/testenv.go`](../internal/testenv/testenv.go): `franz-go` falls back to classic without an error when the broker lacks KIP-848; untested |
+| Broker lacking KIP-848 | `KIP-848` (`kgo.ServerSideBalancer()`) | `ByPartition`, `ByKey` (batch fallback) | `1.26.0+` | **documented** | [`internal/testenv/testenv.go`](../internal/testenv/testenv.go): `franz-go` falls back to classic without an error when the broker lacks KIP-848; untested |
 | Any broker | `KIP-848` | `ByKey` (streaming) | `1.26.0+` | **not implemented** | `ByKey` keeps the batch path under `kgo.ServerSideBalancer()` ([`CONTRACT.md`](CONTRACT.md#streaming)) |
 
 ## Negotiated `OffsetCommit` version and recreated topics

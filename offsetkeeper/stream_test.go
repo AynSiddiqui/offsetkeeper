@@ -135,46 +135,62 @@ func beta() kgo.Opt {
 func TestStreamingEligibility(t *testing.T) {
 	brokers := testenv.Brokers(t)
 	cb := func(context.Context, *kgo.Client, map[string][]int32) {}
-	for name, tc := range map[string]struct {
-		opts []kgo.Opt
-		why  string // "" means streaming
-	}{
-		"default":                 {nil, ""},
-		"cooperative sticky":      {[]kgo.Opt{kgo.Balancers(kgo.CooperativeStickyBalancer())}, ""},
-		"own context":             {[]kgo.Opt{kgo.WithContext(context.Background())}, ""},
-		"own hooks":               {[]kgo.Opt{kgo.WithHooks(&countingHook{})}, ""},
-		"range":                   {[]kgo.Opt{kgo.Balancers(kgo.RangeBalancer())}, "range"},
-		"round robin":             {[]kgo.Opt{kgo.Balancers(kgo.RoundRobinBalancer())}, "roundrobin"},
-		"eager sticky":            {[]kgo.Opt{kgo.Balancers(kgo.StickyBalancer())}, "sticky"},
-		"cooperative and eager":   {[]kgo.Opt{kgo.Balancers(kgo.CooperativeStickyBalancer(), kgo.RangeBalancer())}, "range"},
-		"server side balancer":    {[]kgo.Opt{kgo.ServerSideBalancer()}, "kgo.ServerSideBalancer"},
-		"beta context key":        {[]kgo.Opt{beta()}, "opt_in_kafka_next_gen_balancer_beta"},
-		"caller assigned":         {[]kgo.Opt{kgo.OnPartitionsAssigned(cb)}, "kgo.OnPartitionsAssigned"},
-		"caller revoked":          {[]kgo.Opt{kgo.OnPartitionsRevoked(cb)}, "kgo.OnPartitionsRevoked"},
-		"caller lost":             {[]kgo.Opt{kgo.OnPartitionsLost(cb)}, "kgo.OnPartitionsLost"},
-		"caller nil revoked":      {[]kgo.Opt{kgo.OnPartitionsRevoked(nil)}, "kgo.OnPartitionsRevoked"},
-		"first caller callback":   {[]kgo.Opt{kgo.OnPartitionsLost(cb), kgo.OnPartitionsAssigned(cb)}, "kgo.OnPartitionsAssigned"},
-		"server side with range":  {[]kgo.Opt{kgo.ServerSideBalancer(), kgo.Balancers(kgo.RangeBalancer())}, "kgo.ServerSideBalancer"},
-		"callback beats balancer": {[]kgo.Opt{kgo.Balancers(kgo.RangeBalancer()), kgo.OnPartitionsRevoked(cb)}, "kgo.OnPartitionsRevoked"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			w := selected(t, streamConfig(brokers, "t", testenv.Group(t), tc.opts...))
-			if w.path.on != (tc.why == "") || !strings.Contains(w.path.why, tc.why) {
-				t.Errorf("path = streaming %v, reason %q; want streaming %v, reason containing %q", w.path.on, w.path.why, tc.why == "", tc.why)
+	for _, o := range []Ordering{ByPartition, ByKey} {
+		t.Run(orderingName(o), func(t *testing.T) {
+			for name, tc := range map[string]struct {
+				opts []kgo.Opt
+				why  string // "" means streaming
+			}{
+				"default":                 {nil, ""},
+				"cooperative sticky":      {[]kgo.Opt{kgo.Balancers(kgo.CooperativeStickyBalancer())}, ""},
+				"own context":             {[]kgo.Opt{kgo.WithContext(context.Background())}, ""},
+				"own hooks":               {[]kgo.Opt{kgo.WithHooks(&countingHook{})}, ""},
+				"range":                   {[]kgo.Opt{kgo.Balancers(kgo.RangeBalancer())}, "range"},
+				"round robin":             {[]kgo.Opt{kgo.Balancers(kgo.RoundRobinBalancer())}, "roundrobin"},
+				"eager sticky":            {[]kgo.Opt{kgo.Balancers(kgo.StickyBalancer())}, "sticky"},
+				"cooperative and eager":   {[]kgo.Opt{kgo.Balancers(kgo.CooperativeStickyBalancer(), kgo.RangeBalancer())}, "range"},
+				"server side balancer":    {[]kgo.Opt{kgo.ServerSideBalancer()}, "kgo.ServerSideBalancer"},
+				"beta context key":        {[]kgo.Opt{beta()}, "opt_in_kafka_next_gen_balancer_beta"},
+				"caller assigned":         {[]kgo.Opt{kgo.OnPartitionsAssigned(cb)}, "kgo.OnPartitionsAssigned"},
+				"caller revoked":          {[]kgo.Opt{kgo.OnPartitionsRevoked(cb)}, "kgo.OnPartitionsRevoked"},
+				"caller lost":             {[]kgo.Opt{kgo.OnPartitionsLost(cb)}, "kgo.OnPartitionsLost"},
+				"caller nil revoked":      {[]kgo.Opt{kgo.OnPartitionsRevoked(nil)}, "kgo.OnPartitionsRevoked"},
+				"first caller callback":   {[]kgo.Opt{kgo.OnPartitionsLost(cb), kgo.OnPartitionsAssigned(cb)}, "kgo.OnPartitionsAssigned"},
+				"server side with range":  {[]kgo.Opt{kgo.ServerSideBalancer(), kgo.Balancers(kgo.RangeBalancer())}, "kgo.ServerSideBalancer"},
+				"callback beats balancer": {[]kgo.Opt{kgo.Balancers(kgo.RangeBalancer()), kgo.OnPartitionsRevoked(cb)}, "kgo.OnPartitionsRevoked"},
+			} {
+				t.Run(name, func(t *testing.T) {
+					cfg := streamConfig(brokers, "t", testenv.Group(t), tc.opts...)
+					cfg.Ordering = o
+					w := selected(t, cfg)
+					if w.path.on != (tc.why == "") || !strings.Contains(w.path.why, tc.why) {
+						t.Errorf("path = streaming %v, reason %q; want streaming %v, reason containing %q", w.path.on, w.path.why, tc.why == "", tc.why)
+					}
+				})
 			}
 		})
 	}
-	t.Run("ByPartition adds nothing", func(t *testing.T) {
-		cfg := streamConfig(brokers, "t", testenv.Group(t))
-		cfg.Ordering = ByPartition
-		w := selected(t, cfg)
-		if w.path != (path{}) {
-			t.Errorf("ByPartition path = %+v, want zero: no selection hook", w.path)
-		}
-		// Seeds, group, topics, no auto-commit, rebalance gate: the v0.4 client,
-		// plus the OffsetCommit v1 minimum.
-		if got := len(w.cl.Opts()); got != len(cfg.ClientOpts)+6 {
-			t.Errorf("ByPartition client has %d options, want the v0.4 %d plus the minimum", got, len(cfg.ClientOpts)+5)
+	// The selection hook and the three callbacks are on every client of every
+	// ordering, and a caller's own hook and callback survive selection.
+	t.Run("caller options and callbacks kept", func(t *testing.T) {
+		for _, o := range []Ordering{ByPartition, ByKey} {
+			var h countingHook
+			cfg := streamConfig(brokers, "t", testenv.Group(t), kgo.WithHooks(&h))
+			cfg.Ordering = o
+			w := selected(t, cfg)
+			if !w.path.on || h.created.Load() != 1 {
+				t.Errorf("%s: path %+v, caller OnNewClient ran %d times; want streaming and once", orderingName(o), w.path, h.created.Load())
+			}
+			cb := func(context.Context, *kgo.Client, map[string][]int32) {}
+			cfg = streamConfig(brokers, "t", testenv.Group(t), kgo.OnPartitionsRevoked(cb))
+			cfg.Ordering = o
+			w = selected(t, cfg)
+			if w.path.on || !strings.Contains(w.path.why, "kgo.OnPartitionsRevoked") {
+				t.Errorf("%s: path %+v, want the batch path for the caller's callback", orderingName(o), w.path)
+			}
+			if w.isOurs(w.cl, w.cl.OptValue(kgo.OnPartitionsRevoked), w.onRevoked) {
+				t.Errorf("%s: the caller's revoke callback was replaced by ours", orderingName(o))
+			}
 		}
 	})
 }
@@ -322,9 +338,6 @@ func TestStreamingConfigValidation(t *testing.T) {
 		"negative before ordering": {func(c *Config) { c.PartitionWindow = -2 }, "Config.PartitionWindow must be >= 0, got -2"},
 		"negative drain, ByPart":   {func(c *Config) { c.DrainTimeout = -1 }, "Config.DrainTimeout must be >= 0"},
 		"negative before nonzero":  {func(c *Config) { c.PartitionWindow, c.DrainTimeout = 5, -1 }, "Config.DrainTimeout must be >= 0"},
-		"window with ByPartition":  {func(c *Config) { c.PartitionWindow = 5 }, "Config.PartitionWindow 5 needs Config.Ordering ByKey"},
-		"drain with ByPartition":   {func(c *Config) { c.DrainTimeout = time.Second }, "Config.DrainTimeout 1s needs Config.Ordering ByKey"},
-		"slots with ByPartition":   {func(c *Config) { c.MaxConcurrency = 4 }, "Config.MaxConcurrency 4 needs Config.Ordering ByKey"},
 	} {
 		c := validConfig()
 		tc.mut(&c)
@@ -341,15 +354,19 @@ func TestStreamingConfigValidation(t *testing.T) {
 	}
 
 	t.Run("defaults", func(t *testing.T) {
-		w := selected(t, cfg(func(*Config) {}))
-		if w.path.window != 1000 || w.path.drain != 40*time.Second || w.path.grace != 2*time.Second || w.path.err != nil {
-			t.Errorf("defaults = window %d drain %s grace %s err %v, want 1000 40s 2s nil", w.path.window, w.path.drain, w.path.grace, w.path.err)
+		for _, o := range []Ordering{ByPartition, ByKey} {
+			w := selected(t, cfg(func(c *Config) { c.Ordering = o }))
+			if w.path.window != 1000 || w.path.drain != 40*time.Second || w.path.grace != 2*time.Second || w.path.err != nil {
+				t.Errorf("%s defaults = window %d drain %s grace %s err %v, want 1000 40s 2s nil", orderingName(o), w.path.window, w.path.drain, w.path.grace, w.path.err)
+			}
 		}
 	})
 	t.Run("explicit values and equality", func(t *testing.T) {
-		w := selected(t, cfg(func(c *Config) { c.PartitionWindow, c.DrainTimeout = 7, 40*time.Second }))
-		if w.path.window != 7 || w.path.drain != 40*time.Second || w.path.err != nil {
-			t.Errorf("window %d drain %s err %v, want 7 40s nil", w.path.window, w.path.drain, w.path.err)
+		for _, o := range []Ordering{ByPartition, ByKey} {
+			w := selected(t, cfg(func(c *Config) { c.Ordering, c.PartitionWindow, c.DrainTimeout = o, 7, 40*time.Second }))
+			if w.path.window != 7 || w.path.drain != 40*time.Second || w.path.err != nil {
+				t.Errorf("%s window %d drain %s err %v, want 7 40s nil", orderingName(o), w.path.window, w.path.drain, w.path.err)
+			}
 		}
 	})
 	t.Run("one past the budget", func(t *testing.T) {
@@ -368,17 +385,20 @@ func TestStreamingConfigValidation(t *testing.T) {
 		}
 	})
 	t.Run("batch path ignores both", func(t *testing.T) {
-		var buf syncBuf
-		w := selected(t, cfg(func(c *Config) {
-			c.PartitionWindow, c.DrainTimeout, c.Logger = 7, 10*time.Hour, slog.New(slog.NewTextHandler(&buf, nil))
-		}, kgo.Balancers(kgo.RangeBalancer())))
-		if w.path.on || w.path.err != nil {
-			t.Fatalf("path = %+v, want the batch path and no error", w.path)
-		}
-		w.logPath()
-		got := buf.lines("level=INFO", "batch path", "range", "Config.PartitionWindow", "Config.DrainTimeout")
-		if len(got) != 1 || strings.Count(buf.String(), "\n") != 1 {
-			t.Errorf("log = %q, want one Info naming the reason and both ignored fields", buf.String())
+		for _, o := range []Ordering{ByPartition, ByKey} {
+			var buf syncBuf
+			w := selected(t, cfg(func(c *Config) {
+				c.Ordering, c.PartitionWindow, c.DrainTimeout = o, 7, 10*time.Hour
+				c.Logger = slog.New(slog.NewTextHandler(&buf, nil))
+			}, kgo.Balancers(kgo.RangeBalancer())))
+			if w.path.on || w.path.err != nil {
+				t.Fatalf("%s path = %+v, want the batch path and no error", orderingName(o), w.path)
+			}
+			w.logPath()
+			got := buf.lines("level=INFO", "batch path", "range", "Config.PartitionWindow", "Config.DrainTimeout")
+			if len(got) != 1 || strings.Count(buf.String(), "\n") != 1 || !strings.Contains(got[0], orderingName(o)) {
+				t.Errorf("%s log = %q, want one Info naming the ordering, the reason and both ignored fields", orderingName(o), buf.String())
+			}
 		}
 	})
 }

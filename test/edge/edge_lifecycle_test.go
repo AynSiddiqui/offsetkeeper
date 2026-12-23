@@ -519,73 +519,91 @@ func TestHandlerBlocks3sAfterCancel(t *testing.T) {
 // Case 5: Panics and Goexit in several partitions at once.
 // Asserts docs/CONTRACT.md Guarantee 3 (recovered panics count as errors, Goexit stops Run)
 // and Guarantee 4 (commits prefix of other settled partitions).
+//
+// The batch path aggregates the competing fatals; streaming keeps the first
+// processing error (p0's panic, the one that cancels the others) and commits
+// the same settled prefixes.
 func TestConcurrentPanicsAndGoexit(t *testing.T) {
-	e, ctx := harness.NewEnv(t, 4), harness.Ctx(t)
-	e.Produce(t, "m", 2) // a round: 2 records per partition
+	for name, fallback := range map[string]bool{"batch": true, "streaming": false} {
+		t.Run(name, func(t *testing.T) {
+			if !fallback && testenv.ConsumerProtocol() {
+				t.Skip("KIP-848 runs the batch path (ServerSideBalancer); streaming is not eligible")
+			}
+			e, ctx := harness.NewEnv(t, 4), harness.Ctx(t)
+			e.Produce(t, "m", 2) // a round: 2 records per partition
 
-	gate := harness.NewGate(4) // all four must fail in one batch
-	var (
-		base      [4]atomic.Int64 // offset of the record each partition failed on
-		committed atomic.Int64    // partition 3's last OnCommit
-	)
-	cfg := e.Cfg(func(hctx context.Context, r *kgo.Record) error {
-		// p0-p2 fail on the first record of a round, p3 on the second, with
-		// its first settled in the same batch and so not committed yet.
-		want := int64(0)
-		if r.Partition == 3 {
-			want = 1
-		}
-		if r.Offset%2 != want {
-			return nil
-		}
-		if r.Partition == 3 && committed.Load() > r.Offset-1 {
-			gate.Miss()
-			return nil
-		}
-		if !gate.Join(hctx, r.Partition) {
-			return nil
-		}
-		base[r.Partition].Store(r.Offset)
-		if r.Partition == 0 {
-			panic("p0 panic")
-		}
-		// The others wait for p0's panic to cancel the batch.
-		select {
-		case <-hctx.Done():
-		case <-time.After(5 * time.Second):
-		}
-		if r.Partition == 2 {
-			panic("p2 panic")
-		}
-		runtime.Goexit() // p1 and p3
-		return nil
-	})
-	cfg.Hooks.OnCommit = func(ev offsetkeeper.CommitEvent) {
-		if ev.Partition == 3 {
-			committed.Store(ev.Offset)
-		}
-	}
-	cfg.MaxAttempts = 1
+			gate := harness.NewGate(4) // all four must fail while in flight together
+			var (
+				base      [4]atomic.Int64 // offset of the record each partition failed on
+				committed atomic.Int64    // partition 3's last OnCommit
+			)
+			cfg := e.Cfg(func(hctx context.Context, r *kgo.Record) error {
+				// p0-p2 fail on the first record of a round, p3 on the second, with
+				// its first settled in the same round and so not committed yet.
+				want := int64(0)
+				if r.Partition == 3 {
+					want = 1
+				}
+				if r.Offset%2 != want {
+					return nil
+				}
+				if r.Partition == 3 && committed.Load() > r.Offset-1 {
+					gate.Miss()
+					return nil
+				}
+				if !gate.Join(hctx, r.Partition) {
+					return nil
+				}
+				base[r.Partition].Store(r.Offset)
+				if r.Partition == 0 {
+					panic("p0 panic")
+				}
+				// The others wait for p0's panic to cancel the Run.
+				select {
+				case <-hctx.Done():
+				case <-time.After(5 * time.Second):
+				}
+				if r.Partition == 2 {
+					panic("p2 panic")
+				}
+				runtime.Goexit() // p1 and p3
+				return nil
+			})
+			cfg.Hooks.OnCommit = func(ev offsetkeeper.CommitEvent) {
+				if ev.Partition == 3 {
+					committed.Store(ev.Offset)
+				}
+			}
+			cfg.MaxAttempts = 1
+			if fallback {
+				cfg.ClientOpts = append(cfg.ClientOpts, kgo.OnPartitionsRevoked(func(context.Context, *kgo.Client, map[string][]int32) {}))
+			}
 
-	r := harness.Start(t, ctx, cfg)
-	gate.Await(t, r, e, "m", 2, 4)
-	err := r.Wait(t, 10*time.Second)
-	if err == nil {
-		t.Fatal("expected Run to return an error, got nil")
-	}
+			r := harness.Start(t, ctx, cfg)
+			gate.Await(t, r, e, "m", 2, 4)
+			err := r.Wait(t, 10*time.Second)
+			if err == nil {
+				t.Fatal("expected Run to return an error, got nil")
+			}
 
-	errStr := err.Error()
-	if !strings.Contains(errStr, "panic") {
-		t.Errorf("expected error to mention panic, got: %v", errStr)
-	}
-	if !strings.Contains(errStr, "runtime.Goexit") {
-		t.Errorf("expected error to mention runtime.Goexit, got: %v", errStr)
-	}
+			errStr := err.Error()
+			if !strings.Contains(errStr, "panic") {
+				t.Errorf("expected error to mention panic, got: %v", errStr)
+			}
+			if fallback {
+				if !strings.Contains(errStr, "runtime.Goexit") {
+					t.Errorf("expected error to mention runtime.Goexit, got: %v", errStr)
+				}
+			} else if !strings.Contains(errStr, "p0 panic") || strings.Contains(errStr, "runtime.Goexit") {
+				t.Errorf("streaming error = %v, want the first cause (p0's panic) alone", errStr)
+			}
 
-	testenv.Eventually(t, 5*time.Second, func() bool {
-		c := e.Committed(t)
-		return c[3] == base[3].Load() && c[0] == base[0].Load() && c[1] == base[1].Load() && c[2] == base[2].Load()
-	}, "partition 3's settled offset committed while failed partitions stay before theirs")
+			testenv.Eventually(t, 5*time.Second, func() bool {
+				c := e.Committed(t)
+				return c[3] == base[3].Load() && c[0] == base[0].Load() && c[1] == base[1].Load() && c[2] == base[2].Load()
+			}, "partition 3's settled offset committed while failed partitions stay before theirs")
+		})
+	}
 }
 
 // Case 6: Three members joining and leaving repeatedly (flapping) while records flow.
