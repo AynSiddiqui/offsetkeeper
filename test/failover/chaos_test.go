@@ -44,6 +44,7 @@ type rec struct {
 type variant struct {
 	name, topic, dlq, group string
 	ordering                offsetkeeper.Ordering
+	window                  int // Config.PartitionWindow: nonzero streams ByPartition
 	opts                    []kgo.Opt
 
 	mu              sync.Mutex
@@ -89,7 +90,7 @@ func (v *variant) member(ctx context.Context, n int) {
 	for ctx.Err() == nil {
 		err := offsetkeeper.Run(ctx, offsetkeeper.Config{
 			Brokers: brokers, Group: v.group, Topics: []string{v.topic}, DLQTopic: v.dlq,
-			MaxAttempts: 2, Backoff: 10 * time.Millisecond, Ordering: v.ordering, ClientOpts: v.opts,
+			MaxAttempts: 2, Backoff: 10 * time.Millisecond, Ordering: v.ordering, PartitionWindow: v.window, ClientOpts: v.opts,
 			Logger: slog.New(slog.DiscardHandler),
 			Handler: func(ctx context.Context, r *kgo.Record) error {
 				time.Sleep(2 * time.Millisecond) // stand-in for handler work
@@ -489,7 +490,7 @@ func TestChaosFailover(t *testing.T) {
 	// path the rebalance-loop bug lived on, which the weekly run must keep
 	// covering next to the streaming variants.
 	vs := []*variant{
-		{name: "ByPartition", ordering: offsetkeeper.ByPartition},
+		{name: "ByPartition-stream", ordering: offsetkeeper.ByPartition, window: 1000},
 		{name: "ByKey-stream", ordering: offsetkeeper.ByKey},
 		{name: "ByPartition-848", ordering: offsetkeeper.ByPartition, opts: []kgo.Opt{kgo.ServerSideBalancer()}},
 		{name: "ByPartition-batch", ordering: offsetkeeper.ByPartition, opts: []kgo.Opt{kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) {})}},

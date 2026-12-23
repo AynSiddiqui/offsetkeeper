@@ -219,7 +219,7 @@ func benchSustained(b *testing.B, ord offsetkeeper.Ordering, parts, perPart int3
 	var samples []int
 	cfg := offsetkeeper.Config{
 		Brokers: brokers, Group: group, Topics: []string{topic}, MaxAttempts: 3,
-		Ordering: ord, MaxConcurrency: 64,
+		Ordering: ord, MaxConcurrency: 64, PartitionWindow: 1000,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Handler: func(ctx context.Context, r *kgo.Record) error {
 			if r.Key == nil { // the warm-up records
@@ -398,7 +398,7 @@ func benchBarrier(b *testing.B, parts int32, slow time.Duration, ord offsetkeepe
 	var fast, lagging []time.Duration
 	var produceErr error
 	cfg := offsetkeeper.Config{
-		Brokers: brokers, Group: group, Topics: []string{topic}, Ordering: ord,
+		Brokers: brokers, Group: group, Topics: []string{topic}, Ordering: ord, PartitionWindow: 1000,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Handler: func(ctx context.Context, r *kgo.Record) error {
 			lat := time.Since(r.Timestamp)

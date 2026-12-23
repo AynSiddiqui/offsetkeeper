@@ -98,11 +98,12 @@ func TestTruncation(t *testing.T) {
 	batchLog := &captureHandler{}
 	partLog, keyLog := &captureHandler{}, &captureHandler{}
 	groups := map[string]struct {
-		ord  offsetkeeper.Ordering
-		opts []kgo.Opt
-		log  *captureHandler
+		ord    offsetkeeper.Ordering
+		opts   []kgo.Opt
+		log    *captureHandler
+		window int
 	}{
-		topic + "-part": {ord: offsetkeeper.ByPartition, log: partLog},
+		topic + "-part": {ord: offsetkeeper.ByPartition, log: partLog, window: 1000},
 		topic + "-key":  {ord: offsetkeeper.ByKey, log: keyLog},
 		topic + "-batch": {ord: offsetkeeper.ByPartition,
 			opts: []kgo.Opt{kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) {})},
@@ -113,7 +114,7 @@ func TestTruncation(t *testing.T) {
 	var wg sync.WaitGroup
 	for g, tc := range groups {
 		wg.Go(func() {
-			err := offsetkeeper.Run(ctx, offsetkeeper.Config{Brokers: brokers, Group: g, Topics: []string{topic}, Ordering: tc.ord, ClientOpts: tc.opts,
+			err := offsetkeeper.Run(ctx, offsetkeeper.Config{Brokers: brokers, Group: g, Topics: []string{topic}, Ordering: tc.ord, PartitionWindow: tc.window, ClientOpts: tc.opts,
 				Logger: slog.New(tc.log), Handler: func(context.Context, *kgo.Record) error { return nil }})
 			mu.Lock()
 			returned[g] = err
