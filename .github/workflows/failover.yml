@@ -1,0 +1,25 @@
+name: failover
+on:
+  schedule:
+    - cron: "31 5 * * 0"
+  workflow_dispatch:
+permissions:
+  contents: read
+# No concurrency group on purpose: a weekly failover run is never cancelled.
+jobs:
+  failover:
+    runs-on: ubuntu-latest
+    # Cluster up + chaos failover + truncation; the go test timeout is 25m,
+    # leaving 5m for checkout, setup and teardown.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version: "1.27.x"}
+      - name: failover and truncation harness
+        # The harness starts and stops its own okw-fo-* cluster (TestMain).
+        run: go test -tags failover -count=1 -timeout 25m -v ./test/failover/
+      - name: remove the cluster if a run left it behind
+        if: always()
+        run: ./test/failover/cluster.sh down
