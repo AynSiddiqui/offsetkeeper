@@ -266,7 +266,7 @@ type worker struct {
 	// addresses, TLS and SASL worked: a connection error since then is a broker
 	// that died, not a misconfiguration (commit.go, transient).
 	proven atomic.Bool
-	urgent chan struct{}              // cap 1: a window just reached half full of settled records, or a ByPartition half the byte bound, so commit now
+	urgent chan struct{}              // cap 1: a window just reached half full of settled records, a ByPartition half the byte bound, or a commit pop left that much settled, so commit now
 	warned bool                       // MaxConcurrency Warn logged; set on the batch and streaming paths
 	path   path                       // streaming path, selected while the client is created
 	owner  atomic.Pointer[kgo.Client] // the client path was selected on

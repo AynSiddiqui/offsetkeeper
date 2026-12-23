@@ -365,8 +365,9 @@ func (w *worker) dispatch(p *part, k laneKey, l *lane) {
 }
 
 // popCommitted drops the first k records of p, which a commit covered, moves
-// held records into the room and resumes the fetch once the held ones are gone
-// and at most half the window is in use. mu is held.
+// held records into the room, resumes the fetch once the held ones are gone
+// and at most half the window is in use, and signals urgent again for a
+// settled half the pop leaves in place. mu is held.
 func (w *worker) popCommitted(p *part, k int) {
 	if w.parts[p.tp] != p {
 		return
@@ -387,6 +388,18 @@ func (w *worker) popCommitted(p *part, k int) {
 	if p.paused && p.held == nil && len(p.window) <= w.path.window/2 && (w.cfg.Ordering == ByKey || p.bytes <= windowBytes/2) {
 		p.paused = false
 		w.cl.ResumeFetchPartitions(map[string][]int32{p.tp.topic: {p.tp.partition}})
+	}
+	// A commit covers the prefix its claims read, and settles that landed while
+	// the request was in flight stay settled past the pop: runRecord signals
+	// urgent once per crossing, so nothing signals again for those, and they
+	// would wait out the floor. Signal urgent for the settled half a pop leaves
+	// in place, so the next attempt commits it at once. With large records the
+	// window holds too few of them for the record count to cross at all.
+	if p.settled >= max(1, w.path.window/2) || w.cfg.Ordering == ByPartition && p.done >= windowBytes/2 {
+		select {
+		case w.urgent <- struct{}{}:
+		default:
+		}
 	}
 }
 

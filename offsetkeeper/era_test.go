@@ -436,6 +436,81 @@ func TestStreamBytesDoNotPauseKey(t *testing.T) {
 	}
 }
 
+// urgentToken takes the worker's urgent token, if any, and reports whether one
+// was there.
+func urgentToken(w *worker) bool {
+	select {
+	case <-w.urgent:
+		return true
+	default:
+		return false
+	}
+}
+
+// TestPopCommittedResignalsUrgent: a commit covers the prefix its claims read,
+// and settles that landed while the request was in flight stay settled past
+// the pop. runRecord signals urgent once per crossing of half the window or of
+// half the byte bound, and a pop that leaves that much settled never lets a
+// later record cross again: the settled records would wait out the 100ms floor
+// for want of a signal. popCommitted signals urgent again for what is still
+// settled, so the next attempt commits it at once. With large records the
+// window holds too few of them for the record count to cross at all: there
+// only the byte bound can fire, and ByPartition alone counts bytes.
+func TestPopCommittedResignalsUrgent(t *testing.T) {
+	t.Run("half the byte bound", func(t *testing.T) {
+		w := engine(t, nil, func(c *Config) { c.Ordering, c.PartitionWindow = ByPartition, 1000 })
+		assign(w, 0)
+		big := make([]*kgo.Record, 3)
+		for i := range big {
+			big[i] = &kgo.Record{Topic: "t", Partition: 0, Offset: int64(i), Key: []byte("k"), Value: make([]byte, 1<<20)}
+		}
+		w.admit(fetchOf(0, big))
+		eventually(t, "all 3 settled", func() bool { return prefix(w, 0) == 3 })
+		// The second settle crossed half the bound and signalled once; the third
+		// found the bound already crossed and signalled nothing.
+		if !urgentToken(w) {
+			t.Fatal("crossing half the byte bound signalled no urgent")
+		}
+		w.mu.Lock()
+		p := w.parts[topicPart{"t", 0}]
+		w.popCommitted(p, 1) // the commit covered a0: 2 MiB stay settled
+		w.mu.Unlock()
+		if !urgentToken(w) {
+			t.Error("a pop leaving half the byte bound settled signalled no urgent; the settled records would wait out the floor")
+		}
+		w.mu.Lock()
+		w.popCommitted(p, 2) // the rest: nothing is settled
+		w.mu.Unlock()
+		if urgentToken(w) {
+			t.Error("a pop emptying the window signalled urgent with nothing settled")
+		}
+	})
+	for _, ord := range []Ordering{ByPartition, ByKey} {
+		t.Run("half the window "+orderingName(ord), func(t *testing.T) {
+			w := engine(t, nil, func(c *Config) { c.Ordering, c.PartitionWindow = ord, 4 })
+			assign(w, 0)
+			feed(w, 0, 0, "a0", "b1", "c2", "d3")
+			eventually(t, "all 4 settled", func() bool { return prefix(w, 0) == 4 })
+			if !urgentToken(w) {
+				t.Fatal("settling half the window signalled no urgent")
+			}
+			w.mu.Lock()
+			p := w.parts[topicPart{"t", 0}]
+			w.popCommitted(p, 2) // half stay settled
+			w.mu.Unlock()
+			if !urgentToken(w) {
+				t.Error("a pop leaving half the window settled signalled no urgent")
+			}
+			w.mu.Lock()
+			w.popCommitted(p, 2) // the rest: nothing is settled
+			w.mu.Unlock()
+			if urgentToken(w) {
+				t.Error("a pop emptying the window signalled urgent with nothing settled")
+			}
+		})
+	}
+}
+
 // TestBatchSlotBound: the batch path honours MaxConcurrency for ByKey; a
 // ByPartition batch runs uncapped, and Run rejects MaxConcurrency with it.
 func TestBatchSlotBound(t *testing.T) {
