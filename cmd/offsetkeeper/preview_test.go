@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -1285,7 +1286,7 @@ func TestPreviewMaxRows(t *testing.T) {
 		cap  string
 	}{
 		{"above the record count previews clean", "6"},
-		{"maximum int previews clean", "9223372036854775807"},
+		{"maximum int previews clean", strconv.Itoa(math.MaxInt)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			topic := dlq(t, 5)
