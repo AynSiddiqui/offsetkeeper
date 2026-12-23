@@ -308,28 +308,19 @@ func (t *Tracker) Snapshot(ctx context.Context) map[partKey]facts {
 	return out
 }
 
-// readBroker reads the end offsets and the group's checkpoints with one
+// readBroker reads the group's checkpoints and then the end offsets with one
 // client independent of the consumer: a snapshot must keep working while the
-// consumer is stuck. Each read carries its own timeout, so a hung end-offset
-// read does not fail the checkpoint read. FetchOffsetsForTopics answers every
-// partition of the topics, with -1 where the group never committed. A
-// partition is present only when its read succeeded; a failed call, a missing
-// partition or an error all leave it out, so it reads as not fresh and ages
-// its last good value.
+// consumer is stuck. The checkpoint read goes first so lag cannot go
+// negative: a commit landing between the two reads can move a checkpoint past
+// an end offset read first, but the end offset read that follows the
+// checkpoint read already includes anything the commit consumed. Each read
+// carries its own timeout, so a hung read does not fail the other.
+// FetchOffsetsForTopics answers every partition of the topics, with -1 where
+// there is no saved checkpoint. A partition is present only when its read
+// succeeded; a failed call, a missing partition or an error all leave it out,
+// so it reads as not fresh and ages its last good value.
 func readBroker(ctx context.Context, cl *kgo.Client, group string, topics []string) (ends, cks map[partKey]int64) {
 	adm := kadm.NewClient(cl)
-	ctxEnds, cancelEnds := context.WithTimeout(ctx, snapshotTimeout)
-	if resp, err := adm.ListEndOffsets(ctxEnds, topics...); err == nil {
-		ends = make(map[partKey]int64, len(resp))
-		for t, ps := range resp {
-			for p, o := range ps {
-				if o.Err == nil {
-					ends[partKey{t, p}] = o.Offset
-				}
-			}
-		}
-	}
-	cancelEnds()
 	ctxCks, cancelCks := context.WithTimeout(ctx, snapshotTimeout)
 	if resp, err := adm.FetchOffsetsForTopics(ctxCks, group, topics...); err == nil {
 		cks = make(map[partKey]int64)
@@ -342,6 +333,18 @@ func readBroker(ctx context.Context, cl *kgo.Client, group string, topics []stri
 		}
 	}
 	cancelCks()
+	ctxEnds, cancelEnds := context.WithTimeout(ctx, snapshotTimeout)
+	if resp, err := adm.ListEndOffsets(ctxEnds, topics...); err == nil {
+		ends = make(map[partKey]int64, len(resp))
+		for t, ps := range resp {
+			for p, o := range ps {
+				if o.Err == nil {
+					ends[partKey{t, p}] = o.Offset
+				}
+			}
+		}
+	}
+	cancelEnds()
 	return
 }
 

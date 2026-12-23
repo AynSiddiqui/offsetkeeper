@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -354,9 +355,10 @@ func TestReadsFailUnknown(t *testing.T) {
 	})
 }
 
-// A group that never committed: the checkpoint reads as a fresh none while
-// the end is ahead, and the line says so. Mutant: FetchOffsets instead of
-// FetchOffsetsForTopics reads as unknown(no good read) and prints nothing.
+// A group with no saved checkpoint - never committed, expired or deleted: the
+// checkpoint reads as a fresh none while the end is ahead, and the line says
+// so. Mutant: FetchOffsets instead of FetchOffsetsForTopics reads as
+// unknown(no good read) and prints nothing.
 func TestCheckpointNonePrints(t *testing.T) {
 	topic, group := names(t)
 	_, brokers := newCluster(t, topic, 1)
@@ -382,6 +384,76 @@ func TestCheckpointNonePrints(t *testing.T) {
 	if strings.Count(line, "\n") != 1 || !strings.Contains(line, "checkpoint=none") || !strings.Contains(line, "end=2") {
 		t.Errorf("printed %q, want one line with checkpoint=none and end=2", line)
 	}
+}
+
+// The checkpoint read goes first, so lag cannot go negative. A commit that
+// lands between the two reads - held in flight here while the checkpoint read
+// waits - moves the checkpoint past an end offset read first; reading the
+// checkpoint first means the end offset read that follows already includes
+// what the commit consumed. Mutant: reading the end offset first lets the
+// checkpoint end up past the end, a negative lag.
+func TestCheckpointReadBeforeEndOffset(t *testing.T) {
+	t.Parallel()
+	topic, group := names(t)
+	c, brokers := newCluster(t, topic, 1)
+	if err := produce(brokers, topic, 0, "a0", "a1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the checkpoint read until a commit has moved the checkpoint past
+	// the end offset, so the commit lands between the two reads. The commit
+	// client is separate from the read client, so its requests are served
+	// while the read waits.
+	workDone := make(chan error, 1)
+	c.ControlKey(int16(kmsg.OffsetFetch), func(kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		c.SleepControl(func() {
+			workDone <- commitPastEnd(brokers, topic, group)
+		})
+		return nil, nil, false
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	ends, cks := readBroker(ctx, cl, group, []string{topic})
+	if err := <-workDone; err != nil {
+		t.Fatalf("the commit between the reads failed: %v", err)
+	}
+	pk := partKey{topic, 0}
+	if _, ok := ends[pk]; !ok {
+		t.Fatalf("end offset missing: %v", ends)
+	}
+	if _, ok := cks[pk]; !ok {
+		t.Fatalf("checkpoint missing: %v", cks)
+	}
+	if cks[pk] > ends[pk] {
+		t.Errorf("checkpoint %d past end %d: the lag would be negative", cks[pk], ends[pk])
+	}
+}
+
+// commitPastEnd produces two records past the initial two and commits the
+// next offset, moving the group's checkpoint past the end offset read before
+// the commit. It runs while the checkpoint read is held.
+func commitPastEnd(brokers []string, topic, group string) error {
+	if err := produce(brokers, topic, 0, "b2", "b3"); err != nil {
+		return err
+	}
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var os kadm.Offsets
+	os.AddOffset(topic, 0, 4, -1)
+	_, err = kadm.NewClient(cl).CommitOffsets(ctx, group, os)
+	return err
 }
 
 // The reads do not depend on the caller's ClientOpts: a group callback there
@@ -672,6 +744,35 @@ func TestRedactionNestedGroups(t *testing.T) {
 			t.Errorf("the log dropped a safe nested attribute %q: %s", safe, out)
 		}
 	}
+}
+
+// A LogValuer can hide a group: keepAttrs resolves the value before the
+// group check, so an err member inside a LogValuer-yielded group drops like
+// any other. Bound with With and recorded both. Mutant: checking the group
+// kind before resolving leaks the marker.
+func TestRedactionLogValuer(t *testing.T) {
+	const marker = "secret-marker-42"
+	var buf bytes.Buffer
+	log := redactingLogger(&buf)
+	bound := log.With("data", logValuer{marker})
+	bound.Error("bound-msg", "safe-bound", "b")
+	log.Error("recorded-msg", "data", logValuer{marker}, "safe-record", "r")
+	out := buf.String()
+	if strings.Contains(out, marker) {
+		t.Errorf("the log leaked a marker inside a LogValuer group: %s", out)
+	}
+	for _, safe := range []string{"safe-bound", "safe-record", "safe-in-group"} {
+		if !strings.Contains(out, safe) {
+			t.Errorf("the log dropped a safe attribute %q: %s", safe, out)
+		}
+	}
+}
+
+// logValuer yields a group carrying an err member and a safe member.
+type logValuer struct{ marker string }
+
+func (v logValuer) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("err", v.marker), slog.String("safe-in-group", "g"))
 }
 
 // No leak through the real logger: a failing handler and a panicking one,

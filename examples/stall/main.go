@@ -62,6 +62,9 @@ func keepAttrs(attrs []slog.Attr) []slog.Attr {
 		if a.Key == "err" || a.Key == "panic" {
 			continue
 		}
+		// Resolve before the group check: a LogValuer can yield a group (or
+		// an error), and its real kind only shows once resolved.
+		a.Value = a.Value.Resolve()
 		if a.Value.Kind() == slog.KindGroup {
 			a.Value = slog.GroupValue(keepAttrs(a.Value.Group())...)
 		}
