@@ -118,6 +118,43 @@ func Topic(t testing.TB, brokers []string, partitions int32) string {
 		}
 		return err == nil
 	}, "topic "+topic+" to be created")
+	// Delete the topic when the test ends: a reused real broker (Redpanda has a
+	// topic limit) must not accumulate topics from earlier runs. Only this test's
+	// topic: nothing else here deletes one.
+	t.Cleanup(func() {
+		cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+		if err != nil {
+			t.Errorf("cleanup client for %s: %v", topic, err)
+			return
+		}
+		defer cl.Close()
+		// WithoutCancel: the test's context is usually already done in cleanup.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 30*time.Second)
+		defer cancel()
+		adm := kadm.NewClient(cl)
+		// A topic the test deleted itself is already gone: nothing to clean. The
+		// test body has ended, so nothing touches the topic between listing and
+		// deleting.
+		have, err := adm.ListTopics(ctx)
+		if err != nil {
+			// Cannot tell whether the topic exists; a blackhole broker times out
+			// here on purpose. Log, do not fail: there is nothing to act on.
+			t.Logf("list topics before deleting %s: %v", topic, err)
+			return
+		}
+		if _, ok := have[topic]; !ok {
+			return
+		}
+		resp, err := adm.DeleteTopic(ctx, topic)
+		if err == nil {
+			err = resp.Err
+		}
+		if err != nil {
+			// The topic was listed, so this is a leak the suite would otherwise
+			// pass over silently.
+			t.Errorf("delete topic %s: %v", topic, err)
+		}
+	})
 	AwaitPartitions(t, brokers, topic, partitions)
 	return topic
 }

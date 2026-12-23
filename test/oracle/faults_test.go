@@ -61,6 +61,21 @@ func keyed(t *testing.T, name string, o offsetkeeper.Ordering) (harness.Env, *hi
 	return e, h
 }
 
+// keyedDLQ is keyed with a DLQ topic. The topic is created before newHistory
+// registers the observe cleanup: cleanups run last-registered-first, so the
+// topic's deletion (registered by testenv.Topic) must run after observe has
+// read the dead letters.
+func keyedDLQ(t *testing.T, name string, o offsetkeeper.Ordering) (harness.Env, *history, string) {
+	t.Helper()
+	e := harness.NewEnv(t, 1)
+	dlqTopic := testenv.Topic(t, e.Brokers, 1)
+	h := newHistory(t, name, e, o)
+	h.dlq = dlqTopic
+	e.ProduceKeyed(t, 0, "a", "b", "a", "b")
+	h.source(4)
+	return e, h, dlqTopic
+}
+
 // index is where partition 0's first op event with a matching offset is, or -1.
 func (h *history) index(op string, match func(offset int64) bool) int {
 	h.mu.Lock()
@@ -224,8 +239,7 @@ func TestSlowDLQAck(t *testing.T) {
 	t.Parallel()
 	t.Run("held", func(t *testing.T) {
 		eachOrdering(t, func(t *testing.T, o offsetkeeper.Ordering) {
-			e, h := keyed(t, "slow_dlq_ack", o)
-			h.dlq = testenv.Topic(t, e.Brokers, 1)
+			_, h, _ := keyedDLQ(t, "slow_dlq_ack", o)
 			held, release := make(chan struct{}), make(chan struct{})
 			var holdOnce, freeOnce sync.Once
 			free := func() { freeOnce.Do(func() { close(release) }) }
@@ -258,8 +272,7 @@ func TestSlowDLQAck(t *testing.T) {
 	})
 	t.Run("reply lost once", func(t *testing.T) {
 		eachOrdering(t, func(t *testing.T, o offsetkeeper.Ordering) {
-			e, h := keyed(t, "lost_dlq_ack", o)
-			h.dlq = testenv.Topic(t, e.Brokers, 1)
+			_, h, _ := keyedDLQ(t, "lost_dlq_ack", o)
 			var dropped atomic.Bool
 			lose := func(f frame) bool {
 				return f.key == int16(kmsg.Produce) && f.reply && dropped.CompareAndSwap(false, true)
@@ -459,10 +472,9 @@ func TestCrashChild(t *testing.T) {
 func TestCrashAfterDLQAck(t *testing.T) {
 	t.Parallel()
 	eachOrdering(t, func(t *testing.T, o offsetkeeper.Ordering) {
-		e, h := keyed(t, "crash_after_dlq_ack", o)
-		h.dlq = testenv.Topic(t, e.Brokers, 1)
+		e, h, dlqTopic := keyedDLQ(t, "crash_after_dlq_ack", o)
 		ctx := harness.Ctx(t)
-		env, err := json.Marshal(childCfg{e, h.dlq, o})
+		env, err := json.Marshal(childCfg{e, dlqTopic, o})
 		if err != nil {
 			t.Fatal(err)
 		}

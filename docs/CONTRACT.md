@@ -115,7 +115,20 @@ cluster, Apache Kafka and Redpanda.
    `inconsistent`), then the records the replay would publish with their
    decoded route — `source=partition/offset`, or `?` when a coordinate is not
    valid — never payloads, keys or raw broker errors. A 30-second
-   deadline and a 10,000-row cap bound the scan; a cap, deadline, cancellation,
+   deadline and a row cap bound the scan: the cap is 10,000 rows by default,
+   adjustable with `-max-rows N` (positive, `-dry-run` only; `-max-rows`
+   without `-dry-run` is a usage error, exit 2 before any connection).
+   Reaching the cap is always incomplete, even when the cap equals the record
+   count: the preview cannot tell whether records remain, so previewing N
+   records clean needs `-max-rows` greater than N. The deadline covers
+   connection and scan together and every Fetch request is capped at 1 MiB, so
+   a byte-heavy DLQ takes proportionally more fetch requests: a slow or
+   high-latency broker can push a large scan past the deadline, which exits 1
+   labelled incomplete rather than wrong. On Redpanda v26.2.7, one broker on
+   localhost (Go 1.27.4, linux/arm64, one partition, 100,000 records, `-max-rows
+   100001`), a preview completed in 0.18 s at ~250 B per record and 0.56 s at
+   ~8.4 KiB per record; those numbers do not transfer to a slower or remote
+   broker. A cap, deadline, cancellation,
    past-end checkpoint, inconsistent observation, missing route or any other
    anomaly exits 1 and is labelled incomplete; a runtime failure also exits 1,
    and may print only on stderr; a completed scan with no anomaly exits 0; a
@@ -134,7 +147,12 @@ cluster, Apache Kafka and Redpanda.
    or `dlq list`, as another flag's value (an exact `-dry-run`/`--dry-run`, or a `-dry-run=`/`--dry-run=`
    prefix) is a usage error: exit 2 before any connection, with a fixed message
    that echoes no value, instead of a live replay; `-topic=-dry-run` still
-   names a topic literally. Exit 1 means incomplete or failed; a failure may
+   names a topic literally. When the consumed value also fails to parse (for
+   example `-max-rows -dry-run`), the reworded flag error `invalid value for
+   -<flag>` answers first: still a fixed message that echoes nothing, still
+   exit 2 before any connection. The `dlq list` refusal is its own message pointing
+   at `dlq replay -dry-run`: list has no `-dry-run` flag, so replay's advice to
+   pass it on its own does not apply. Exit 1 means incomplete or failed; a failure may
    print only on stderr.
 
    Proof: `TestDLQWriteConfirmedBeforeSourceCommit`,
