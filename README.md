@@ -15,7 +15,7 @@
 - **Key-ordered concurrency, opt in.** With `Ordering: ByKey`, distinct keys of a partition run concurrently and each key stays in order. See [Key-ordered concurrency](#key-ordered-concurrency).
 - **Redrive from the command line.** `offsetkeeper dlq list` and `dlq replay`. Apache-2.0, built on [franz-go](https://github.com/twmb/franz-go).
 
-**Status:** v0.5.0. Before v1.0.0 the API may change in a minor release; the [changelog](CHANGELOG.md) says when.
+**Status:** v0.6.0. Before v1.0.0 the API may change in a minor release; the [changelog](CHANGELOG.md) says when.
 
 ```bash
 go get github.com/AynSiddiqui/offsetkeeper/offsetkeeper
@@ -151,7 +151,7 @@ Measured with v0.3.0 (batch `ByKey`, before streaming) on an in-process kfake br
 Install the CLI tool:
 
 ```bash
-go install github.com/AynSiddiqui/offsetkeeper/cmd/offsetkeeper@v0.5.0
+go install github.com/AynSiddiqui/offsetkeeper/cmd/offsetkeeper@v0.6.0
 
 # Or, from a checkout:
 go install ./cmd/offsetkeeper
@@ -196,7 +196,7 @@ offsetkeeper dlq replay -brokers localhost:9092 -topic my-topic.dlq
 offsetkeeper dlq replay -brokers localhost:9092 -topic my-topic.dlq -partition 0 -offset 42
 
 # Preview what a bulk replay would publish, without changing anything
-# (on main; not in any release yet)
+# (from v0.6.0)
 offsetkeeper dlq replay -brokers localhost:9092 -topic my-topic.dlq -dry-run
 ```
 
