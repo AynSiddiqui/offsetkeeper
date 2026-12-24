@@ -39,17 +39,21 @@ cluster, Apache Kafka and Redpanda.
    error naming topic, partition and offset, and commits nothing at or past it.
    A DLQ produce that fails transiently (a retriable broker code, a connection
    error, a cancellation) is retried with a fresh record within the 30s
-   deadline; one that keeps failing is cut off after 30s and counts as failed.
-   A fatal code, an unknown topic and kgo's own record retry or deadline limit
-   (`ErrRecordRetries`, `ErrRecordTimeout`) fail as fast as before. A handler goroutine that ends without
+   deadline, on the batch path as on the streaming one; one that keeps failing
+   is cut off after 30s and counts as failed. The exception is a first-read
+   EOF: it is retried only once this Run has confirmed a commit, which only
+   streaming records ever do, so a batch dead letter that dies on a first-read
+   EOF fails as before. A fatal code, an unknown topic, an unproven first-read
+   EOF and kgo's own record retry or deadline limit (`ErrRecordRetries`,
+   `ErrRecordTimeout`) fail as fast as before. A handler goroutine that ends without
    returning (`runtime.Goexit`, for example `t.FailNow`) is a failure of that
    record too: `Run` returns an error and the partition's earlier settled
    records stay committed.
    Proof: `TestNoCommitPastFailedRecord`, `TestFailedDLQPublishDoesNotSettleSource`,
    `TestPermanentSkipsRetries`, `TestHandlerPanicIsAnError`,
    `TestHandlerReturnOwnsSettlement`, `TestHandlerGoexitStopsRun`,
-   `TestDLQProduceTimeoutStopsRun`, `TestLostPartitionDeadLetterKeepsOthers`
-   (kfake only).
+   `TestDLQProduceTimeoutStopsRun`, `TestLostPartitionDeadLetterKeepsOthers`,
+   `TestDeadLetterFirstReadEOF` (kfake only).
 4. **Commit.** Offsets are committed synchronously after each poll batch, at the
    highest contiguous settled offset per partition (offset plus one). Never past an
    unsettled record. A commit succeeds only when the broker confirms every

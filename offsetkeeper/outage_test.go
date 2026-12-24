@@ -70,7 +70,10 @@ func TestRevokeCommitOutageKeepsRun(t *testing.T) {
 
 // A fatal code among a revoke's final commit failures stops Run even when
 // another partition's failure is transient: the decision is per cause, not on
-// the joined error's first one. Passes today; guards the fix.
+// the joined error's first one. It needs the Warn log for the transient cause,
+// so it does not pass on the code before the fix; it still guards the per-cause
+// decision, because stopped catches any fix that judges the joined error's
+// first cause instead of each cause on its own.
 func TestRevokeCommitMixedStopsRun(t *testing.T) {
 	c, brokers, topic := faults(t, 2)
 	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{opts: []kgo.Opt{kgo.RequestRetries(0)}})
@@ -228,22 +231,26 @@ func TestDeadLetterFirstReadEOF(t *testing.T) {
 				})
 			}
 			<-time.After(700 * time.Millisecond) // the live fetch connection dies first
-			released := time.Now()
 			g.release("a0")
 			if proven {
 				// While the broker is unreachable the dead letter is produced again:
 				// each attempt dies on the first-read EOF about 2s in. It lands on a
-				// retry once the broker recovers, and Run does not stop. The floor
-				// check proves the fault fired: the record cannot land while every
-				// produce-path connection is killed.
+				// retry once the broker recovers, and Run does not stop. The check
+				// before the fault lifts proves it fired: a0's record settles only
+				// once its dead letter is acked, so an unsettled a0 five seconds in
+				// means only p0's record is in the DLQ. Were the fault not armed, a0's
+				// dead letter would land inside this window and settle the record.
+				// A fresh client cannot make this check while the fault is armed —
+				// even its ApiVersions is killed — so the worker's own state is read.
 				<-time.After(5 * time.Second)
+				if s, n := l.state(0); s != 0 || n != 1 {
+					killOn.Store(false)
+					t.Fatalf("partition 0 holds %d settled of %d records during the outage, want 0 of 1: a0 settled, so its dead letter landed and the fault did not fire", s, n)
+				}
 				killOn.Store(false)
 				eventually(t, "the dead letter to land after the retry", func() bool {
 					return len(testenv.Records(t, brokers, dlq)) == 2
 				})
-				if d := time.Since(released); d < 2500*time.Millisecond {
-					t.Errorf("the dead letter landed %v after release: the outage fault did not fire", d)
-				}
 				if err := l.w.failure(); err != nil {
 					t.Errorf("Run failure = %v, want none", err)
 				}
@@ -262,6 +269,49 @@ func TestDeadLetterFirstReadEOF(t *testing.T) {
 				t.Errorf("committed %d, want none: nothing was committed", got)
 			}
 		})
+	}
+}
+
+// The dead-letter retry is not streaming-only: a batch-path Run (ByPartition,
+// no PartitionWindow) whose dead letter is refused once with a transient broker
+// code produces it again, it lands, and Run keeps polling and committing.
+func TestDeadLetterBatchRetryKeepsRun(t *testing.T) {
+	c, brokers, topic := faults(t, 1)
+	dlq := testenv.Topic(t, brokers, 1)
+	testenv.Produce(t, brokers, keyed(topic, 0, "a0", "b0")...)
+	var once atomic.Bool
+	c.ControlKey(int16(kmsg.Produce), func(r kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		if once.Swap(true) {
+			return nil, nil, false // only the first produce is refused
+		}
+		resp := rejectDLQ(r.(*kmsg.ProduceRequest))
+		for i := range resp.Topics {
+			for j := range resp.Topics[i].Partitions {
+				resp.Topics[i].Partitions[j].ErrorCode = kerr.NotEnoughReplicas.Code
+			}
+		}
+		return resp, nil, true
+	})
+	cfg := streamConfig(brokers, topic, testenv.Group(t))
+	cfg.Ordering, cfg.PartitionWindow, cfg.MaxAttempts = ByPartition, 0, 1
+	cfg.DLQTopic = dlq
+	cfg.Handler = func(_ context.Context, rec *kgo.Record) error {
+		if string(rec.Value) == "a0" {
+			return errors.New("poison")
+		}
+		return nil
+	}
+	committed := func() int64 { return testenv.Committed(t, brokers, cfg.Group, topic)[0] }
+	stop := run(t, cfg)
+	eventually(t, "the dead letter to land after the retry", func() bool {
+		return len(testenv.Records(t, brokers, dlq)) == 1
+	})
+	eventually(t, "the batch past the dead-lettered record to commit", func() bool { return committed() == 2 })
+	testenv.Produce(t, brokers, keyed(topic, 0, "c0")...)
+	eventually(t, "Run to keep polling", func() bool { return committed() == 3 })
+	if err := stop(); err != nil {
+		t.Errorf("Run = %v, want nil", err)
 	}
 }
 
