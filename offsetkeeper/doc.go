@@ -30,7 +30,8 @@
 //
 // ByPartition streams only when Config.PartitionWindow is set, which makes the
 // one record per partition a streaming lane; 0 keeps the batch path, with no
-// handler cap and Config.MaxConcurrency and Config.DrainTimeout rejected.
+// handler cap and Config.MaxConcurrency, Config.DrainTimeout and
+// Config.PartitionWindowBytes rejected.
 //
 // With an eager or server-side balancer, a partition callback of your own, or
 // options replayed from another Run's client, the consumer keeps the batch

@@ -363,8 +363,11 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     default with `ByKey`; a streaming `ByPartition` takes the window you set)
     are queued, running or settled and not yet confirmed committed. A
     streaming `ByPartition` partition holding 4 MiB of keys and values is
-    paused too; a `ByKey` partition is paused by its window alone, so its
-    window counts records, not bytes. A full
+    paused too; `Config.PartitionWindowBytes` replaces that bound for both
+    orderings (0 leaves it: streaming `ByPartition` 4 MiB, `ByKey` not bounded
+    by bytes), pausing the fetch and holding records at the bound and resuming
+    it at half; a `ByKey` partition without it is paused by its window alone,
+    so its window counts records, not bytes. A full
     partition's fetch is paused; it resumes once the records held beyond the
     window have entered it, at most half of it is in use and, for a partition
     paused on bytes, it holds at most half the byte bound. A resumed
@@ -384,10 +387,13 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     `Run` stops waiting for them after `DrainTimeout` and logs their number at
     `Error`. The record bounds do not bound bytes: franz-go decodes a fetch batch
     into one block, so a single retained record keeps its whole batch in memory,
-    and the 4 MiB byte bound counts keys and values, not those blocks: a single
-    huge record can still exceed it.
+    and the byte bound counts keys and values, not those blocks: a single
+    huge record can still exceed it, and is still handled: the bound pauses the
+    fetch, it never strands a record.
     Proof: `TestWindowBound`, `TestWindowResumesAfterCommit`, `TestFetchMaxWaitDefault`,
     `TestStreamByteBoundPauses`, `TestStreamBytesDoNotPauseKey`,
+    `TestWindowBytesHoldsAndResumes`, `TestWindowBytesOneHugeRecord`,
+    `TestWindowBytesZeroUnchanged`,
     `TestResumeAfterRevokeWhilePaused`, `TestHeldBoundManyPartitions`,
     `TestDeadEraDropsQueued`, `TestRepeatedLossStuckDLQRetention`,
     `TestCrashRedeliversBeyondPrefix`, `TestCrashReplayWithinWindow`,
@@ -449,9 +455,11 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     generation whose revocations it has processed. Commits are sent while records
     are being handled; background commits start at most every 100ms (client
     retries inside one commit are not spaced by this), except that a commit goes
-    out at once when half a partition's window has settled, or for a streaming
-    `ByPartition` partition half its 4 MiB byte bound, so a full window is
-    freed as soon as its settled half is, not one 100ms floor later. One
+    out at once when half a partition's window has settled, or, for a partition
+    bounded by bytes (a streaming `ByPartition` at 4 MiB, either ordering with
+    `Config.PartitionWindowBytes`), half its byte bound settled at the head, so
+    a full window is freed as soon as its settled half is, not one 100ms floor
+    later. One
     background commit may be two concurrent requests, one for topics with an id
     and one for topics without. A commit is bounded at 10s; one that times out may or may not have
     been applied and advances nothing in `Run`.
@@ -504,6 +512,7 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     `TestMixedIdentityCommitsSeparately`, `TestForcedZeroIDTakeover`,
     `TestStreamingStaticMembershipFenced`, `TestCommitErrorRearms`,
     `TestHalfWindowSettledCommitsAtOnce`, `TestHalfByteBoundSettledCommitsAtOnce`,
+    `TestWindowBytesGapDoesNotResignal`, `TestWindowBytesGapDoesNotSpinCommits`,
     `TestCommitFatalErrorStopsRun`, `TestTransientCommitErrors`,
     `TestPermanentDialClassification`, `TestFirstReadEOFClassification`,
     `TestMissingResultWarnsOnce`, `TestCommitDoesNotCrossTopicRecreation`,

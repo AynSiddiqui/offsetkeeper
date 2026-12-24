@@ -12,10 +12,11 @@ import (
 
 const defaultPartitionWindow = 1000
 
-// windowBytes is the other pause bound of a streaming ByPartition partition:
+// windowBytes is the default pause bound of a streaming ByPartition partition:
 // keys and values held beyond it pause the fetch even with window slots left,
-// so a large record cannot grow the heap with the window. A ByKey partition is
-// paused by its window alone; its window counts records, not bytes.
+// so a large record cannot grow the heap with the window. Config.
+// PartitionWindowBytes replaces it for both orderings; at 0 a ByKey partition
+// is paused by its window alone, which counts records, not bytes.
 const windowBytes = 4 << 20
 
 // path is how a streaming-eligible Run consumes, decided once while its client
@@ -25,6 +26,7 @@ type path struct {
 	on        bool   // streaming; false: the batch path
 	why       string // why not, when the Run is not streaming
 	window    int
+	bytes     int // pause bound on the held keys and values; 0: none
 	drain     time.Duration
 	grace     time.Duration // before drain ends, handler contexts are cancelled
 	rebalance time.Duration
@@ -124,6 +126,12 @@ func (w *worker) selectPath(cl *kgo.Client) path {
 	if p.window == 0 {
 		p.window = defaultPartitionWindow
 	}
+	// The byte bound: PartitionWindowBytes replaces the 4 MiB default for both
+	// orderings; at 0 it stays (streaming ByPartition 4 MiB, ByKey none).
+	p.bytes = w.cfg.PartitionWindowBytes
+	if p.bytes == 0 && w.cfg.Ordering == ByPartition {
+		p.bytes = windowBytes
+	}
 	// A revoke drains, may wait for the commit in flight, then commits.
 	budget := rebalance - 2*commitTimeout
 	switch {
@@ -153,6 +161,9 @@ func (w *worker) logPath() {
 		var ignored []string
 		if w.cfg.PartitionWindow != 0 {
 			ignored = append(ignored, "Config.PartitionWindow")
+		}
+		if w.cfg.PartitionWindowBytes != 0 {
+			ignored = append(ignored, "Config.PartitionWindowBytes")
 		}
 		if w.cfg.DrainTimeout != 0 {
 			ignored = append(ignored, "Config.DrainTimeout")

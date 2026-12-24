@@ -192,9 +192,10 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 			}
 		}
 		// A paused partition is not polled again, so held is at most one poll. The
-		// byte bound, on a ByPartition Run, keeps window x record size x partitions
-		// off the heap; a ByKey window counts records alone.
-		if !p.paused && (len(p.held) > 0 || len(p.window) >= w.path.window || w.cfg.Ordering == ByPartition && p.bytes >= windowBytes) {
+		// byte bound keeps window x record size x partitions off the heap; at
+		// PartitionWindowBytes 0 it bounds a ByPartition Run alone, a ByKey window
+		// counting records.
+		if !p.paused && (len(p.held) > 0 || len(p.window) >= w.path.window || w.path.bytes > 0 && p.bytes >= w.path.bytes) {
 			p.paused = true
 			w.cl.PauseFetchPartitions(map[string][]int32{tp.topic: {tp.partition}})
 			full = append(full, WindowFullEvent{Topic: tp.topic, Partition: tp.partition, Limit: w.path.window})
@@ -364,6 +365,19 @@ func (w *worker) dispatch(p *part, k laneKey, l *lane) {
 	}
 }
 
+// settledHeadBytes is the key and value bytes of the leading settled run of
+// window: the records a commit could cover now. mu is held.
+func settledHeadBytes(window []*item) int {
+	n := 0
+	for _, it := range window {
+		if !it.done {
+			break
+		}
+		n += len(it.rec.Key) + len(it.rec.Value)
+	}
+	return n
+}
+
 // popCommitted drops the first k records of p, which a commit covered, moves
 // held records into the room, resumes the fetch once the held ones are gone
 // and at most half the window is in use, and signals urgent again for a
@@ -385,7 +399,7 @@ func (w *worker) popCommitted(p *part, k int) {
 	if p.held = slices.Delete(p.held, 0, n); len(p.held) == 0 {
 		p.held = nil
 	}
-	if p.paused && p.held == nil && len(p.window) <= w.path.window/2 && (w.cfg.Ordering == ByKey || p.bytes <= windowBytes/2) {
+	if p.paused && p.held == nil && len(p.window) <= w.path.window/2 && (w.path.bytes == 0 || p.bytes <= w.path.bytes/2) {
 		p.paused = false
 		w.cl.ResumeFetchPartitions(map[string][]int32{p.tp.topic: {p.tp.partition}})
 	}
@@ -398,8 +412,10 @@ func (w *worker) popCommitted(p *part, k int) {
 	// committed until that head settles, and signalling for them would have
 	// the committer spin on the gap (the default ByKey with one slow key).
 	// With large records the window holds too few of them for the record count
-	// to cross at all.
-	if prefixLen(p.window) >= max(1, w.path.window/2) || w.cfg.Ordering == ByPartition && p.done >= windowBytes/2 {
+	// to cross at all. A ByKey byte bound crosses on the leading settled run
+	// alone: p.done counts records settled behind a gap too, and signalling for
+	// those would have the committer spin on the gap.
+	if prefixLen(p.window) >= max(1, w.path.window/2) || w.path.bytes > 0 && (w.cfg.Ordering == ByPartition && p.done >= w.path.bytes/2 || w.cfg.Ordering == ByKey && settledHeadBytes(p.window) >= w.path.bytes/2) {
 		select {
 		case w.urgent <- struct{}{}:
 		default:
@@ -588,16 +604,26 @@ func (w *worker) runRecord(p *part, it *item) bool {
 	case o.err != nil:
 		w.failLocked(o.err)
 	case o.ok:
+		n := len(it.rec.Key) + len(it.rec.Value)
+		// A ByKey byte bound crosses on the leading settled run alone: p.done
+		// counts records settled behind a gap too, and signalling for those
+		// would have the committer spin on the gap. Read the run before this
+		// settle, then after it.
+		head := 0
+		if w.cfg.Ordering == ByKey && w.path.bytes > 0 {
+			head = settledHeadBytes(p.window)
+		}
 		it.done, it.settledAt, it.lastErr = true, own.settledAt, own.lastErr
 		// Once per crossing, so a failing commit is not hammered: the window is
 		// freed by commits, and the floor of an attempt in flight would otherwise
 		// cap a partition at about window/10 records per second.
-		n := len(it.rec.Key) + len(it.rec.Value)
 		p.settled++
 		p.done += n
 		// Half the byte bound counts too: a partition paused on bytes holds fewer
 		// than half a window of records and would wait out the floor each time.
-		if p.settled == max(1, w.path.window/2) || w.cfg.Ordering == ByPartition && p.done >= windowBytes/2 && p.done-n < windowBytes/2 {
+		if p.settled == max(1, w.path.window/2) ||
+			w.cfg.Ordering == ByPartition && w.path.bytes > 0 && p.done >= w.path.bytes/2 && p.done-n < w.path.bytes/2 ||
+			w.cfg.Ordering == ByKey && w.path.bytes > 0 && head < w.path.bytes/2 && settledHeadBytes(p.window) >= w.path.bytes/2 {
 			select {
 			case w.urgent <- struct{}{}:
 			default:

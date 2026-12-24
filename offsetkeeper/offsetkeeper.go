@@ -60,8 +60,8 @@ const (
 	// records are handled, and a revoke or a shutdown drains for at most
 	// Config.DrainTimeout (docs/CONTRACT.md, guarantees 15 to 18). PartitionWindow
 	// 0 keeps the batch path: one poll settles and commits before the next, with
-	// no handler cap, and Config.MaxConcurrency and Config.DrainTimeout are
-	// rejected with it.
+	// no handler cap, and Config.MaxConcurrency, Config.DrainTimeout and
+	// Config.PartitionWindowBytes are rejected with it.
 	ByPartition Ordering = iota
 	// ByKey handles records of one partition in parallel across keys, and one
 	// at a time in offset order within a key.
@@ -184,13 +184,27 @@ type Config struct {
 	// or settled and not yet confirmed committed; a streaming ByPartition takes
 	// the window you set. A partition's fetch is paused when its window is full;
 	// a streaming ByPartition partition holding 4 MiB of keys and values is
-	// paused too, so window x record size x partitions cannot grow the heap, and
-	// a ByKey window counts records only, never pausing on bytes. It bounds how
-	// many started records a crash redelivers, and it counts records, not bytes:
-	// a held record keeps its whole fetch batch in memory (at worst one batch
-	// per record of the window, plus the separately held poll). With ByKey, 0
-	// means 1000. Negative is rejected. Ignored on the batch path.
+	// paused too, so window x record size x partitions cannot grow the heap;
+	// Config.PartitionWindowBytes replaces that bound and can bound ByKey too.
+	// It bounds how many started records a crash redelivers, and it counts
+	// records, not bytes: a held record keeps its whole fetch batch in memory
+	// (at worst one batch per record of the window, plus the separately held
+	// poll). With ByKey, 0 means 1000. Negative is rejected. Ignored on the
+	// batch path.
 	PartitionWindow int
+	// PartitionWindowBytes bounds the keys and values a partition holds,
+	// separately from the records PartitionWindow counts: above 0 it replaces
+	// the 4 MiB bound for both orderings, pausing a partition's fetch and
+	// holding records at the bound and resuming it once at most half the bound
+	// is held, with a settled half at the head committed at once. 0 leaves the
+	// bound of v0.7.0 and before: a streaming ByPartition still pauses at
+	// 4 MiB, and a ByKey Run is still not bounded by bytes (this is not a
+	// ByKey default). Negative is rejected. A nonzero value with a batch
+	// ByPartition Run (PartitionWindow 0) is rejected like MaxConcurrency; on
+	// the batch fallback it is ignored, named in the same log as
+	// PartitionWindow. One record larger than the bound is still handled: the
+	// bound pauses the fetch, it never strands a record.
+	PartitionWindowBytes int
 	// DrainTimeout (streaming) bounds how long a revoke or a shutdown
 	// waits for running handlers and dead-letter produces, and how long a
 	// partition assigned again to this member waits for those of the ownership it
@@ -228,12 +242,14 @@ func (c Config) withDefaults() (Config, error) {
 		return c, fmt.Errorf("offsetkeeper: Config.MaxConcurrency must be >= 0, got %d", c.MaxConcurrency)
 	case c.PartitionWindow < 0:
 		return c, fmt.Errorf("offsetkeeper: Config.PartitionWindow must be >= 0, got %d", c.PartitionWindow)
+	case c.PartitionWindowBytes < 0:
+		return c, fmt.Errorf("offsetkeeper: Config.PartitionWindowBytes must be >= 0, got %d", c.PartitionWindowBytes)
 	case c.DrainTimeout < 0:
 		return c, fmt.Errorf("offsetkeeper: Config.DrainTimeout must be >= 0, got %s", c.DrainTimeout)
-	case c.Ordering == ByPartition && c.PartitionWindow == 0 && (c.MaxConcurrency != 0 || c.DrainTimeout != 0):
-		// The batch path has no handler cap and no drain timeout: the combination
-		// would silently do nothing, so refuse it instead.
-		return c, fmt.Errorf("offsetkeeper: Config.MaxConcurrency and Config.DrainTimeout are rejected with ByPartition unless Config.PartitionWindow is set (ByPartition streams only then); set PartitionWindow to stream, or leave them 0 for the batch path")
+	case c.Ordering == ByPartition && c.PartitionWindow == 0 && (c.MaxConcurrency != 0 || c.DrainTimeout != 0 || c.PartitionWindowBytes != 0):
+		// The batch path has no handler cap, no drain timeout and no byte bound:
+		// the combination would silently do nothing, so refuse it instead.
+		return c, fmt.Errorf("offsetkeeper: Config.MaxConcurrency, Config.DrainTimeout and Config.PartitionWindowBytes are rejected with ByPartition unless Config.PartitionWindow is set (ByPartition streams only then); set PartitionWindow to stream, or leave them 0 for the batch path")
 	case c.DLQTopic != "" && slices.Contains(c.Topics, c.DLQTopic):
 		// A dead letter would be consumed again, fail again and be re-dead-lettered forever.
 		return c, fmt.Errorf("offsetkeeper: Config.DLQTopic %q must not be in Config.Topics", c.DLQTopic)
@@ -277,7 +293,7 @@ type worker struct {
 	// addresses, TLS and SASL worked: a connection error since then is a broker
 	// that died, not a misconfiguration (commit.go, transient).
 	proven atomic.Bool
-	urgent chan struct{}              // cap 1: a window just reached half full of settled records, a ByPartition half the byte bound, or a commit pop left that much settled, so commit now
+	urgent chan struct{}              // cap 1: a window just reached half full of settled records, half the byte bound, or a commit pop left that much settled, so commit now
 	warned bool                       // MaxConcurrency Warn logged; set on the batch and streaming paths
 	path   path                       // streaming path, selected while the client is created
 	owner  atomic.Pointer[kgo.Client] // the client path was selected on
