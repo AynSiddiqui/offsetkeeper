@@ -365,7 +365,8 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     streaming `ByPartition` partition holding 4 MiB of keys and values is
     paused too; `Config.PartitionWindowBytes` replaces that bound for both
     orderings (0 leaves it: streaming `ByPartition` 4 MiB, `ByKey` not bounded
-    by bytes), pausing the fetch and holding records at the bound and resuming
+    by bytes): the bound pauses the fetch once this much is held, one poll can
+    overshoot it and one huge record too, and the fetch resumes
     it at half; a `ByKey` partition without it is paused by its window alone,
     so its window counts records, not bytes. A full
     partition's fetch is paused; it resumes once the records held beyond the

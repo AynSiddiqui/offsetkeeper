@@ -17,7 +17,7 @@
 - **Redrive from the command line.** `offsetkeeper dlq list` and `dlq replay`. Apache-2.0, built on [franz-go](https://github.com/twmb/franz-go).
 
 **Status:** v0.6.0. Before v1.0.0 the API may change in a minor release; the [changelog](CHANGELOG.md) says when.
-On `main` and not yet released: `ByPartition` streaming with `Config.PartitionWindow`, the warning for records deleted before they were handled, and the outage hold (`Unavailable`).
+On `main` and not yet released: `ByPartition` streaming with `Config.PartitionWindow`, the per-partition byte bound (`Config.PartitionWindowBytes`), the warning for records deleted before they were handled, and the outage hold (`Unavailable`).
 
 ```bash
 go get github.com/AynSiddiqui/offsetkeeper/offsetkeeper

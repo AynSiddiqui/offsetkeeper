@@ -12,7 +12,7 @@ import (
 )
 
 // Config.PartitionWindowBytes: a per-partition bound on the keys and values a
-// streaming Run holds. 0 leaves v0.7.0 and before exactly (a streaming
+// streaming Run holds. 0 leaves v0.6.0 and before exactly (a streaming
 // ByPartition pauses at 4 MiB, ByKey is unbounded by bytes); above 0 it
 // replaces that bound for both orderings.
 
@@ -102,8 +102,9 @@ func TestWindowBytesOneHugeRecord(t *testing.T) {
 }
 
 // A ByKey bound crosses on the leading settled run alone. Records settled
-// behind a gap must not signal urgent from the pop: p.done counts them, and a
-// signal for them would have the committer spin on the gap.
+// behind a gap must not signal urgent from the pop: only the leading settled
+// run counts (p.headB), and a signal for records behind an unsettled head
+// would have the committer spin on the gap.
 func TestWindowBytesGapDoesNotResignal(t *testing.T) {
 	g := newGated()
 	w := engine(t, g, func(c *Config) { c.Ordering, c.PartitionWindow, c.PartitionWindowBytes = ByKey, 1000, 4096 })
@@ -228,7 +229,7 @@ func TestWindowBytesBatchFallbackIgnored(t *testing.T) {
 	}
 }
 
-// 0 leaves the bounds of v0.7.0 and before: ByKey is not bounded by bytes at
+// 0 leaves the bounds of v0.6.0 and before: ByKey is not bounded by bytes at
 // all (not a ByKey default), and a streaming ByPartition keeps 4 MiB.
 func TestWindowBytesZeroUnchanged(t *testing.T) {
 	w := engine(t, nil, func(c *Config) { c.Ordering, c.PartitionWindow = ByKey, 1000 })
@@ -253,5 +254,52 @@ func TestWindowBytesZeroUnchanged(t *testing.T) {
 	}
 	if full := wbFeed(w, 0, 0, "k", 1<<20, 4); len(full) != 1 {
 		t.Errorf("admit reported %v, want the 4 MiB default to pause at 4 MiB held", full)
+	}
+}
+
+// Either ordering, custom bound: a settled half at the head signals at once, a
+// pop that leaves such a half signals again, and an emptying pop does not.
+func TestWindowBytesHalfOfBoundSignals(t *testing.T) {
+	for _, ord := range []Ordering{ByKey, ByPartition} {
+		t.Run(orderingName(ord), func(t *testing.T) {
+			g := newGated()
+			w := engine(t, g, func(c *Config) { c.Ordering, c.PartitionWindow, c.PartitionWindowBytes = ord, 1000, 12 })
+			assign(w, 0)
+			feed(w, 0, 0, "a0", "a1", "a2", "a3", "a4") // 3 bytes each; half is 6
+			g.release("a0")
+			eventually(t, "1", func() bool { return prefix(w, 0) == 1 })
+			if urgentToken(w) {
+				t.Fatal("signalled below half")
+			}
+			g.release("a1", "a2", "a3")
+			eventually(t, "4", func() bool { return prefix(w, 0) == 4 })
+			if !urgentToken(w) {
+				t.Error("a settled half signalled nothing")
+			}
+			wbPop(w, 0, 2) // the commit claimed two; two more settled meanwhile
+			if !urgentToken(w) {
+				t.Error("the half a pop left signalled nothing")
+			}
+			wbPop(w, 0, 2)
+			if urgentToken(w) {
+				t.Error("an emptying pop signalled")
+			}
+		})
+	}
+}
+
+// A bound of 1 does not invert the signal: half the bound rounds up to one
+// byte, so a pop that empties the window signals nothing. With bytes/2 = 0
+// every pop would signal, even an emptying one, and the next commit would
+// skip the floor of guarantee 17.
+func TestWindowBytesBoundOfOneEmptiesQuiet(t *testing.T) {
+	w := engine(t, nil, func(c *Config) { c.Ordering, c.PartitionWindow, c.PartitionWindowBytes = ByKey, 1000, 1 })
+	assign(w, 0)
+	feed(w, 0, 0, "a0") // 3 bytes, past the bound and its rounded-up half
+	eventually(t, "the record settled", func() bool { return prefix(w, 0) == 1 })
+	urgentToken(w) // the settle crossed the half; take the token
+	wbPop(w, 0, 1) // the pop empties the window
+	if urgentToken(w) {
+		t.Error("a pop emptying the window signalled urgent with a bound of 1")
 	}
 }

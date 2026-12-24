@@ -192,18 +192,18 @@ type Config struct {
 	// poll). With ByKey, 0 means 1000. Negative is rejected. Ignored on the
 	// batch path.
 	PartitionWindow int
-	// PartitionWindowBytes bounds the keys and values a partition holds,
-	// separately from the records PartitionWindow counts: above 0 it replaces
-	// the 4 MiB bound for both orderings, pausing a partition's fetch and
-	// holding records at the bound and resuming it once at most half the bound
-	// is held, with a settled half at the head committed at once. 0 leaves the
-	// bound of v0.7.0 and before: a streaming ByPartition still pauses at
+	// PartitionWindowBytes bounds the keys and values a partition holds: above
+	// 0 it replaces the 4 MiB bound for both orderings. The bound pauses the
+	// fetch once this much is held and resumes it once at most half the bound
+	// is held, with a settled half at the head committed at once. One poll can
+	// overshoot the bound, and one huge record too: the bound pauses the fetch,
+	// it never strands a record. 0 leaves the bound of v0.6.0 and before: a
+	// streaming ByPartition still pauses at
 	// 4 MiB, and a ByKey Run is still not bounded by bytes (this is not a
 	// ByKey default). Negative is rejected. A nonzero value with a batch
 	// ByPartition Run (PartitionWindow 0) is rejected like MaxConcurrency; on
 	// the batch fallback it is ignored, named in the same log as
-	// PartitionWindow. One record larger than the bound is still handled: the
-	// bound pauses the fetch, it never strands a record.
+	// PartitionWindow.
 	PartitionWindowBytes int
 	// DrainTimeout (streaming) bounds how long a revoke or a shutdown
 	// waits for running handlers and dead-letter produces, and how long a
