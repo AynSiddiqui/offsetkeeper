@@ -37,9 +37,10 @@ cluster, Apache Kafka and Redpanda.
    wrapped in `Unavailable` marks an outage of something the handler needs, not
    a fault of the record, and wins over `Permanent` when an error carries both.
    Where the consumer streams, the record is repeated with doubling backoff
-   (cap 30s) until it works, the run is cancelled or the partition's era ends:
-   those tries are not counted in `MaxAttempts` and the record is never
-   dead-lettered for them. On the batch paths an `Unavailable` error counts as
+   (cap 30s) until it works, returns an ordinary error, the run is cancelled or
+   the partition's era ends: the held tries are not counted in `MaxAttempts` and
+   the record is never dead-lettered for them. An ordinary error uses the
+   remaining retry budget and can dead-letter it. On the batch paths an `Unavailable` error counts as
    an ordinary failed attempt: after the last one `Run` returns it and commits
    nothing at or past it. After the
    last counted attempt, with `DLQTopic` the DLQ record is produced and its ack settles

@@ -34,9 +34,10 @@ func (e *unavailableError) Unwrap() error { return e.err }
 // errors.Is/As still see the wrapped error. Unavailable(nil) returns nil. It
 // wins over [Permanent] when an error carries both, a dead letter being harder
 // to undo than a hold. Where the consumer streams, an Unavailable error holds:
-// the record is repeated with doubling backoff (cap 30s) until it works, the
-// run is cancelled, or its partition's era ends, and the tries do not count in
-// MaxAttempts. On the batch paths it counts as an ordinary failed attempt.
+// the record is repeated with doubling backoff (cap 30s) until it works, returns
+// an ordinary error, the run is cancelled, or its partition's era ends, and the
+// held tries do not count in MaxAttempts. An ordinary error uses the remaining
+// retry budget and can dead-letter the record. On the batch paths it counts as an ordinary failed attempt.
 func Unavailable(err error) error {
 	if err == nil {
 		return nil
