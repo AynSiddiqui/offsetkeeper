@@ -41,8 +41,7 @@ cluster, Apache Kafka and Redpanda.
    error, a cancellation) is retried with a fresh record within the 30s
    deadline, on the batch path as on the streaming one; one that keeps failing
    is cut off after 30s and counts as failed. The exception is a first-read
-   EOF: it is retried only once this Run has confirmed a commit, which only
-   streaming records ever do, so by default a batch dead letter that dies on a first-read EOF fails as before (`kgo.AlwaysRetryEOF` retries it). A fatal code, an unknown topic, an unproven first-read EOF (by default) and kgo's own record retry or deadline limit (`ErrRecordRetries`,
+   EOF: by default it is retried only once this Run has confirmed a commit, which only streaming records ever do, so a batch dead letter that dies on one fails as before. With `kgo.AlwaysRetryEOF` it is retried on either path, confirmed commit or not. A fatal code, an unknown topic, an unproven first-read EOF (by default) and kgo's own record retry or deadline limit (`ErrRecordRetries`,
    `ErrRecordTimeout`) fail as fast as before. A handler goroutine that ends without
    returning (`runtime.Goexit`, for example `t.FailNow`) is a failure of that
    record too: `Run` returns an error and the partition's earlier settled
