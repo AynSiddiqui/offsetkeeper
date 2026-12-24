@@ -274,6 +274,40 @@ func TestShutdownReturnsFinalCommitError(t *testing.T) {
 	}
 }
 
+// A reply that repeats a partition is judged fatal first, then any other
+// error, then a membership code: a timeout is the verdict in either order, so
+// the shutdown returns it either way and a membership refusal cannot mask it.
+func TestDuplicateResultTimeoutOutranksMembership(t *testing.T) {
+	for name, codes := range map[string][2]int16{
+		"timeout then membership": {kerr.RequestTimedOut.Code, kerr.IllegalGeneration.Code},
+		"membership then timeout": {kerr.IllegalGeneration.Code, kerr.RequestTimedOut.Code},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, brokers, topic := faults(t, 1)
+			g := newGated()
+			r := launch(t, streamConfig(brokers, topic, testenv.Group(t)), g)
+			testenv.Produce(t, brokers, keyed(topic, 0, "a0")...)
+			g.await(t, "a0")
+			c.ControlKey(int16(kmsg.OffsetCommit), func(m kmsg.Request) (kmsg.Response, error, bool) {
+				c.KeepControl()
+				req := m.(*kmsg.OffsetCommitRequest)
+				q := req.Topics[0]
+				resp := req.ResponseKind().(*kmsg.OffsetCommitResponse)
+				resp.Topics = []kmsg.OffsetCommitResponseTopic{{Topic: q.Topic, TopicID: q.TopicID,
+					Partitions: []kmsg.OffsetCommitResponseTopicPartition{
+						{Partition: 0, ErrorCode: codes[0]}, {Partition: 0, ErrorCode: codes[1]}}}}
+				return resp, nil, true
+			})
+			r.cancel()
+			g.release("a0")
+			_, err := r.wait(t, time.Now())
+			if !errors.Is(err, kerr.RequestTimedOut) || !strings.Contains(err.Error(), "offsetkeeper: commit: ") {
+				t.Fatalf("Run = %v, want the commit timeout in either order", err)
+			}
+		})
+	}
+}
+
 // A background commit is still unanswered while a revoke and the shutdown each
 // take partitions.
 func TestShutdownShortDrainWithActiveCommit(t *testing.T) {
