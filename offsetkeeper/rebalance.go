@@ -130,9 +130,10 @@ func (w *worker) drain(parts []*part, deadline time.Time) {
 
 // finalFailed records a final commit failure. A closing Run returns every one
 // after its first processing error. An open Run stops on a fatal cause; a
-// failure whose every cause an outage caused is only logged, and the next owner
-// handles those records again. Each cause of the joined failure is judged on
-// its own: one fatal code stops a Run even when a neighbour's is transient.
+// failure whose every cause an outage caused is only logged, and the records
+// are left to the next owner, which may skip them (docs/CONTRACT.md, Not
+// promised). Each cause of the joined failure is judged on its own: one fatal
+// code stops a Run even when a neighbour's is transient.
 func (w *worker) finalFailed(err error) {
 	w.mu.Lock()
 	if w.closing {
@@ -160,7 +161,7 @@ func (w *worker) finalFailed(err error) {
 		w.mu.Unlock()
 	}
 	for _, e := range warns {
-		w.cfg.Logger.Warn("offsetkeeper: final commit failed, the next owner will handle the records again", "err", e)
+		w.cfg.Logger.Warn("offsetkeeper: final commit failed, the records are left to the next owner", "err", e)
 	}
 }
 

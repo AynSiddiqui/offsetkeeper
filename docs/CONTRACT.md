@@ -326,11 +326,13 @@ options were not replayed from another `Run`'s client. Otherwise (an eager
 balancer, `kgo.ServerSideBalancer`, a callback of yours) the consumer keeps the
 batch behaviour of guarantees 4 to 6, `Run` logs why once, and guarantees 15 to
 18 do not apply. `Run` never replaces your callbacks. Where the consumer
-streams, an outage does not stop it: a transient failure of a revoke's final
-commit is logged and left to the next owner (guarantee 16), and a transiently
-failing DLQ produce is retried within its 30s deadline, which can write a dead
-letter twice (guarantees 3 and 7). The batch fallback still stops on a commit
-failure. In that batch fallback, if you
+streams, an outage does not stop it, with two exceptions — a dead letter failing
+for 30s (guarantee 3) and a first-read EOF before the first confirmed commit
+(guarantee 17): a transient failure of a revoke's final commit is logged and
+left to the next owner (guarantee 16), and a transiently failing DLQ produce is
+retried within its 30s deadline, which can write a dead letter twice
+(guarantees 3 and 7). The batch fallback still stops on a commit failure.
+In that batch fallback, if you
 set no `OnPartitionsAssigned`, newly assigned partitions wait for the current
 batch. A custom balancer is trusted to report whether it is cooperative.
 A `kgo.MaxVersions` that caps `OffsetCommit` below v1 is no fallback: `Run`
@@ -384,11 +386,12 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     refuses because ownership moved is logged. A failure of it that an outage
     caused — a retriable code, no answer by the deadline, or a dropped
     connection — is logged at `Warn` and does not stop `Run`: the revoked
-    partitions' records are handled again by the next owner, at most
-    `PartitionWindow` per partition, and the partitions the member keeps carry
-    on. Any other failure stops `Run` with a `commit:` error; each cause of a
-    multi-partition failure is judged on its own, so one fatal code stops `Run`
-    even when a neighbour's is transient. A closing `Run` returns every final
+    partitions' records are left to the next owner — at most `PartitionWindow`
+    per partition run again, though a next owner that starts at the log end with
+    nothing committed skips them (Not promised) — and the partitions the member
+    keeps carry on. Any other failure stops `Run` with a `commit:` error; each
+    cause of a multi-partition failure is judged on its own, so one fatal code
+    stops `Run` even when a neighbour's is transient. A closing `Run` returns every final
     commit failure after its first processing error. A lost partition
     (`OnPartitionsLost`, or a
     changed member id) is not committed, no record of it starts after the loss,
@@ -588,6 +591,12 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
 - **Order across partitions.**
 - **Skipping records settled beyond an unsettled one after a crash.** The commit
   is the contiguous prefix, so a restart handles those records again.
+- **A next owner re-handling a partition whose final commit failed.** The
+  failure is logged at `Warn` and the records are left to the next owner, but
+  that owner may skip them: with a non-default start (for example
+  `kgo.ConsumeResetOffset` with `AtEnd`) and nothing committed yet, it starts at
+  the log end and handles none of them. Committing the first received offset of
+  a partition with no checkpoint would close this; it needs an issue.
 - **Protection when `ClientOpts` weaken acks** (for example `kgo.RequiredAcks`
   below all, or disabling idempotence). Such options void guarantees 3, 7 and 8.
 - **Handler batches longer than the rebalance timeout** (batch paths only). A poll batch, retries

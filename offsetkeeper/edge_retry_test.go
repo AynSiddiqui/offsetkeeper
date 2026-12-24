@@ -414,6 +414,74 @@ func TestEdgeDLQProduceNonRetriable(t *testing.T) {
 	}
 }
 
+// kgo can wrap a retriable cause inside ErrRecordTimeout (franz-go
+// producer.go:1435). The exclusion in deadLetter must still fail it as fast as
+// before (guarantee 3). Without the exclusion the retriable cause is retried:
+// every retry meets kgo's record limit again, and the 2s dlqTimeout then ends
+// the loop on a context error that wraps neither kgo.ErrRecordTimeout nor the
+// cause, which is how this test fails.
+func TestDeadLetterRecordTimeoutFailsFast(t *testing.T) {
+	if os.Getenv("OFFSETKEEPER_BROKERS") != "" {
+		t.Skip("injects a retriable metadata error with kfake's ControlKey; a real broker cannot be told to fail")
+	}
+	cluster, ctx := testenv.Kfake(t), testCtx(t)
+	brokers := cluster.ListenAddrs()
+	e := env{brokers, testenv.Topic(t, brokers, 1), testenv.Group(t), 1}
+	dlqTopic := testenv.Topic(t, brokers, 1)
+
+	e.produce(t, "r", 1)
+
+	// Answer the DLQ topic's metadata with a retriable code that is not an
+	// unknown-topic code: kgo keeps the produce in its unknown-topic wait and
+	// fails it, at its record deadline, with ErrRecordTimeout wrapping the
+	// retriable cause. Lifted once Run exits, so verification clients see
+	// clean metadata.
+	var faultOn atomic.Bool
+	faultOn.Store(true)
+	cluster.ControlKey(int16(kmsg.Metadata), func(req kmsg.Request) (kmsg.Response, error, bool) {
+		cluster.KeepControl()
+		if !faultOn.Load() {
+			return nil, nil, false
+		}
+		wanted := false
+		for _, rt := range req.(*kmsg.MetadataRequest).Topics {
+			if rt.Topic != nil && *rt.Topic == dlqTopic {
+				wanted = true
+			}
+		}
+		if !wanted {
+			return nil, nil, false
+		}
+		resp := req.ResponseKind().(*kmsg.MetadataResponse)
+		st := kmsg.NewMetadataResponseTopic()
+		st.Topic, st.ErrorCode = &dlqTopic, kerr.NotEnoughReplicas.Code
+		resp.Topics = append(resp.Topics, st)
+		return resp, nil, true
+	})
+
+	// 2s outlasts one 1s record attempt and no more: with the exclusion Run
+	// fails on the first attempt; without it, the retries run into the
+	// deadline instead.
+	t.Cleanup(SetDLQTimeout(2 * time.Second))
+
+	cfg := e.cfg(func(_ context.Context, _ *kgo.Record) error { return errBoom })
+	cfg.MaxAttempts = 1
+	cfg.DLQTopic = dlqTopic
+	cfg.ClientOpts = []kgo.Opt{kgo.RecordDeliveryTimeout(time.Second)}
+
+	err := start(t, ctx, cfg).wait(t, 15*time.Second)
+	faultOn.Store(false)
+	if err == nil {
+		t.Fatal("Run returned nil though the DLQ produce never succeeded")
+	}
+	if !errors.Is(err, kgo.ErrRecordTimeout) || !errors.Is(err, kerr.NotEnoughReplicas) {
+		t.Errorf("Run error = %v, want it to wrap kgo.ErrRecordTimeout with the retriable cause inside", err)
+	}
+	if recs := testenv.Records(t, brokers, dlqTopic); len(recs) != 0 {
+		t.Errorf("DLQ has %d records, want 0: a record-timeout dead letter must fail fast", len(recs))
+	}
+}
+
 // Case 7: OffsetCommit returns a retriable error once, then succeeds.
 // docs/CONTRACT.md Guarantee 4: Commit.
 // Review fix: After observing recovered commit 3, produce a second wave of records
