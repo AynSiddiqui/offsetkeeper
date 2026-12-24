@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -568,6 +569,11 @@ func (w *worker) next(p *part, k laneKey, l *lane) *item {
 	it := l.q[0]
 	l.q = slices.Delete(l.q, 0, 1)
 	p.active++
+	if w.cfg.Progress != nil {
+		// The phase cell [Progress.Snapshot] reads, created here: this is where
+		// the item is handed to its lane's goroutine, under the existing mu.
+		it.phase = new(uint32)
+	}
 	return it
 }
 
@@ -583,7 +589,7 @@ type outcome struct {
 // still takes results. It reports whether the lane may go on.
 func (w *worker) runRecord(p *part, it *item) bool {
 	// The child works on a copy: a late or abandoned one never touches the ledger.
-	own := &item{rec: it.rec, admitted: it.admitted, ended: p.ended}
+	own := &item{rec: it.rec, admitted: it.admitted, ended: p.ended, phase: it.phase}
 	res := make(chan outcome, 1)
 	go w.settleChild(p, own, res)
 	var o outcome
@@ -606,8 +612,10 @@ func (w *worker) runRecord(p *part, it *item) bool {
 	case !takes:
 	case o.goexit: // before leave below: no later era starts after a fatal outcome
 		w.failLocked(goexitError(own.rec))
+		markStopped(it)
 	case o.err != nil:
 		w.failLocked(o.err)
+		markStopped(it)
 	case o.ok:
 		before := p.headB
 		it.done, it.settledAt, it.lastErr = true, own.settledAt, own.lastErr
@@ -688,6 +696,15 @@ func (w *worker) logLate(it *item, o outcome) {
 	if err != nil {
 		w.cfg.Logger.Error("offsetkeeper: failure after the partition was lost or the handler abandoned",
 			"topic", it.rec.Topic, "partition", it.rec.Partition, "offset", it.rec.Offset, "err", err)
+	}
+}
+
+// markStopped says the lane stopped on an error: the record and everything
+// behind it wait for the shutdown that follows. mu is held; the child that
+// settled the record has returned, so nothing else writes the cell.
+func markStopped(it *item) {
+	if it.phase != nil {
+		atomic.StoreUint32(it.phase, phaseStopped)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"sync/atomic"
+	"time"
 
 	"github.com/AynSiddiqui/offsetkeeper/offsetkeeper"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -83,6 +84,44 @@ func ExampleUnavailable() {
 		return nil
 	}
 	_ = offsetkeeper.Config{Handler: handler}
+}
+
+// ExampleProgress samples a streaming Run's checkpoint progress while it goes.
+// It needs a broker, so it compiles but has no output comment. Progress is safe
+// for concurrent use, and Snapshot never holds the Run's locks across your code,
+// so it is also safe from hooks and from an error's Unwrap.
+func ExampleProgress() {
+	var progress offsetkeeper.Progress
+	stop := make(chan struct{})
+	go func() {
+		t := time.NewTicker(5 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				for _, pp := range progress.Snapshot() {
+					log.Printf("%s/%d: %s, first unsettled %d, age %s, confirmed %v at %d",
+						pp.Topic, pp.Partition, pp.State, pp.FirstUnsettledOffset, pp.Age, pp.Confirmed, pp.ConfirmedNextOffset)
+				}
+			}
+		}
+	}()
+	defer close(stop)
+	err := offsetkeeper.Run(context.Background(), offsetkeeper.Config{
+		Brokers:  []string{"localhost:9092"},
+		Group:    "billing",
+		Topics:   []string{"invoices"},
+		Progress: &progress,
+		Handler: func(_ context.Context, r *kgo.Record) error {
+			log.Printf("handled %s", r.Value)
+			return nil
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
 }
 
 func ExamplePublisher_Publish() {
