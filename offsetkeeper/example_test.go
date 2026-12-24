@@ -69,6 +69,22 @@ func ExamplePermanent() {
 	_ = offsetkeeper.Config{Handler: handler}
 }
 
+func ExampleUnavailable() {
+	down := errors.New("billing service down")
+	billingUp := false
+	handler := func(_ context.Context, r *kgo.Record) error {
+		if !billingUp {
+			// An outage of something the handler needs, not a fault of the record:
+			// hold it instead of dead-lettering it. Where the consumer streams, the
+			// record is repeated until it works or its era ends, uncounted in
+			// MaxAttempts; on the batch paths it counts as an attempt.
+			return offsetkeeper.Unavailable(down)
+		}
+		return nil
+	}
+	_ = offsetkeeper.Config{Handler: handler}
+}
+
 func ExamplePublisher_Publish() {
 	p, err := offsetkeeper.NewPublisher(kgo.SeedBrokers("localhost:9092"))
 	if err != nil {

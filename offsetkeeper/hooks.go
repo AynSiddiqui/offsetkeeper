@@ -93,7 +93,7 @@ type SettleEvent struct {
 	Topic        string
 	Partition    int32
 	Offset       int64
-	Attempts     int           // handler attempts made
+	Attempts     int           // counted handler attempts made; a try held against an Unavailable error is not counted (guarantee 3)
 	DeadLettered bool          // settled by a DLQ ack, not by the handler
 	LastErr      error         // the error of the last failed attempt; nil if the first attempt succeeded
 	QueueWait    time.Duration // poll returned -> first attempt started (lane queue and MaxConcurrency wait)
@@ -108,6 +108,9 @@ type RetryEvent struct {
 	Attempt   int           // the attempt that failed, from 1
 	Err       error         // its error
 	Backoff   time.Duration // the wait before the next attempt
+	// Unavailable reports that the handler marked the error with [Unavailable].
+	// Where the consumer streams, the try is not counted and Attempt repeats.
+	Unavailable bool
 }
 
 // CommitEvent describes one partition's commit attempt. One request carries every

@@ -33,8 +33,16 @@ cluster, Apache Kafka and Redpanda.
    `TestStreamCrossPollProgress`, `TestStreamingPartitionSerial` (internal).
 3. **Settlement.** A handler returning nil settles the record. An error is
    retried for at most `MaxAttempts` total attempts with doubling backoff,
-   unless wrapped in `Permanent`; a recovered panic counts as an error. After the
-   last attempt, with `DLQTopic` the DLQ record is produced and its ack settles
+   unless wrapped in `Permanent`; a recovered panic counts as an error. An error
+   wrapped in `Unavailable` marks an outage of something the handler needs, not
+   a fault of the record, and wins over `Permanent` when an error carries both.
+   Where the consumer streams, the record is repeated with doubling backoff
+   (cap 30s) until it works, the run is cancelled or the partition's era ends:
+   those tries are not counted in `MaxAttempts` and the record is never
+   dead-lettered for them. On the batch paths an `Unavailable` error counts as
+   an ordinary failed attempt: after the last one `Run` returns it and commits
+   nothing at or past it. After the
+   last counted attempt, with `DLQTopic` the DLQ record is produced and its ack settles
    the source. Without `DLQTopic`, or if the DLQ produce fails, `Run` returns an
    error naming topic, partition and offset, and commits nothing at or past it.
    A DLQ produce that fails transiently (a retriable broker code, a connection
@@ -49,7 +57,9 @@ cluster, Apache Kafka and Redpanda.
    `TestPermanentSkipsRetries`, `TestHandlerPanicIsAnError`,
    `TestHandlerReturnOwnsSettlement`, `TestHandlerGoexitStopsRun`,
    `TestDLQProduceTimeoutStopsRun`, `TestLostPartitionDeadLetterKeepsOthers`,
-   `TestDeadLetterFirstReadEOF` (kfake only).
+   `TestDeadLetterFirstReadEOF` (kfake only), `TestUnavailableWraps`,
+   `TestUnavailableHolds`, `TestFailureAfterHoldIsCounted`,
+   `TestBatchUnavailableStopsRunNotDLQ`, `TestBatchUnavailableWinsOverPermanent`.
 4. **Commit.** Offsets are committed synchronously after each poll batch, at the
    highest contiguous settled offset per partition (offset plus one). Never past an
    unsettled record. A commit succeeds only when the broker confirms every
@@ -215,25 +225,34 @@ cluster, Apache Kafka and Redpanda.
 10. **Concurrency bound.** At most `MaxConcurrency` Handler calls
     run at once in the whole `Run`, with either ordering. Only the Handler call
     holds a slot: a record waiting out a retry backoff, the failure log lines
-    and a DLQ produce hold none. Where the consumer streams, a retrying record
+    and a DLQ produce hold none; a held record's backoff wait holds none either.
+    Where the consumer streams, a retrying record
     also holds its lane, so its own partition waits for the retry while other
-    partitions go on. `Run` logs one `Warn`
+    partitions go on. A held record gives up its slot wait when its era ends,
+    with or without a semaphore. `Run` logs one `Warn`
     when a poll spans more partitions than `MaxConcurrency`.
     Proof: `TestMaxConcurrencyBound`, `TestDLQHoldsNoSlotAndWaitsForAck`,
     `TestBackoffDoesNotHoldSlot`, `TestSlotNotHeldWhileLogging`,
     `TestSemaphoreForBothOrderings`, `TestStreamSlotBound`, `TestBatchSlotBound`,
     `TestMaxConcurrencyWarn`, `TestNoSlotAfterCancel`,
-    `TestStreamRetryBlocksOwnPartitionOnly`
+    `TestStreamRetryBlocksOwnPartitionOnly`,
+    `TestHeldRecordEndsWithItsEra`, `TestHeldTryWithoutSlotEndsWithEra`
     (internal). Where the consumer streams, an abandoned handler keeps its slot until
     it returns. Proof: `TestAbandonedHandlerKeepsSlot`,
     `TestStreamingMaxConcurrencyWarn` (internal).
-11. **Failure isolation.** With `ByKey`, a key that is retrying or dead-lettering
-    blocks only its own lane. The commit never passes its unsettled record, and
+11. **Failure isolation.** With `ByKey`, a key that is retrying, held against
+    an outage or dead-lettering blocks only its own lane. The commit never passes
+    its unsettled record, and
     its lane continues after the DLQ ack. Other keys of the partition go on while
     its window has room (guarantee 15) and a handler slot is free (guarantee 10):
     a stalled key holds its window entries and, with a window or `MaxConcurrency`
-    of one, can keep another key from starting.
-    Proof: `TestFailingKeyIsolated`, `TestKeyedDLQConfirmedBeforeCommit`.
+    of one, can keep another key from starting. With `ByKey` each held key probes
+    on its own, and a handler whose outage timeout is slow uses up
+    `MaxConcurrency` slots, so handlers need short timeouts; a record wrongly
+    marked unavailable blocks its lane until someone sees `RetryEvent.Unavailable`
+    or the lag.
+    Proof: `TestFailingKeyIsolated`, `TestKeyedDLQConfirmedBeforeCommit`,
+    `TestUnavailableHolds`.
 12. **Prefix commit.** The commit is offset plus one of the last
     record of the contiguous settled prefix of the records received, per
     partition, with either ordering; offset gaps (compaction, transaction
@@ -377,7 +396,13 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     up to `DrainTimeout` (default `RebalanceTimeout` minus 20s, at least 1s),
     cancels handler contexts shortly before that bound, abandons what is left,
     and commits the settled prefix if the member is unchanged. A record already
-    started keeps its retries until the cancel. It returns within `DrainTimeout`
+    started keeps its retries until the cancel. A record held against an outage
+    ends at once with the era instead, in its backoff wait or its slot wait,
+    with or without a semaphore: it is not counted, retried or dead-lettered, and
+    a resumed held try runs on a context cancelled with the era, so a
+    cooperative handler stops too. A held try that succeeds after the era ended
+    still settles while the member owns the partition, and is committed.
+    It returns within `DrainTimeout`
     plus 20s. No partition is polled meanwhile. A revoke commit the broker
     refuses because ownership moved is logged. A failure of it that an outage
     caused — a retriable code, no answer by the deadline, or a dropped
@@ -407,6 +432,9 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     `TestLossStopsLaneWhileCommitHeld`, `TestDrainTimeoutDerived`,
     `TestRevokeCommitErrorStopsRun`, `TestRevokeCommitOutageKeepsRun`,
     `TestRevokeCommitMixedStopsRun`, `TestRevokeCommitOutageWhileClosing`,
+    `TestHeldRecordEndsWithItsEra`, `TestHeldTryContextEndsWithEra`,
+    `TestHeldTrySuccessSettlesIfOwned`, `TestFirstCallKeepsEraContext`,
+    `TestHeldWaitWithoutSlotEndsOnRevoke`,
     `TestLossReachesTakenEras`,
     `TestTakenReleasedAfterHandoff`,
     `TestBrokerLossDuringShutdown` (kfake only).
@@ -487,7 +515,9 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
 18. **Streaming shutdown.** On context cancel, or when a record cannot be
     settled, no new record starts, handler contexts are cancelled, and all
     partitions drain together under one `DrainTimeout`; handlers and dead-letter
-    produces still running then are abandoned. No background commit starts after
+    produces still running then are abandoned. A record held against an outage
+    ends at once with its era: `Run` returns nil while one is held, with nothing
+    committed past it and the DLQ empty. No background commit starts after
     the stop, and all final commits share one deadline (`DrainTimeout` plus 20s).
     The settled prefixes are committed and the group is left, best effort: a
     dynamic member sends `LeaveGroup`; a static member (`kgo.InstanceID`) skips it
@@ -509,7 +539,8 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     `TestAssignWhileClosingCreatesNoParts`,
     `TestStreamingBlackholeShutdownBound`, `TestShutdownReturnsFinalCommitError`,
     `TestFinalCommitFencingLoggedOnly`, `TestShutdownShortDrainWithActiveCommit`,
-    `TestShutdownNeverReportsClientClosed`, `TestNoBackgroundCommitAfterCancel`.
+    `TestShutdownNeverReportsClientClosed`, `TestNoBackgroundCommitAfterCancel`,
+    `TestShutdownWhileHeld`.
 
 19. **Log reset.** When kgo reports that the log was truncated or diverged
     (`*kgo.ErrDataLoss`, the notice), the records at or below its cursor may

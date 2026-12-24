@@ -79,7 +79,11 @@ const (
 )
 
 // Handler processes one record. Its return value is the only settlement:
-// nil = done; error = retry, then DLQ (or stop). Wrap with Permanent to skip retries.
+// nil = done; error = retry, then DLQ (or stop). Wrap with Permanent to skip retries,
+// or with Unavailable to hold the record against an outage of something you need:
+// where the consumer streams it is repeated, uncounted and never dead-lettered,
+// until it works, the run is cancelled or its era ends; on the batch paths it
+// counts as an ordinary attempt. See [Unavailable].
 //
 // r is a copy made for this attempt: the handler may change or re-publish its
 // fields (a produce rewrites its Partition and Offset) and the commit and the
@@ -96,7 +100,8 @@ const (
 // Handlers must honour ctx. On the batch paths Run waits for in-flight handlers
 // to return, with no timeout of its own. Where the consumer streams, ctx is cancelled
 // at shutdown, when the partition is lost, and shortly before DrainTimeout ends
-// in a revoke. A handler still running when DrainTimeout ends is abandoned: Run
+// in a revoke; a resumed held try's ctx is also cancelled when its era ends, so a
+// cooperative handler stops with the partition. A handler still running when DrainTimeout ends is abandoned: Run
 // stops waiting for it and the record is redelivered, but the goroutine, the
 // record and its MaxConcurrency slot are held until it returns.
 type Handler func(ctx context.Context, r *kgo.Record) error
@@ -111,7 +116,8 @@ type Config struct {
 	// Where the consumer streams, a retrying record holds back only its own key
 	// or partition and that partition's commit; other lanes go on while the
 	// partition's PartitionWindow
-	// has room and a MaxConcurrency slot is free. On the batch paths retries run
+	// has room and a MaxConcurrency slot is free. Tries held against an
+	// Unavailable error are not counted (guarantee 3). On the batch paths retries run
 	// inside the poll batch: a batch is up to 500
 	// records per poll, handled in order per partition, and the worst-case time of
 	// all its retries (the sum of the backoffs, per failing record) should stay
@@ -958,10 +964,15 @@ func (w *worker) acquire(ctx context.Context) error {
 }
 
 // acquireUnless is acquire that also gives up, with errEraEnded, once ended is
-// closed. A nil ended never is.
+// closed. A nil ended never is. Without a semaphore the era and the ctx are
+// the only gates a start has, so it judges both itself.
 func (w *worker) acquireUnless(ctx context.Context, ended <-chan struct{}) error {
 	if w.sem == nil {
-		return nil
+		err := ctx.Err()
+		if err == nil && isClosed(ended) {
+			err = errEraEnded
+		}
+		return err
 	}
 	select {
 	case w.sem <- struct{}{}:
@@ -1011,17 +1022,37 @@ func (w *worker) settle(ctx context.Context, it *item) (bool, error) {
 // attempts and the DLQ produce, and leaves marking it to the caller.
 func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok bool, err error) {
 	r := it.rec
-	attempts, err = retryNotify(ctx, w.cfg.MaxAttempts, w.cfg.Backoff, func(ctx context.Context) error {
+	attempts, err = retryNotify(ctx, w.cfg.MaxAttempts, w.cfg.Backoff, it.ended, func(ctx context.Context) error {
 		ended := it.ended
-		if !it.started.IsZero() {
-			ended = nil // a record already started keeps its retries while its era drains
+		if !it.started.IsZero() && !isUnavailable(it.lastErr) {
+			ended = nil // a record already started keeps its retries while its era drains; a held one does not
 		}
 		if err := w.acquireUnless(ctx, ended); err != nil {
 			return err
 		}
+		// A resumed held try also runs on a context that ends with its era, so a
+		// cooperative handler stops with the partition instead of outlasting a
+		// revoke. First calls and counted retries keep the era's context.
+		hctx := ctx
+		if ended != nil && !it.started.IsZero() {
+			var cancel context.CancelFunc
+			hctx, cancel = context.WithCancel(ctx)
+			// ended is a channel, not a context: a watcher of its own, owned by
+			// this call, ends the try's context when the era does.
+			bridge, watched := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(watched)
+				select {
+				case <-it.ended:
+					cancel()
+				case <-bridge:
+				}
+			}()
+			defer func() { close(bridge); <-watched; cancel() }()
+		}
 		// handle frees the slot on return, so the logs below run without one: a
 		// slow log sink must not hold up other keys.
-		err := w.handle(ctx, it)
+		err := w.handle(hctx, it)
 		if err != nil {
 			it.lastErr = err
 			var pe *panicError
@@ -1029,12 +1060,16 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 				w.cfg.Logger.Error("offsetkeeper: handler panic", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "panic", pe.val, "stack", string(pe.stack))
 			}
 			if ctx.Err() == nil {
-				w.cfg.Logger.Warn("offsetkeeper: handler failed", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "err", err)
+				msg := "offsetkeeper: handler failed"
+				if isUnavailable(err) {
+					msg = "offsetkeeper: handler reports an outage"
+				}
+				w.cfg.Logger.Warn(msg, "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "err", err)
 			}
 		}
 		return err
 	}, func(attempt int, err error, backoff time.Duration) {
-		safeHook(w, "OnRetry", w.cfg.Hooks.OnRetry, RetryEvent{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Attempt: attempt, Err: err, Backoff: backoff})
+		safeHook(w, "OnRetry", w.cfg.Hooks.OnRetry, RetryEvent{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Attempt: attempt, Err: err, Backoff: backoff, Unavailable: isUnavailable(err)})
 	})
 	if err == nil {
 		return attempts, false, true, nil
@@ -1052,7 +1087,7 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 		return attempts, false, false, nil
 	}
 	herr := fmt.Errorf("offsetkeeper: %s/%d offset %d failed after %d attempt(s): %w", r.Topic, r.Partition, r.Offset, attempts, err)
-	if w.cfg.DLQTopic == "" {
+	if w.cfg.DLQTopic == "" || isUnavailable(err) { // an outage (batch path): the record is not bad
 		return attempts, false, false, herr
 	}
 	if derr := w.deadLetter(ctx, r, attempts, err); derr != nil {

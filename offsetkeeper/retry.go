@@ -24,6 +24,31 @@ func Permanent(err error) error {
 	return &permanentError{err}
 }
 
+type unavailableError struct{ err error }
+
+func (e *unavailableError) Error() string { return e.err.Error() }
+func (e *unavailableError) Unwrap() error { return e.err }
+
+// Unavailable marks err as an outage of something the handler needs, not a fault
+// of the record: the record is not bad, so it is never dead-lettered for it.
+// errors.Is/As still see the wrapped error. Unavailable(nil) returns nil. It
+// wins over [Permanent] when an error carries both, a dead letter being harder
+// to undo than a hold. Where the consumer streams, an Unavailable error holds:
+// the record is repeated with doubling backoff (cap 30s) until it works, the
+// run is cancelled, or its partition's era ends, and the tries do not count in
+// MaxAttempts. On the batch paths it counts as an ordinary failed attempt.
+func Unavailable(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &unavailableError{err}
+}
+
+func isUnavailable(err error) bool {
+	var u *unavailableError
+	return errors.As(err, &u)
+}
+
 // backoffDelay is the wait after the failed-th failed attempt (failed >= 1):
 // base, then doubled each time, capped at maxBackoff.
 func backoffDelay(base time.Duration, failed int) time.Duration {
@@ -40,23 +65,47 @@ func backoffDelay(base time.Duration, failed int) time.Duration {
 // error and when ctx is done: a cancelled run must neither wait out a backoff
 // nor start another attempt, so the wait selects on ctx instead of sleeping.
 func retry(ctx context.Context, maxAttempts int, base time.Duration, fn func(context.Context) error) (int, error) {
-	return retryNotify(ctx, maxAttempts, base, fn, nil)
+	return retryNotify(ctx, maxAttempts, base, nil, fn, nil)
 }
 
 // retryNotify is retry plus onFail, called with the failed attempt, its error and
 // the backoff just before each wait: only when another attempt is scheduled, so
 // not once the cancel is seen.
-func retryNotify(ctx context.Context, maxAttempts int, base time.Duration, fn func(context.Context) error, onFail func(attempt int, err error, backoff time.Duration)) (int, error) {
-	for attempt := 1; ; attempt++ {
+//
+// With a non-nil ended (streaming), an Unavailable error holds: the try is not
+// counted and is repeated on its own backoff counter until ctx ends, ended is
+// closed, or the error stops being an outage. Once ended is closed no further
+// try starts and the error is errEraEnded itself, unwrapped; a counted retry
+// ignores ended, so it outlives its era's end until the cancel.
+func retryNotify(ctx context.Context, maxAttempts int, base time.Duration, ended <-chan struct{}, fn func(context.Context) error, onFail func(attempt int, err error, backoff time.Duration)) (int, error) {
+	attempt, held := 1, 0
+	for {
 		err := fn(ctx)
 		if err == nil {
 			return attempt, nil
 		}
+		// A held try whose era ended is over, whatever the handler returned:
+		// it is not counted, retried or dead-lettered.
+		if held > 0 && ended != nil && isClosed(ended) {
+			return attempt, errEraEnded
+		}
+		outage := isUnavailable(err)
+		hold := ended != nil && outage
+		// Unavailable wins over Permanent: an outage is no verdict on the record.
+		// A hold repeats past MaxAttempts; on the batch paths an outage counts.
 		var perm *permanentError
-		if attempt >= maxAttempts || errors.As(err, &perm) || ctx.Err() != nil {
+		if ctx.Err() != nil || !hold && (attempt >= maxAttempts || (!outage && errors.As(err, &perm))) {
 			return attempt, err
 		}
 		d := backoffDelay(base, attempt)
+		var cut <-chan struct{} // nil never ends: a counted retry outlives its era's end
+		if hold {
+			if isClosed(ended) {
+				return attempt, errEraEnded
+			}
+			held++
+			d, cut = backoffDelay(base, held), ended
+		}
 		if onFail != nil {
 			onFail(attempt, err, d)
 		}
@@ -65,12 +114,22 @@ func retryNotify(ctx context.Context, maxAttempts int, base time.Duration, fn fu
 		case <-ctx.Done():
 			timer.Stop()
 			return attempt, err
+		case <-cut:
+			timer.Stop()
+			return attempt, errEraEnded
 		case <-timer.C:
 		}
-		// select picks at random when both are ready; a cancelled run must not
-		// start another attempt.
+		// select picks at random when both are ready: a cancelled run, or an era
+		// that ended as the wait ended, must not start another attempt. The ended
+		// check is the only one a hold without a slot has.
 		if ctx.Err() != nil {
 			return attempt, err
+		}
+		if hold && isClosed(ended) {
+			return attempt, errEraEnded
+		}
+		if !hold {
+			attempt, held = attempt+1, 0
 		}
 	}
 }
