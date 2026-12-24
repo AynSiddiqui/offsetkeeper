@@ -182,6 +182,38 @@ func TestNoRetryEventAfterEraEnded(t *testing.T) {
 	}
 }
 
+// A running held try that a revoke cancels and whose handler then returns a
+// plain error is not dead-lettered: the guard in retryNotify ends the held try
+// with errEraEnded before the plain error can count against MaxAttempts 1.
+func TestHeldPlainErrorAtRevoke(t *testing.T) {
+	_, brokers, topic := faults(t, 1)
+	dlq := testenv.Topic(t, brokers, 1)
+	var n atomic.Int32
+	in := make(chan struct{})
+	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{mut: func(c *Config) {
+		c.DLQTopic, c.Backoff = dlq, time.Millisecond
+		c.Handler = func(ctx context.Context, _ *kgo.Record) error {
+			if n.Add(1) == 1 {
+				return Unavailable(errDown)
+			}
+			close(in)
+			<-ctx.Done()
+			return errors.New("query aborted")
+		}
+	}})
+	l.assigned(1)
+	l.produce(0, "a0")
+	<-in
+	l.w.onRevoked(context.Background(), l.w.cl, map[string][]int32{topic: {0}})
+	<-time.After(300 * time.Millisecond) // a dead letter would land in kfake well within this
+	if got := len(testenv.Records(t, brokers, dlq)); got != 0 {
+		t.Errorf("the held record was dead-lettered: %d in the DLQ", got)
+	}
+	if err := l.w.failure(); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestShutdownWhileHeld(t *testing.T) {
 	brokers := testenv.Brokers(t)
 	topic, group, dlqTopic := testenv.Topic(t, brokers, 1), testenv.Group(t), testenv.Topic(t, brokers, 1)
