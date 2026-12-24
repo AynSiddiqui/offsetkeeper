@@ -366,12 +366,11 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     paused too; `Config.PartitionWindowBytes` replaces that bound for both
     orderings (0 leaves it: streaming `ByPartition` 4 MiB, `ByKey` not bounded
     by bytes): the bound pauses the fetch once this much is held, one poll can
-    overshoot it and one huge record too, and the fetch resumes once at most
-    half the bound is held; a `ByKey` partition without it is paused by its window alone,
+    overshoot it and one huge record too; a `ByKey` partition without it is paused by its window alone,
     so its window counts records, not bytes. A full
     partition's fetch is paused; it resumes once the records held beyond the
-    window have entered it, at most half of it is in use and, for a partition
-    paused on bytes, it holds at most half the byte bound. A resumed
+    window have entered it, at most half of it is in use and, where a byte bound
+    applies, at most half of that bound is held, whichever of the two paused it. A resumed
     partition is fetched only after the broker answers the fetch in flight,
     which with idle partitions beside it lasts up to `kgo.FetchMaxWait`:
     offsetkeeper bounds that wait at 500ms, the Java client's

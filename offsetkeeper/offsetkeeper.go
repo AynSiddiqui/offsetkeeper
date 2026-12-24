@@ -184,7 +184,8 @@ type Config struct {
 	// or settled and not yet confirmed committed; a streaming ByPartition takes
 	// the window you set. A partition's fetch is paused when its window is full;
 	// a streaming ByPartition partition holding 4 MiB of keys and values is
-	// paused too, so window x record size x partitions cannot grow the heap;
+	// paused too, which limits how far large records grow the heap (one poll
+	// can overshoot it);
 	// Config.PartitionWindowBytes replaces that bound and can bound ByKey too.
 	// It bounds how many started records a crash redelivers, and it counts
 	// records, not bytes: a held record keeps its whole fetch batch in memory
@@ -194,8 +195,9 @@ type Config struct {
 	PartitionWindow int
 	// PartitionWindowBytes bounds the keys and values a partition holds: above
 	// 0 it replaces the 4 MiB bound for both orderings. The bound pauses the
-	// fetch once this much is held and resumes it once at most half the bound
-	// is held, with a settled half at the head committed at once. One poll can
+	// fetch once this much is held; it resumes once nothing is held back, at
+	// most half the window is in use and at most half the bound is held. A
+	// settled half at the head is committed at once. One poll can
 	// overshoot the bound, and one huge record too: the bound pauses the fetch,
 	// it never strands a record. 0 keeps the default: a streaming ByPartition
 	// pauses at 4 MiB, and a ByKey Run is not bounded by bytes (this is not a
