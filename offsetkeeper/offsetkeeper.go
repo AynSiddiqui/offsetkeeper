@@ -1054,12 +1054,19 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 		// slow log sink must not hold up other keys.
 		err := w.handle(hctx, it)
 		if err != nil {
-			it.lastErr = err
+			// A resumed held try whose era ended returns whatever the tear-down
+			// left it, cancel or not: not a verdict on the record. Keep its hold
+			// as lastErr so nothing reports the try late, and log nothing but a
+			// panic.
+			eraEnded := hctx != ctx && isClosed(it.ended)
+			if !eraEnded {
+				it.lastErr = err
+			}
 			var pe *panicError
 			if errors.As(err, &pe) {
 				w.cfg.Logger.Error("offsetkeeper: handler panic", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "panic", pe.val, "stack", string(pe.stack))
 			}
-			if ctx.Err() == nil {
+			if !eraEnded && ctx.Err() == nil {
 				msg := "offsetkeeper: handler failed"
 				if isUnavailable(err) {
 					msg = "offsetkeeper: handler reports an outage"

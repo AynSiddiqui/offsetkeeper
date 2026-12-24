@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -152,7 +151,7 @@ func TestHeldRecordEndsWithItsEra(t *testing.T) {
 				if took := time.Since(from); took > 2*time.Second {
 					t.Errorf("a held record kept the %s waiting %s", name, took)
 				}
-				if got := d.all()[0]; !strings.Contains(got, "stuck") && got != drainOf(map[string]string{"revoke": "revoked", "lost": "lost"}[name], "t", []int32{0}, 0, 1, 0) {
+				if got := d.all()[0]; got != drainOf(map[string]string{"revoke": "revoked", "lost": "lost"}[name], "t", []int32{0}, 0, 1, 0) {
 					t.Errorf("drain %q", got)
 				}
 				if l := buf.lines("abandoned"); len(l) > 0 {
@@ -213,11 +212,30 @@ func TestBatchUnavailableStopsRunNotDLQ(t *testing.T) {
 	cfg.Ordering, cfg.PartitionWindow = ByPartition, 0
 	cfg.MaxAttempts, cfg.Backoff, cfg.DLQTopic = 2, time.Millisecond, dlqTopic
 	cfg.Handler = func(context.Context, *kgo.Record) error { n.Add(1); return Unavailable(errDown) }
+	settled := make(chan SettleEvent, 1)
+	cfg.Hooks.OnSettled = func(e SettleEvent) {
+		select {
+		case settled <- e:
+		default:
+		}
+	}
 	testenv.Produce(t, brokers, &kgo.Record{Topic: topic, Value: []byte("x")})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if err := Run(ctx, cfg); !errors.Is(err, errDown) {
-		t.Errorf("Run = %v, want the outage", err)
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg) }()
+	// The DLQ refusal is what makes the batch Run stop on an outage: without
+	// it the record is dead-lettered and settles, and Run hangs to its
+	// deadline. Fail the moment it settles, not at the deadline.
+	select {
+	case err := <-done:
+		if !errors.Is(err, errDown) {
+			t.Errorf("Run = %v, want the outage", err)
+		}
+	case e := <-settled:
+		t.Fatalf("settled the record (dead let %v) instead of holding it", e.DeadLettered)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not stop on the outage")
 	}
 	if n.Load() != 2 || len(testenv.Records(t, brokers, dlqTopic)) != 0 || committedAt(t, brokers, group, topic, 0) != -1 {
 		t.Errorf("%d calls, want 2, no dead letter and no commit", n.Load())
@@ -364,6 +382,96 @@ func TestHeldTryContextEndsWithEra(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A resumed held try whose era ended returns whatever the tear-down left it:
+// a revoke's cooperative cancel, or on a loss the handler's own error. Neither
+// is a verdict on the record: no WARN for the try, no late ERROR for it, and
+// lastErr keeps its hold so nothing reports the try late.
+func TestHeldTryEraEndLogsNothing(t *testing.T) {
+	t.Run("revoke", func(t *testing.T) {
+		var d drains
+		var buf syncBuf
+		entered, release := make(chan struct{}), make(chan struct{})
+		var tries atomic.Int64
+		w := engine(t, nil, all(d.hook, logTo(&buf), func(c *Config) {
+			c.MaxAttempts, c.Backoff = 3, time.Millisecond
+			c.Handler = func(context.Context, *kgo.Record) error {
+				if tries.Add(1) == 1 {
+					return Unavailable(errDown)
+				}
+				select {
+				case <-entered:
+				default:
+					close(entered)
+				}
+				<-release               // the era ends while this try runs
+				return context.Canceled // the cooperative handler stops with the partition
+			}
+		}))
+		assign(w, 0)
+		feed(w, 0, 0, "a0")
+		<-entered
+		done := background(func() { revoke(w, 0) })
+		<-time.After(200 * time.Millisecond) // the teardown closed the era
+		close(release)
+		ends(t, done, "the revoke")
+		eventually(t, "the report", func() bool { return len(d.all()) == 1 })
+		if got := d.all()[0]; got != drainOf("revoked", "t", []int32{0}, 0, 1, 0) {
+			t.Errorf("drain %q", got)
+		}
+		if l := buf.lines("handler failed"); len(l) > 0 {
+			t.Error(l)
+		}
+		if l := buf.lines("failure after the partition"); len(l) > 0 {
+			t.Error(l)
+		}
+		if err := w.failure(); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Run("lost", func(t *testing.T) {
+		var d drains
+		var buf syncBuf
+		entered, release := make(chan struct{}), make(chan struct{})
+		var tries atomic.Int64
+		w := engine(t, nil, all(d.hook, logTo(&buf), func(c *Config) {
+			c.MaxAttempts, c.Backoff = 3, time.Millisecond
+			c.Handler = func(context.Context, *kgo.Record) error {
+				if tries.Add(1) == 1 {
+					return Unavailable(errDown)
+				}
+				select {
+				case <-entered:
+				default:
+					close(entered)
+				}
+				<-release                                           // the era ends while this try runs
+				return errors.New("connection reset while closing") // the handler's own error, not a cancel
+			}
+		}))
+		assign(w, 0)
+		feed(w, 0, 0, "a0")
+		<-entered
+		done := background(func() { lose(w, 0) })
+		<-time.After(200 * time.Millisecond) // the teardown closed the era
+		close(release)
+		ends(t, done, "the loss")
+		eventually(t, "the report", func() bool { return len(d.all()) == 1 })
+		<-time.After(200 * time.Millisecond) // a late ERROR is logged around the report
+		if got := d.all()[0]; got != drainOf("lost", "t", []int32{0}, 0, 1, 0) {
+			t.Errorf("drain %q", got)
+		}
+		if l := buf.lines("handler failed"); len(l) > 0 {
+			t.Error(l)
+		}
+		if l := buf.lines("failure after the partition"); len(l) > 0 {
+			t.Error(l)
+		}
+		if err := w.failure(); err != nil {
+			t.Error(err)
+		}
+	})
 }
 
 // A held try that succeeds after its era ended still settles while the member

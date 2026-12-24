@@ -516,8 +516,9 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     settled, no new record starts, handler contexts are cancelled, and all
     partitions drain together under one `DrainTimeout`; handlers and dead-letter
     produces still running then are abandoned. A record held against an outage
-    ends at once with its era: `Run` returns nil while one is held, with nothing
-    committed past it and the DLQ empty. No background commit starts after
+    ends at once with its era: `Run` does not fail because a record is held; it
+    returns nil if shutdown succeeds, with nothing committed past it and the
+    DLQ empty. No background commit starts after
     the stop, and all final commits share one deadline (`DrainTimeout` plus 20s).
     The settled prefixes are committed and the group is left, best effort: a
     dynamic member sends `LeaveGroup`; a static member (`kgo.InstanceID`) skips it

@@ -57,6 +57,23 @@ func TestRetryAttempts(t *testing.T) {
 	}
 }
 
+// The era can end as a hold's backoff wait ends: the timer and ended go ready
+// together, and select picks at random. The ended check after the wait is the
+// only one a hold without a slot has, so no second try may start: one call,
+// errEraEnded, whatever the wait's race comes to.
+func TestRetryNotifyHeldEraEndsAsWaitEnds(t *testing.T) {
+	for range 50 {
+		ended := make(chan struct{})
+		calls := 0
+		_, err := retryNotify(t.Context(), 1, 0, ended,
+			func(context.Context) error { calls++; return Unavailable(errDown) },
+			func(int, error, time.Duration) { close(ended) }) // the era ends as the wait is announced
+		if calls != 1 || err != errEraEnded {
+			t.Fatalf("calls %d, err %v, want 1 call and errEraEnded", calls, err)
+		}
+	}
+}
+
 // A cancelled ctx ends a long backoff at once, with no further attempt.
 func TestRetryStopsOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
