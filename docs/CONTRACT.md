@@ -37,15 +37,19 @@ cluster, Apache Kafka and Redpanda.
    last attempt, with `DLQTopic` the DLQ record is produced and its ack settles
    the source. Without `DLQTopic`, or if the DLQ produce fails, `Run` returns an
    error naming topic, partition and offset, and commits nothing at or past it.
-   A DLQ produce that keeps failing with a retriable broker error is cut off
-   after 30s and counts as failed. A handler goroutine that ends without
+   A DLQ produce that fails transiently (a retriable broker code, a connection
+   error, a cancellation) is retried with a fresh record within the 30s
+   deadline; one that keeps failing is cut off after 30s and counts as failed.
+   A fatal code, an unknown topic and kgo's own record retry or deadline limit
+   (`ErrRecordRetries`, `ErrRecordTimeout`) fail as fast as before. A handler goroutine that ends without
    returning (`runtime.Goexit`, for example `t.FailNow`) is a failure of that
    record too: `Run` returns an error and the partition's earlier settled
    records stay committed.
    Proof: `TestNoCommitPastFailedRecord`, `TestFailedDLQPublishDoesNotSettleSource`,
    `TestPermanentSkipsRetries`, `TestHandlerPanicIsAnError`,
    `TestHandlerReturnOwnsSettlement`, `TestHandlerGoexitStopsRun`,
-   `TestDLQProduceTimeoutStopsRun` (kfake only).
+   `TestDLQProduceTimeoutStopsRun`, `TestLostPartitionDeadLetterKeepsOthers`
+   (kfake only).
 4. **Commit.** Offsets are committed synchronously after each poll batch, at the
    highest contiguous settled offset per partition (offset plus one). Never past an
    unsettled record. A commit succeeds only when the broker confirms every
@@ -185,7 +189,9 @@ cluster, Apache Kafka and Redpanda.
    `TestPreviewMultiBrokerFetchStall`, `TestPreviewSwallowedDryRun`,
    `TestPreviewSwallowedMaxRows`, `TestPreviewUnsetCheckpointWarns`.
    A stop between the DLQ ack and the source commit writes the dead letter again
-   on redelivery.
+   on redelivery. A transient produce failure is retried with a fresh record
+   within the 30s deadline, so a produce the broker acked but whose ack never
+   reached `Run` can be written twice: the DLQ can hold the same record twice.
 8. **Publish.** `Publisher.Publish` returns nil only after the broker has
    acked every record with acks=all and idempotence enabled. The same durability
    guarantee applies to the DLQ produce under `Run` when using default
@@ -247,7 +253,12 @@ cluster, Apache Kafka and Redpanda.
     offset. On the batch paths the current batch finishes first and the
     settled prefixes are committed.
     Proof: `TestKeyFailureNoDLQStopsRun`, `TestKeyGoexitStopsRun`. Where the consumer
-    streams, the stop drains as in guarantee 18. A failure reported after its
+    streams, the stop drains as in guarantee 18. A partition lost while its dead
+    letter is buffered cuts that produce short — the record stays unsettled and
+    out of the DLQ — and the loss fails the dead letters buffered behind it too;
+    their produces are retried within the 30s deadline and land, and `Run` does
+    not stop. Proof: `TestLostPartitionDeadLetterKeepsOthers` (kfake only). A
+    failure reported after its
     handler was abandoned or its partition lost is logged and does not stop
     `Run`; the record is redelivered. Proof: `TestStreamingDLQFailureDrains`,
     `TestStreamingGoexitDrains`, `TestGoexitAfterAbandonDoesNotStopRun`,
@@ -310,7 +321,12 @@ balancer is cooperative (the default), `ClientOpts` sets none of
 options were not replayed from another `Run`'s client. Otherwise (an eager
 balancer, `kgo.ServerSideBalancer`, a callback of yours) the consumer keeps the
 batch behaviour of guarantees 4 to 6, `Run` logs why once, and guarantees 15 to
-18 do not apply. `Run` never replaces your callbacks. In that batch fallback, if you
+18 do not apply. `Run` never replaces your callbacks. Where the consumer
+streams, an outage does not stop it: a transient failure of a revoke's final
+commit is logged and left to the next owner (guarantee 16), and a transiently
+failing DLQ produce is retried within its 30s deadline, which can write a dead
+letter twice (guarantees 3 and 7). The batch fallback still stops on a commit
+failure. In that batch fallback, if you
 set no `OnPartitionsAssigned`, newly assigned partitions wait for the current
 batch. A custom balancer is trusted to report whether it is cooperative.
 A `kgo.MaxVersions` that caps `OffsetCommit` below v1 is no fallback: `Run`
@@ -361,8 +377,16 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     and commits the settled prefix if the member is unchanged. A record already
     started keeps its retries until the cancel. It returns within `DrainTimeout`
     plus 20s. No partition is polled meanwhile. A revoke commit the broker
-    refuses because ownership moved is logged; any other failure of it stops
-    `Run` with a `commit:` error. A lost partition (`OnPartitionsLost`, or a
+    refuses because ownership moved is logged. A failure of it that an outage
+    caused — a retriable code, no answer by the deadline, or a dropped
+    connection — is logged at `Warn` and does not stop `Run`: the revoked
+    partitions' records are handled again by the next owner, at most
+    `PartitionWindow` per partition, and the partitions the member keeps carry
+    on. Any other failure stops `Run` with a `commit:` error; each cause of a
+    multi-partition failure is judged on its own, so one fatal code stops `Run`
+    even when a neighbour's is transient. A closing `Run` returns every final
+    commit failure after its first processing error. A lost partition
+    (`OnPartitionsLost`, or a
     changed member id) is not committed, no record of it starts after the loss,
     and its late results are ignored, also when a revoke or a shutdown is already
     draining it, before its final commit is sent. If the derived `DrainTimeout` plus 10s
@@ -374,7 +398,9 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     `TestRevokeDrainKeepsRetrying`, `TestRevokeDrainBlocksPoll`,
     `TestChangedMemberRevokeCleansPart`, `TestUnknownMemberOwnedCallsLost`,
     `TestLossStopsLaneWhileCommitHeld`, `TestDrainTimeoutDerived`,
-    `TestRevokeCommitErrorStopsRun`, `TestLossReachesTakenEras`,
+    `TestRevokeCommitErrorStopsRun`, `TestRevokeCommitOutageKeepsRun`,
+    `TestRevokeCommitMixedStopsRun`, `TestRevokeCommitOutageWhileClosing`,
+    `TestLossReachesTakenEras`,
     `TestTakenReleasedAfterHandoff`,
     `TestBrokerLossDuringShutdown` (kfake only).
 
@@ -577,6 +603,20 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
   fail the record safely (idempotent produce), so on the batch paths `Run` waits
   until kgo fails it, for example when the connection drops. Streaming abandons
   it at the drain deadline (guarantees 16 and 18).
+- **kgo's record-level limits on a DLQ produce.** `ErrRecordRetries` and
+  `ErrRecordTimeout` are not retried: franz-go fails every record buffered for
+  a partition with the first one's error, so one record whose kgo retry or
+  deadline limit ran out can fail a neighbour's dead letter with the same
+  error, and that failure stops `Run` as any DLQ failure does. A retry does get
+  a fresh record, so `kgo.RecordRetries` bounds one produce, not the dead
+  letter: the retry loop can outlast it by up to the 30s deadline.
+- **A fatal reply to a revoke commit that arrives late.** The final commit
+  waits at most its deadline for the broker; a reply arriving after it, even a
+  fatal one, is not applied to that commit — `Run` has moved on — and only a
+  later commit sees the failure, and stops `Run` then.
+- **A dead letter written twice.** A transient produce failure is retried with
+  a fresh record within the 30s deadline, so a produce the broker acked but
+  whose ack never reached `Run` can land twice (guarantee 7).
 - **A drain timeout on shutdown for handlers that ignore `ctx`** (batch paths
   only; streaming has guarantee 18). `Run` waits
   for in-flight partition handlers to return (`wg.Wait`) before committing

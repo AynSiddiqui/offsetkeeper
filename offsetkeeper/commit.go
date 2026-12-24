@@ -206,7 +206,8 @@ wait:
 // verdict is what r says about c: nil only for an explicit code 0. A response
 // names its topics by id when the request did, else by name. A response may
 // repeat a partition, so any nonzero code among its results for the partition
-// is the verdict, even one after a code 0.
+// is the verdict, even one after a code 0; a fatal code among them wins over a
+// retriable or membership code, in either order.
 func verdict(c claim, r reply) error {
 	if r.err != nil {
 		return r.err
@@ -215,6 +216,7 @@ func verdict(c claim, r reply) error {
 		return errOffsetCommitV0
 	}
 	var found bool
+	var worst error
 	for _, t := range r.resp.Topics {
 		if t.TopicID != noID && t.TopicID != c.topicID || t.TopicID == noID && t.Topic != c.ev.Topic {
 			continue
@@ -222,8 +224,12 @@ func verdict(c claim, r reply) error {
 		for _, p := range t.Partitions {
 			if p.Partition == c.ev.Partition {
 				found = true
-				if e := kerr.ErrorForCode(p.ErrorCode); e != nil {
-					return e
+				e := kerr.ErrorForCode(p.ErrorCode)
+				if e == nil {
+					continue
+				}
+				if worst == nil || fatalCode(e) && !fatalCode(worst) {
+					worst = e
 				}
 			}
 		}
@@ -231,8 +237,13 @@ func verdict(c claim, r reply) error {
 	if !found {
 		return errNoResult
 	}
-	return nil
+	return worst
 }
+
+// fatalCode reports whether a broker code stops Run whatever else the response
+// says: not retriable, and not one saying ownership moved, which a retry or the
+// next owner mends.
+func fatalCode(e error) bool { return !transient(e, false) }
 
 // ownershipMoved reports whether the broker refused a commit because the group
 // has moved on: the records are handled again, nothing else is lost.
