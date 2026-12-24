@@ -42,9 +42,7 @@ cluster, Apache Kafka and Redpanda.
    deadline, on the batch path as on the streaming one; one that keeps failing
    is cut off after 30s and counts as failed. The exception is a first-read
    EOF: it is retried only once this Run has confirmed a commit, which only
-   streaming records ever do, so a batch dead letter that dies on a first-read
-   EOF fails as before. A fatal code, an unknown topic, an unproven first-read
-   EOF and kgo's own record retry or deadline limit (`ErrRecordRetries`,
+   streaming records ever do, so by default a batch dead letter that dies on a first-read EOF fails as before (`kgo.AlwaysRetryEOF` retries it). A fatal code, an unknown topic, an unproven first-read EOF (by default) and kgo's own record retry or deadline limit (`ErrRecordRetries`,
    `ErrRecordTimeout`) fail as fast as before. A handler goroutine that ends without
    returning (`runtime.Goexit`, for example `t.FailNow`) is a failure of that
    record too: `Run` returns an error and the partition's earlier settled
@@ -333,9 +331,7 @@ produce is retried within its 30s deadline, which can write a dead letter twice
 (guarantees 3 and 7). `Run` still stops on a dead letter failing for 30s
 (guarantee 3), on your `kgo.RecordRetries` and `kgo.RecordDeliveryTimeout`
 limits on a DLQ produce (`ErrRecordRetries` and `ErrRecordTimeout` are not
-retried, Not promised), on a first-read EOF before the first confirmed commit
-(guarantee 17), and on a broker name that does not resolve or a dial the system
-forbids (guarantee 17). The batch fallback still stops on a commit failure.
+retried, Not promised), by default on a first-read EOF before the first confirmed commit (`kgo.AlwaysRetryEOF` retries it), and when a commit or a dead letter meets a broker name that does not resolve or a dial the system forbids (guarantee 17). The batch fallback still stops on a commit failure.
 In that batch fallback, if you
 set no `OnPartitionsAssigned`, newly assigned partitions wait for the current
 batch. A custom balancer is trusted to report whether it is cooperative.
