@@ -43,7 +43,8 @@ type part struct {
 	prev    int64 // next, before the last poll that brought records; 0 until then
 	bytes   int   // key and value bytes of the window and the held
 	settled int   // done records in the window, for the commit at half of it
-	done    int   // their key and value bytes, for the commit at half the byte bound
+	head    int   // the leading settled run of the window, in records
+	headB   int   // and in key and value bytes, for the commit at half the byte bound
 
 	committed int64 // the offset the group committed for this era; 0 until its first commit
 
@@ -192,9 +193,10 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 			}
 		}
 		// A paused partition is not polled again, so held is at most one poll. The
-		// byte bound, on a ByPartition Run, keeps window x record size x partitions
-		// off the heap; a ByKey window counts records alone.
-		if !p.paused && (len(p.held) > 0 || len(p.window) >= w.path.window || w.cfg.Ordering == ByPartition && p.bytes >= windowBytes) {
+		// byte bound keeps window x record size x partitions off the heap; at
+		// PartitionWindowBytes 0 it bounds a ByPartition Run alone, a ByKey window
+		// counting records.
+		if !p.paused && (len(p.held) > 0 || len(p.window) >= w.path.window || w.path.bytes > 0 && p.bytes >= w.path.bytes) {
 			p.paused = true
 			w.cl.PauseFetchPartitions(map[string][]int32{tp.topic: {tp.partition}})
 			full = append(full, WindowFullEvent{Topic: tp.topic, Partition: tp.partition, Limit: w.path.window})
@@ -364,6 +366,21 @@ func (w *worker) dispatch(p *part, k laneKey, l *lane) {
 	}
 }
 
+// advance grows p's leading settled run over what has settled. mu is held.
+func (p *part) advance() {
+	for ; p.head < len(p.window) && p.window[p.head].done; p.head++ {
+		p.headB += len(p.window[p.head].rec.Key) + len(p.window[p.head].rec.Value)
+	}
+}
+
+// halfBytes is the settled bytes at the head that signal urgent; 0: no byte bound.
+func (w *worker) halfBytes() int {
+	if w.path.bytes == 0 {
+		return 0
+	}
+	return max(1, w.path.bytes/2)
+}
+
 // popCommitted drops the first k records of p, which a commit covered, moves
 // held records into the room, resumes the fetch once the held ones are gone
 // and at most half the window is in use, and signals urgent again for a
@@ -372,12 +389,15 @@ func (w *worker) popCommitted(p *part, k int) {
 	if w.parts[p.tp] != p {
 		return
 	}
-	for _, it := range p.window[:k] {
+	for i, it := range p.window[:k] {
 		p.bytes -= len(it.rec.Key) + len(it.rec.Value)
-		p.done -= len(it.rec.Key) + len(it.rec.Value)
+		if i < p.head {
+			p.headB -= len(it.rec.Key) + len(it.rec.Value)
+		}
 	}
 	p.window = slices.Delete(p.window, 0, k)
 	p.settled -= k
+	p.head = max(0, p.head-k)
 	n := min(len(p.held), w.path.window-len(p.window))
 	for _, it := range p.held[:n] {
 		w.enqueue(p, it)
@@ -385,7 +405,7 @@ func (w *worker) popCommitted(p *part, k int) {
 	if p.held = slices.Delete(p.held, 0, n); len(p.held) == 0 {
 		p.held = nil
 	}
-	if p.paused && p.held == nil && len(p.window) <= w.path.window/2 && (w.cfg.Ordering == ByKey || p.bytes <= windowBytes/2) {
+	if p.paused && p.held == nil && len(p.window) <= w.path.window/2 && (w.path.bytes == 0 || p.bytes <= w.path.bytes/2) {
 		p.paused = false
 		w.cl.ResumeFetchPartitions(map[string][]int32{p.tp.topic: {p.tp.partition}})
 	}
@@ -398,8 +418,9 @@ func (w *worker) popCommitted(p *part, k int) {
 	// committed until that head settles, and signalling for them would have
 	// the committer spin on the gap (the default ByKey with one slow key).
 	// With large records the window holds too few of them for the record count
-	// to cross at all.
-	if prefixLen(p.window) >= max(1, w.path.window/2) || w.cfg.Ordering == ByPartition && p.done >= windowBytes/2 {
+	// to cross at all. The byte bound counts the same leading run in bytes
+	// (p.headB), so both orderings take one path here.
+	if half := w.halfBytes(); p.head >= max(1, w.path.window/2) || half > 0 && p.headB >= half {
 		select {
 		case w.urgent <- struct{}{}:
 		default:
@@ -588,16 +609,16 @@ func (w *worker) runRecord(p *part, it *item) bool {
 	case o.err != nil:
 		w.failLocked(o.err)
 	case o.ok:
+		before := p.headB
 		it.done, it.settledAt, it.lastErr = true, own.settledAt, own.lastErr
 		// Once per crossing, so a failing commit is not hammered: the window is
 		// freed by commits, and the floor of an attempt in flight would otherwise
 		// cap a partition at about window/10 records per second.
-		n := len(it.rec.Key) + len(it.rec.Value)
 		p.settled++
-		p.done += n
+		p.advance()
 		// Half the byte bound counts too: a partition paused on bytes holds fewer
 		// than half a window of records and would wait out the floor each time.
-		if p.settled == max(1, w.path.window/2) || w.cfg.Ordering == ByPartition && p.done >= windowBytes/2 && p.done-n < windowBytes/2 {
+		if half := w.halfBytes(); p.settled == max(1, w.path.window/2) || half > 0 && before < half && p.headB >= half {
 			select {
 			case w.urgent <- struct{}{}:
 			default:

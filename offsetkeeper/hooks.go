@@ -38,7 +38,7 @@ type Hooks struct {
 	// is a failure, and the late reply fires nothing.
 	OnCommit func(CommitEvent)
 	// OnWindowFull fires when a partition's fetch is paused because its
-	// PartitionWindow is full (streaming only).
+	// PartitionWindow is full or its byte bound is reached (streaming only).
 	OnWindowFull func(WindowFullEvent)
 	// OnDrain fires once per topic after a revoke, loss or shutdown has drained
 	// partitions of it (streaming only).
@@ -51,7 +51,9 @@ type WindowFullEvent struct {
 	Topic string
 	// Partition is the paused partition.
 	Partition int32
-	// Limit is the Config.PartitionWindow in effect.
+	// Limit is the Config.PartitionWindow in effect. A pause can also come
+	// from the byte bound (Config.PartitionWindowBytes); Limit does not show
+	// which of the two paused the fetch.
 	Limit int
 }
 
@@ -93,7 +95,7 @@ type SettleEvent struct {
 	Topic        string
 	Partition    int32
 	Offset       int64
-	Attempts     int           // counted handler attempts made; a try held against an Unavailable error is not counted (guarantee 3)
+	Attempts     int           // counted handler attempts made; where the consumer streams, a try held against an Unavailable error is not counted (guarantee 3); on the batch paths it counts as an ordinary attempt
 	DeadLettered bool          // settled by a DLQ ack, not by the handler
 	LastErr      error         // the error of the last failed attempt; nil if the first attempt succeeded
 	QueueWait    time.Duration // poll returned -> first attempt started (lane queue and MaxConcurrency wait)

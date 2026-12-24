@@ -22,15 +22,17 @@
 //
 // ByKey streams (see [ByKey] for when it cannot): there is no batch to wait
 // for. Run keeps polling, a held record blocks only its own partition or key,
-// each partition holds at most Config.PartitionWindow records (1000 by default
-// with ByKey) that are not yet confirmed committed, and settled prefixes are
+// each partition admits at most Config.PartitionWindow records (1000 by default
+// with ByKey) that are not yet confirmed committed (one more poll can be held
+// back beyond them), and settled prefixes are
 // committed while records are handled. A revoke or a shutdown drains for at
 // most Config.DrainTimeout (0 derives RebalanceTimeout minus 20s, at least 1s).
 // Config.Hooks observes settlements, retries, commits, full windows and drains.
 //
 // ByPartition streams only when Config.PartitionWindow is set, which makes the
 // one record per partition a streaming lane; 0 keeps the batch path, with no
-// handler cap and Config.MaxConcurrency and Config.DrainTimeout rejected.
+// handler cap and Config.MaxConcurrency, Config.DrainTimeout and
+// Config.PartitionWindowBytes rejected.
 //
 // With an eager or server-side balancer, a partition callback of your own, or
 // options replayed from another Run's client, the consumer keeps the batch
