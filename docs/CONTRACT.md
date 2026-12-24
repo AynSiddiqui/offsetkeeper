@@ -39,7 +39,7 @@ cluster, Apache Kafka and Redpanda.
    error naming topic, partition and offset, and commits nothing at or past it.
    A DLQ produce that fails transiently (a retriable broker code, a connection
    error, a cancellation) is retried with a fresh record within the 30s
-   deadline, on the batch path as on the streaming one; one the broker keeps refusing is cut off after 30s and counts as failed. One franz-go cannot fail safely, for example while the broker cannot be reached, is waited for past 30s (Not promised). The exception is a first-read
+   deadline, on the batch path as on the streaming one; The 30s deadline cancels the produce context, and franz-go can continue retrying while it cannot safely fail the record, so it counts as failed only once franz-go fails it (Not promised). The exception is a first-read
    EOF: by default it is retried only once this Run has confirmed a commit, which only streaming records ever do, so a batch dead letter that dies on one fails as before. With `kgo.AlwaysRetryEOF` it is retried on either path, confirmed commit or not. A fatal code, an unknown topic, an unproven first-read EOF (by default) and kgo's own record retry or deadline limit (`ErrRecordRetries`,
    `ErrRecordTimeout`) fail as fast as before. A handler goroutine that ends without
    returning (`runtime.Goexit`, for example `t.FailNow`) is a failure of that
@@ -326,9 +326,9 @@ streams, an outage does not stop it: a transient failure of a revoke's final
 commit is logged and left to the next owner (guarantee 16), a background commit
 that fails transiently is retried (guarantee 17), and a transiently failing DLQ
 produce is retried within its 30s deadline, which can write a dead letter twice
-(guarantees 3 and 7). `Run` still stops on a dead letter the broker keeps refusing for 30s (guarantee 3), on your `kgo.RecordRetries` and `kgo.RecordDeliveryTimeout`
+(guarantees 3 and 7). `Run` still stops on a dead letter franz-go fails after the 30s deadline (guarantee 3), on your `kgo.RecordRetries` and `kgo.RecordDeliveryTimeout`
 limits on a DLQ produce (`ErrRecordRetries` and `ErrRecordTimeout` are not
-retried, Not promised), by default on a first-read EOF before the first confirmed commit (`kgo.AlwaysRetryEOF` retries it), and when a commit meets a broker name that does not resolve or a dial the system forbids (guarantee 17). A dead letter whose broker cannot be reached or resolved may not stop `Run` at all: it can wait well past 30s with its record unsettled (Not promised). The batch fallback still stops on a commit failure.
+retried, Not promised), by default on a first-read EOF before the first confirmed commit (`kgo.AlwaysRetryEOF` retries it), and when a commit meets a broker name that does not resolve or a dial the system forbids (guarantee 17). The 30s deadline cancels the produce context, and franz-go can continue retrying while it cannot safely fail the record, for example while the broker cannot be reached or resolved: `Run` can then wait well past 30s with the record unsettled, without stopping (Not promised). The batch fallback still stops on a commit failure.
 In that batch fallback, if you
 set no `OnPartitionsAssigned`, newly assigned partitions wait for the current
 batch. A custom balancer is trusted to report whether it is cooperative.
@@ -611,21 +611,20 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
   each) and must fit in that batch time budget. For example `MaxAttempts=5,
   Backoff=10s` waits 10+20+30+30 = 90s for one failing record; if a rebalance
   begins early in that window, the member is evicted.
-- **A bounded wait on a DLQ produce the broker never answers, or cannot be sent.** The 30s DLQ
-  timeout turns a produce that fails with a broker error into a `Run` error.
+- **A bounded wait on a DLQ produce the broker never answers, or cannot be sent.** The 30s deadline cancels the produce context, and franz-go can continue retrying while it cannot safely fail the record; a produce it does fail becomes a `Run` error.
   If the request was already sent and no response ever arrives, kgo cannot
   fail the record safely (idempotent produce), so on the batch paths `Run` waits
   until kgo fails it, for example when the connection drops. Streaming abandons
   it at the drain deadline (guarantees 16 and 18).
   Likewise, while the DLQ broker cannot be reached or its name resolved, kgo
-  may not fail the produce, and `Run` waits past the 30s.
+  may not fail the produce, and `Run` waits past the 30s; a broker that keeps refusing the write can do the same.
 - **kgo's record-level limits on a DLQ produce.** `ErrRecordRetries` and
   `ErrRecordTimeout` are not retried: franz-go fails every record buffered for
   a partition with the first one's error, so one record whose kgo retry or
   deadline limit ran out can fail a neighbour's dead letter with the same
   error, and that failure stops `Run` as any DLQ failure does. A retry does get
   a fresh record, so `kgo.RecordRetries` bounds one produce, not the dead
-  letter: the retry loop can outlast it by up to the 30s deadline.
+  letter: the retry loop can outlast it by up to the 30s deadline, or longer while franz-go cannot safely fail the record.
 - **A fatal reply to a revoke commit that arrives late.** The final commit
   waits at most its deadline for the broker; a reply arriving after it, even a
   fatal one, is not applied to that commit — `Run` has moved on — and only a

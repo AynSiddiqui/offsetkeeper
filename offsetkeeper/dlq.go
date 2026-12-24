@@ -12,8 +12,9 @@ import (
 	"github.com/AynSiddiqui/offsetkeeper/internal/dlq"
 )
 
-// dlqTimeout bounds one DLQ produce. kgo retries a retriable produce error (for
-// example NOT_ENOUGH_REPLICAS) forever, which would hold the poll gate past the
+// dlqTimeout cancels the context of one dead letter's produce; kgo fails the
+// record, and Run sees the error, only once that is safe, which can be later.
+// Without it kgo retries a retriable produce error (for example NOT_ENOUGH_REPLICAS) forever, which would hold the poll gate past the
 // rebalance timeout with nothing returned. A var only so tests can shorten it.
 var dlqTimeout = 30 * time.Second
 
