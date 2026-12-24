@@ -12,7 +12,7 @@ import (
 )
 
 // Config.PartitionWindowBytes: a per-partition bound on the keys and values a
-// streaming Run holds. 0 leaves v0.6.0 and before exactly (a streaming
+// streaming Run holds. 0 keeps the default (a streaming
 // ByPartition pauses at 4 MiB, ByKey is unbounded by bytes); above 0 it
 // replaces that bound for both orderings.
 
@@ -229,8 +229,8 @@ func TestWindowBytesBatchFallbackIgnored(t *testing.T) {
 	}
 }
 
-// 0 leaves the bounds of v0.6.0 and before: ByKey is not bounded by bytes at
-// all (not a ByKey default), and a streaming ByPartition keeps 4 MiB.
+// 0 keeps the default: ByKey is not bounded by bytes at
+// all (not a ByKey default), and a streaming ByPartition pauses at 4 MiB.
 func TestWindowBytesZeroUnchanged(t *testing.T) {
 	w := engine(t, nil, func(c *Config) { c.Ordering, c.PartitionWindow = ByKey, 1000 })
 	assign(w, 0)

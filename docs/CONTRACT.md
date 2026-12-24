@@ -245,7 +245,7 @@ cluster, Apache Kafka and Redpanda.
     an outage or dead-lettering blocks only its own lane. The commit never passes
     its unsettled record, and
     its lane continues after the DLQ ack. Other keys of the partition go on while
-    its window has room (guarantee 15) and a handler slot is free (guarantee 10):
+    its window has room and its byte bound has not paused the fetch (guarantee 15) and a handler slot is free (guarantee 10):
     a stalled key holds its window entries and, with a window or `MaxConcurrency`
     of one, can keep another key from starting. With `ByKey` each held key probes
     on its own, and a handler whose outage timeout is slow uses up
@@ -366,8 +366,8 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     paused too; `Config.PartitionWindowBytes` replaces that bound for both
     orderings (0 leaves it: streaming `ByPartition` 4 MiB, `ByKey` not bounded
     by bytes): the bound pauses the fetch once this much is held, one poll can
-    overshoot it and one huge record too, and the fetch resumes
-    it at half; a `ByKey` partition without it is paused by its window alone,
+    overshoot it and one huge record too, and the fetch resumes once at most
+    half the bound is held; a `ByKey` partition without it is paused by its window alone,
     so its window counts records, not bytes. A full
     partition's fetch is paused; it resumes once the records held beyond the
     window have entered it, at most half of it is in use and, for a partition

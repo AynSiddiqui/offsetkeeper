@@ -116,8 +116,8 @@ type Config struct {
 	// MaxAttempts is the total attempts per record; 0 means 3; 1 means no retries.
 	// Where the consumer streams, a retrying record holds back only its own key
 	// or partition and that partition's commit; other lanes go on while the
-	// partition's PartitionWindow
-	// has room and a MaxConcurrency slot is free. Tries held against an
+	// partition's PartitionWindow has room, its byte bound has not paused the
+	// fetch, and a MaxConcurrency slot is free. Tries held against an
 	// Unavailable error are not counted (guarantee 3). On the batch paths retries run
 	// inside the poll batch: a batch is up to 500
 	// records per poll, handled in order per partition, and the worst-case time of
@@ -197,9 +197,8 @@ type Config struct {
 	// fetch once this much is held and resumes it once at most half the bound
 	// is held, with a settled half at the head committed at once. One poll can
 	// overshoot the bound, and one huge record too: the bound pauses the fetch,
-	// it never strands a record. 0 leaves the bound of v0.6.0 and before: a
-	// streaming ByPartition still pauses at
-	// 4 MiB, and a ByKey Run is still not bounded by bytes (this is not a
+	// it never strands a record. 0 keeps the default: a streaming ByPartition
+	// pauses at 4 MiB, and a ByKey Run is not bounded by bytes (this is not a
 	// ByKey default). Negative is rejected. A nonzero value with a batch
 	// ByPartition Run (PartitionWindow 0) is rejected like MaxConcurrency; on
 	// the batch fallback it is ignored, named in the same log as
