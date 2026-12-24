@@ -81,8 +81,9 @@ const (
 // Handler processes one record. Its return value is the only settlement:
 // nil = done; error = retry, then DLQ (or stop). Wrap with Permanent to skip retries,
 // or with Unavailable to hold the record against an outage of something you need:
-// where the consumer streams it is repeated, uncounted and never dead-lettered,
-// until it works, the run is cancelled or its era ends; on the batch paths it
+// where the consumer streams it is repeated, those tries uncounted and never
+	// dead-lettering it, until it works, returns an ordinary error (which uses the
+	// remaining retry budget), the run is cancelled or its era ends; on the batch paths it
 // counts as an ordinary attempt. See [Unavailable].
 //
 // r is a copy made for this attempt: the handler may change or re-publish its

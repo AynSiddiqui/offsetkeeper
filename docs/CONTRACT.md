@@ -400,8 +400,7 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     ends at once with the era instead, in its backoff wait or its slot wait,
     with or without a semaphore: it is not counted, retried or dead-lettered, and
     a resumed held try runs on a context cancelled with the era, so a
-    cooperative handler stops too. A held try that succeeds after the era ended
-    still settles while the member owns the partition, and is committed.
+    cooperative handler stops too. A held try that succeeds during the revoke can still settle while the era accepts results; the final commit includes it only if it is in the contiguous settled prefix.
     It returns within `DrainTimeout`
     plus 20s. No partition is polled meanwhile. A revoke commit the broker
     refuses because ownership moved is logged. A failure of it that an outage
@@ -517,8 +516,7 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     partitions drain together under one `DrainTimeout`; handlers and dead-letter
     produces still running then are abandoned. A record held against an outage
     ends at once with its era: `Run` does not fail because a record is held; it
-    returns nil if shutdown succeeds, with nothing committed past it and the
-    DLQ empty. No background commit starts after
+    returns nil if shutdown succeeds, with nothing committed past it and no dead letter for it. No background commit starts after
     the stop, and all final commits share one deadline (`DrainTimeout` plus 20s).
     The settled prefixes are committed and the group is left, best effort: a
     dynamic member sends `LeaveGroup`; a static member (`kgo.InstanceID`) skips it
