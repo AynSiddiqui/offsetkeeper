@@ -254,8 +254,9 @@ cluster, Apache Kafka and Redpanda.
     settled prefixes are committed.
     Proof: `TestKeyFailureNoDLQStopsRun`, `TestKeyGoexitStopsRun`. Where the consumer
     streams, the stop drains as in guarantee 18. Partition loss cancels the produce context of its dead letter: the record stays unsettled, the dead letter may still land, and a cancellation franz-go acts on fails the dead letters buffered behind it too;
-    their produces are retried within the 30s deadline and land, and `Run` does
-    not stop. Proof: `TestLostPartitionDeadLetterKeepsOthers` (kfake only). A
+    those are retried within their remaining deadlines and can
+    still fail like any dead letter; the neighbour's cancellation alone does not
+    stop `Run`. Proof: `TestLostPartitionDeadLetterKeepsOthers` (kfake only). A
     failure reported after its
     handler was abandoned or its partition lost is logged and does not stop
     `Run`; the record is redelivered. Proof: `TestStreamingDLQFailureDrains`,
@@ -619,8 +620,8 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
 - **kgo's record-level limits on a DLQ produce.** `ErrRecordRetries` and
   `ErrRecordTimeout` are not retried: franz-go fails every record buffered for
   a partition with the first one's error, so one record whose kgo retry or
-  deadline limit ran out can fail a neighbour's dead letter with the same
-  error, and that failure stops `Run` as any DLQ failure does. A retry does get
+  deadline limit ran out can, when franz-go can safely fail the record, fail a
+  neighbour's dead letter with the same error, and that failure stops `Run` as any DLQ failure does. A retry does get
   a fresh record, so `kgo.RecordRetries` bounds one produce, not the dead
   letter: the retry loop can outlast it by up to the 30s deadline, or longer while franz-go cannot safely fail the record.
 - **A fatal reply to a revoke commit that arrives late.** The final commit
