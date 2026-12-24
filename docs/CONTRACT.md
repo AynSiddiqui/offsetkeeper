@@ -39,8 +39,7 @@ cluster, Apache Kafka and Redpanda.
    error naming topic, partition and offset, and commits nothing at or past it.
    A DLQ produce that fails transiently (a retriable broker code, a connection
    error, a cancellation) is retried with a fresh record within the 30s
-   deadline, on the batch path as on the streaming one; one that keeps failing
-   is cut off after 30s and counts as failed. The exception is a first-read
+   deadline, on the batch path as on the streaming one; one the broker keeps refusing is cut off after 30s and counts as failed. One franz-go cannot fail safely, for example while the broker cannot be reached, is waited for past 30s (Not promised). The exception is a first-read
    EOF: by default it is retried only once this Run has confirmed a commit, which only streaming records ever do, so a batch dead letter that dies on one fails as before. With `kgo.AlwaysRetryEOF` it is retried on either path, confirmed commit or not. A fatal code, an unknown topic, an unproven first-read EOF (by default) and kgo's own record retry or deadline limit (`ErrRecordRetries`,
    `ErrRecordTimeout`) fail as fast as before. A handler goroutine that ends without
    returning (`runtime.Goexit`, for example `t.FailNow`) is a failure of that
@@ -327,10 +326,9 @@ streams, an outage does not stop it: a transient failure of a revoke's final
 commit is logged and left to the next owner (guarantee 16), a background commit
 that fails transiently is retried (guarantee 17), and a transiently failing DLQ
 produce is retried within its 30s deadline, which can write a dead letter twice
-(guarantees 3 and 7). `Run` still stops on a dead letter failing for 30s
-(guarantee 3), on your `kgo.RecordRetries` and `kgo.RecordDeliveryTimeout`
+(guarantees 3 and 7). `Run` still stops on a dead letter the broker keeps refusing for 30s (guarantee 3), on your `kgo.RecordRetries` and `kgo.RecordDeliveryTimeout`
 limits on a DLQ produce (`ErrRecordRetries` and `ErrRecordTimeout` are not
-retried, Not promised), by default on a first-read EOF before the first confirmed commit (`kgo.AlwaysRetryEOF` retries it), and when a commit or a dead letter meets a broker name that does not resolve or a dial the system forbids (guarantee 17). The batch fallback still stops on a commit failure.
+retried, Not promised), by default on a first-read EOF before the first confirmed commit (`kgo.AlwaysRetryEOF` retries it), and when a commit meets a broker name that does not resolve or a dial the system forbids (guarantee 17). A dead letter whose broker cannot be reached or resolved may not stop `Run` at all: it can wait well past 30s with its record unsettled (Not promised). The batch fallback still stops on a commit failure.
 In that batch fallback, if you
 set no `OnPartitionsAssigned`, newly assigned partitions wait for the current
 batch. A custom balancer is trusted to report whether it is cooperative.
@@ -613,12 +611,14 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
   each) and must fit in that batch time budget. For example `MaxAttempts=5,
   Backoff=10s` waits 10+20+30+30 = 90s for one failing record; if a rebalance
   begins early in that window, the member is evicted.
-- **A bounded wait on a DLQ produce the broker never answers.** The 30s DLQ
+- **A bounded wait on a DLQ produce the broker never answers, or cannot be sent.** The 30s DLQ
   timeout turns a produce that fails with a broker error into a `Run` error.
   If the request was already sent and no response ever arrives, kgo cannot
   fail the record safely (idempotent produce), so on the batch paths `Run` waits
   until kgo fails it, for example when the connection drops. Streaming abandons
   it at the drain deadline (guarantees 16 and 18).
+  Likewise, while the DLQ broker cannot be reached or its name resolved, kgo
+  may not fail the produce, and `Run` waits past the 30s.
 - **kgo's record-level limits on a DLQ produce.** `ErrRecordRetries` and
   `ErrRecordTimeout` are not retried: franz-go fails every record buffered for
   a partition with the first one's error, so one record whose kgo retry or
