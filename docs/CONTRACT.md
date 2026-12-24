@@ -253,9 +253,7 @@ cluster, Apache Kafka and Redpanda.
     offset. On the batch paths the current batch finishes first and the
     settled prefixes are committed.
     Proof: `TestKeyFailureNoDLQStopsRun`, `TestKeyGoexitStopsRun`. Where the consumer
-    streams, the stop drains as in guarantee 18. A partition lost while its dead
-    letter is buffered cuts that produce short — the record stays unsettled and
-    out of the DLQ — and the loss fails the dead letters buffered behind it too;
+    streams, the stop drains as in guarantee 18. Partition loss cancels the produce context of its dead letter: the record stays unsettled, the dead letter may still land, and a cancellation franz-go acts on fails the dead letters buffered behind it too;
     their produces are retried within the 30s deadline and land, and `Run` does
     not stop. Proof: `TestLostPartitionDeadLetterKeepsOthers` (kfake only). A
     failure reported after its

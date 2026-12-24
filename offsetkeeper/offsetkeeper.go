@@ -147,9 +147,9 @@ type Config struct {
 	// kgo.NoAck(), and kgo.DisableIdempotentWrite, weaken the DLQ produce and void
 	// the guarantee that a dead letter is durable before its source is committed.
 	// The DLQ produce retries a transient failure with a fresh record within its
-	// 30s deadline, so kgo.RecordRetries and kgo.RecordDeliveryTimeout bound one produce,
-	// not the dead letter: the retry loop can outlast them by up to 30s, or longer
-	// while franz-go cannot safely fail the record.
+	// 30s deadline, so kgo.RecordRetries and kgo.RecordDeliveryTimeout limit one
+	// produce, not the dead letter. Franz-go enforces them, and the deadline, only
+	// when it can safely fail the record.
 	// Records above ~1 MB need kgo.ProducerBatchMaxBytes in ClientOpts for the
 	// DLQ write, as franz-go defaults to ~1 MB producer batches.
 	ClientOpts []kgo.Opt
