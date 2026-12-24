@@ -326,12 +326,16 @@ options were not replayed from another `Run`'s client. Otherwise (an eager
 balancer, `kgo.ServerSideBalancer`, a callback of yours) the consumer keeps the
 batch behaviour of guarantees 4 to 6, `Run` logs why once, and guarantees 15 to
 18 do not apply. `Run` never replaces your callbacks. Where the consumer
-streams, an outage does not stop it, with two exceptions — a dead letter failing
-for 30s (guarantee 3) and a first-read EOF before the first confirmed commit
-(guarantee 17): a transient failure of a revoke's final commit is logged and
-left to the next owner (guarantee 16), and a transiently failing DLQ produce is
-retried within its 30s deadline, which can write a dead letter twice
-(guarantees 3 and 7). The batch fallback still stops on a commit failure.
+streams, an outage does not stop it: a transient failure of a revoke's final
+commit is logged and left to the next owner (guarantee 16), a background commit
+that fails transiently is retried (guarantee 17), and a transiently failing DLQ
+produce is retried within its 30s deadline, which can write a dead letter twice
+(guarantees 3 and 7). `Run` still stops on a dead letter failing for 30s
+(guarantee 3), on your `kgo.RecordRetries` and `kgo.RecordDeliveryTimeout`
+limits on a DLQ produce (`ErrRecordRetries` and `ErrRecordTimeout` are not
+retried, Not promised), on a first-read EOF before the first confirmed commit
+(guarantee 17), and on a broker name that does not resolve or a dial the system
+forbids (guarantee 17). The batch fallback still stops on a commit failure.
 In that batch fallback, if you
 set no `OnPartitionsAssigned`, newly assigned partitions wait for the current
 batch. A custom balancer is trusted to report whether it is cooperative.
@@ -389,10 +393,14 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     partitions' records are left to the next owner — at most `PartitionWindow`
     per partition run again, though a next owner that starts at the log end with
     nothing committed skips them (Not promised) — and the partitions the member
-    keeps carry on. Any other failure stops `Run` with a `commit:` error; each
-    cause of a multi-partition failure is judged on its own, so one fatal code
-    stops `Run` even when a neighbour's is transient. A closing `Run` returns every final
-    commit failure after its first processing error. A lost partition
+    keeps carry on — unless the revoke's final commit timed out locally: it
+    still holds the commit gate until the parked request returns, so the kept
+    partitions cannot commit meanwhile, and a full window stops their fetching.
+    Any other failure stops `Run` with a `commit:` error; each cause of a
+    multi-partition failure is judged on its own, so one fatal code stops `Run`
+    even when a neighbour's is transient. A closing `Run` returns every final
+    commit failure after its first processing error, except a refusal because
+    ownership moved, which is only logged. A lost partition
     (`OnPartitionsLost`, or a
     changed member id) is not committed, no record of it starts after the loss,
     and its late results are ignored, also when a revoke or a shutdown is already

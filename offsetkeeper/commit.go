@@ -206,8 +206,9 @@ wait:
 // verdict is what r says about c: nil only for an explicit code 0. A response
 // names its topics by id when the request did, else by name. A response may
 // repeat a partition, so any nonzero code among its results for the partition
-// is the verdict, even one after a code 0; a fatal code among them wins over a
-// retriable or membership code, in either order.
+// is the verdict, even one after a code 0; a fatal code among them wins over
+// any other error, and any other error wins over a membership code, in either
+// order.
 func verdict(c claim, r reply) error {
 	if r.err != nil {
 		return r.err
@@ -228,7 +229,7 @@ func verdict(c claim, r reply) error {
 				if e == nil {
 					continue
 				}
-				if worst == nil || fatalCode(e) && !fatalCode(worst) {
+				if worst == nil || verdictRank(e) > verdictRank(worst) {
 					worst = e
 				}
 			}
@@ -245,8 +246,23 @@ func verdict(c claim, r reply) error {
 // next owner mends.
 func fatalCode(e error) bool { return !transient(e, false) }
 
+// verdictRank orders repeated results for one partition for the verdict: a
+// fatal code first, then any other error, then a membership code, which a
+// retry or the next owner mends.
+func verdictRank(e error) int {
+	switch {
+	case fatalCode(e):
+		return 2
+	case ownershipMoved(e):
+		return 0
+	default:
+		return 1
+	}
+}
+
 // ownershipMoved reports whether the broker refused a commit because the group
-// has moved on: the records are handled again, nothing else is lost.
+// has moved on: the records are left to the next owner, which may skip them
+// with no checkpoint and a log-end reset; nothing else is lost.
 func ownershipMoved(err error) bool {
 	return errors.Is(err, kerr.IllegalGeneration) || errors.Is(err, kerr.UnknownMemberID) ||
 		errors.Is(err, kerr.FencedInstanceID) || errors.Is(err, kerr.RebalanceInProgress)
@@ -418,8 +434,10 @@ func (w *worker) beginClose() time.Time {
 
 // commitFinal commits the settled prefixes of parts for a revoke or a shutdown,
 // whether or not a background request is still outstanding, drops their later
-// results and releases their records before it waits. A refusal because ownership moved is only logged: the records
-// are handled again. It returns any other failure.
+// results and releases their records before it waits. A refusal because
+// ownership moved is only logged: the records are left to the next owner, which
+// may skip them with no checkpoint and a log-end reset. It returns any other
+// failure.
 func (w *worker) commitFinal(parts []*part) error {
 	w.commitMu.Lock()
 	w.mu.Lock()
@@ -453,7 +471,7 @@ func (w *worker) commitFinal(parts []*part) error {
 	if !ok || late {
 		w.commitMu.Unlock()
 		if !ok {
-			w.cfg.Logger.Warn("offsetkeeper: final commit not sent, the group membership moved; records will be handled again", "partitions", len(cs))
+			w.cfg.Logger.Warn("offsetkeeper: final commit not sent, the group membership moved; records are left to the next owner, which may skip them with no checkpoint and a log-end reset", "partitions", len(cs))
 			return nil
 		}
 		return errors.New("offsetkeeper: commit: no time left before the shutdown deadline")
@@ -465,7 +483,7 @@ func (w *worker) commitFinal(parts []*part) error {
 		switch err := c.ev.Err; {
 		case err == nil:
 		case ownershipMoved(err):
-			w.cfg.Logger.Warn("offsetkeeper: final commit refused, ownership moved; records will be handled again",
+			w.cfg.Logger.Warn("offsetkeeper: final commit refused, ownership moved; records are left to the next owner, which may skip them with no checkpoint and a log-end reset",
 				"topic", c.ev.Topic, "partition", c.ev.Partition, "offset", c.ev.Offset, "err", err)
 		default:
 			errs = append(errs, commitError(c))
