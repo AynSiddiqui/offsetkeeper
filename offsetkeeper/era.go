@@ -647,7 +647,7 @@ func (w *worker) settleChild(p *part, own *item, res chan<- outcome) {
 		}
 	}()
 	o.attempts, o.dead, o.ok, o.err = w.resolve(p.ctx, own)
-	if !o.ok && o.err == nil && !isCancel(own.lastErr) {
+	if !o.ok && o.err == nil && !isCancel(own.lastErr) && !isUnavailable(own.lastErr) {
 		o.late = own.lastErr
 	}
 	own.settledAt = time.Now()
