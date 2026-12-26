@@ -19,7 +19,9 @@ var errProgressInUse = errors.New("offsetkeeper: Config.Progress is in use by an
 // (in its lane's queue, not popped), handling (an attempt is running or waiting
 // for a handler slot), backoff (a counted retry waits, the OnRetry hook included),
 // unavailable (held against an [Unavailable] error), dead-letter (inside its
-// dead-letter produce) or stopped (its lane stopped on an error).
+// dead-letter produce) or stopped (its lane stopped: on an error, or because its
+// era ended — the Run was cancelled, or the partition was revoked or lost — and
+// the record waits to be delivered again).
 const (
 	StateIdle          = "idle"
 	StateQueued        = "queued"
@@ -48,9 +50,11 @@ const (
 // covers only the partitions the Run currently owns: a revoked, lost or drained
 // partition leaves the snapshot at once, and the final commits of a revoke or a
 // shutdown are not shown, so an empty snapshot does not mean the Run finished.
-// One Progress serves one running Run: a Run whose Progress is in use returns an
-// error before it creates a client, and the claim is dropped on every way out of
-// Run. The batch path neither claims nor fills it; its Snapshot stays empty.
+// One Progress serves one running Run: a Run claims it before it creates its
+// client, so a Run whose Progress is in use returns an error without creating
+// one, and the claim is dropped on every way out of Run. A batch Run holds the
+// claim only while its client is created, then releases it, and the batch path
+// never fills the Progress: its Snapshot stays empty.
 // The zero value is an unused Progress, ready for use, and a nil receiver is
 // safe: both return nil from Snapshot. Do not copy a Progress once it is in
 // use: it holds a mutex and a worker pointer. It is safe for concurrent use.
@@ -181,13 +185,6 @@ func phaseState(cell *uint32) string {
 	default:
 		return StateQueued
 	}
-}
-
-// inUse reports whether a Run holds p.
-func (p *Progress) inUse() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.w != nil
 }
 
 // claim binds w to p, or returns errProgressInUse when another Run holds it.

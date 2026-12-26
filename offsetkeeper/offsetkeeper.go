@@ -222,14 +222,14 @@ type Config struct {
 	Hooks Hooks
 	// Progress optionally reports what blocks each streaming partition's commit:
 	// give it here and call [Progress.Snapshot] from any goroutine, including
-	// hooks. It is streaming-only: the batch path neither claims nor fills it, so
-	// its Snapshot stays empty (no validation error). One Progress serves one
-	// running Run: a Run whose Progress is in use returns an error before it
-	// creates a client, and the claim is dropped on every way out of Run; two
-	// Runs started at once race, and the loser returns the same error once its
-	// client is created. The zero value and a nil receiver are ready: Snapshot
-	// returns nil while no streaming Run fills it. Do not copy a Progress once it
-	// is in use.
+	// hooks. One Progress serves one running Run: a Run claims it before it
+	// creates its client, so a Run whose Progress is in use returns an error
+	// without creating one, and the claim is dropped on every way out of Run. A
+	// batch Run holds the claim only while its client is created, then releases
+	// it: the batch path never fills the Progress, so its Snapshot stays empty
+	// (no validation error). The zero value and a nil receiver are ready:
+	// Snapshot returns nil while no streaming Run fills it. Do not copy a
+	// Progress once it is in use.
 	Progress *Progress
 }
 
@@ -490,9 +490,13 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	w := newWorker(cfg, nil)
-	if cfg.Progress != nil && cfg.Progress.inUse() {
-		// Before the client: a Run must not create one to fail on the claim.
-		return errProgressInUse
+	if cfg.Progress != nil {
+		// Claim before the client: the loser of the race returns the error
+		// without creating a client or joining the group.
+		if err := cfg.Progress.claim(w); err != nil {
+			return err
+		}
+		defer cfg.Progress.release(w) // every way out of Run drops the pointer
 	}
 	// Before the client: kgo can call onAssigned inside NewClient.
 	w.startStream(ctx)
@@ -501,13 +505,10 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("offsetkeeper: create client: %w", err)
 	}
-	if w.path.on && cfg.Progress != nil {
-		// A streaming Run claims its Progress now, once the path is known: a Run
-		// on the batch path, which never fills it, keeps no claim.
-		if err := cfg.Progress.claim(w); err != nil {
-			return err // the defer below closes the client
-		}
-		defer cfg.Progress.release(w) // every way out of Run drops the pointer
+	if !w.path.on && cfg.Progress != nil {
+		// A batch Run never fills the Progress: it keeps the claim only while its
+		// client is created, and the deferred release then finds nothing to drop.
+		cfg.Progress.release(w)
 	}
 	defer func() {
 		// Close alone hangs if the last poll did not AllowRebalance (error exit).

@@ -269,9 +269,10 @@ func one(xs []offsetkeeper.PartitionProgress, topic string, partition int32) *of
 }
 
 // TestProgressNilAndUnbound proves Progress is safe while unused: a nil receiver
-// and the zero value return nil from Snapshot, and a Run on the batch path
-// neither claims nor fills it, so its Snapshot stays empty while the Run is
-// going; the batch fallback of a streaming-eligible Run does the same.
+// and the zero value return nil from Snapshot, and a Run on the batch path holds
+// the claim only while its client is created and never fills it, so its Snapshot
+// stays empty while the Run is going; the batch fallback of a streaming-eligible
+// Run does the same.
 func TestProgressNilAndUnbound(t *testing.T) {
 	var nilP *offsetkeeper.Progress
 	if got := nilP.Snapshot(); got != nil {
@@ -433,13 +434,23 @@ func TestProgressStates(t *testing.T) {
 		release := make(chan struct{})
 		var releaseOnce sync.Once
 		t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
-		cfg := e.Cfg(func(_ context.Context, r *kgo.Record) error {
+		// a-0's settling, which the first b-1 failure waits for: the OnRetry
+		// below snapshots the first unsettled record, which is b-1 only once the
+		// settled prefix has advanced past a-0 on its own lane.
+		a0Settled := make(chan struct{})
+		var a0Once sync.Once
+		cfg := e.Cfg(func(hctx context.Context, r *kgo.Record) error {
 			switch string(r.Value) {
 			case "a-0", "a-2":
 				return nil
 			case "b-1":
 				switch bCalls.Add(1) {
 				case 1:
+					select {
+					case <-a0Settled:
+					case <-hctx.Done():
+						return hctx.Err()
+					}
 					return harness.ErrBoom // a counted retry: backoff
 				case 2:
 					return offsetkeeper.Unavailable(harness.ErrBoom) // a hold: unavailable
@@ -460,6 +471,11 @@ func TestProgressStates(t *testing.T) {
 		})
 		cfg.Ordering = offsetkeeper.ByKey
 		cfg.Progress = &p
+		cfg.Hooks.OnSettled = func(ev offsetkeeper.SettleEvent) {
+			if ev.Offset == 0 {
+				a0Once.Do(func() { close(a0Settled) })
+			}
+		}
 		cfg.Hooks.OnRetry = func(ev offsetkeeper.RetryEvent) {
 			// Snapshot from inside OnRetry: the phase is set before the hook.
 			mu.Lock()
@@ -726,8 +742,8 @@ func TestProgressRevokeAndLoss(t *testing.T) {
 		t.Errorf("fresh era of partition %d: Confirmed = %v, ConfirmedNextOffset = %d, want false and 0", moved, pp.Confirmed, pp.ConfirmedNextOffset)
 	}
 	for _, n := range []int32{0, 1} {
-		if pp := one(p.Snapshot(), e.Topic, n); pp.State != offsetkeeper.StateIdle {
-			t.Errorf("state of partition %d = %q, want idle (everything committed, nothing left to handle)", n, pp.State)
+		if pp := one(p.Snapshot(), e.Topic, n); pp.State != offsetkeeper.StateIdle || pp.FirstUnsettledOffset != -1 {
+			t.Errorf("state of partition %d = %q at %d, want idle at -1 (everything committed, nothing left to handle)", n, pp.State, pp.FirstUnsettledOffset)
 		}
 	}
 	a.Cancel()
@@ -912,6 +928,102 @@ func TestProgressSnapshotFromUnwrap(t *testing.T) {
 	if err := r.Wait(t, harness.WaitFor); err != nil {
 		t.Fatalf("Run = %v, want nil", err)
 	}
+}
+
+// clientCounter counts the clients a Run creates, as a caller's kgo hook.
+type clientCounter struct{ n *atomic.Int64 }
+
+func (h *clientCounter) OnNewClient(*kgo.Client) { h.n.Add(1) }
+
+// TestProgressConcurrentClaim proves two concurrent Runs on one Progress create
+// only one client: the claim is taken atomically before the client exists, so
+// the loser returns the in-use error without creating a client or joining the
+// group, and the winner keeps the claim until the Run ends.
+func TestProgressConcurrentClaim(t *testing.T) {
+	if testenv.ConsumerProtocol() {
+		t.Skip("KIP-848 runs the batch path (ServerSideBalancer); the claim is streaming-only")
+	}
+	e, ctx := harness.NewEnv(t, 1), harness.Ctx(t)
+	e.Produce(t, "c1", 3)
+	var p offsetkeeper.Progress
+	var created atomic.Int64
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	cfg := e.Cfg(func(hctx context.Context, r *kgo.Record) error {
+		select {
+		case <-release:
+			return nil
+		case <-hctx.Done():
+			return hctx.Err()
+		}
+	})
+	cfg.ClientOpts = append(cfg.ClientOpts, kgo.WithHooks(&clientCounter{n: &created}))
+	cfg.Progress = &p
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() {
+			<-start
+			errs <- offsetkeeper.Run(cctx, cfg)
+		}()
+	}
+	close(start)
+	// The winner holds the Progress and its partition until released; the loser
+	// returns the in-use error however the race falls.
+	testenv.Eventually(t, harness.WaitFor, func() bool {
+		return one(p.Snapshot(), e.Topic, 0) != nil
+	}, "the winner to own the partition")
+	testenv.Eventually(t, harness.WaitFor, func() bool { return len(errs) == 1 }, "the loser to return")
+	err := <-errs
+	if err == nil {
+		t.Fatal("the losing Run = nil, want the in-use error")
+	}
+	harness.MustContain(t, "the losing Run error", err.Error(), "Config.Progress is in use")
+	if n := created.Load(); n != 1 {
+		t.Errorf("%d clients created by the two Runs, want 1: the loser must not create one", n)
+	}
+	releaseOnce.Do(func() { close(release) })
+	testenv.Eventually(t, harness.WaitFor, func() bool { return e.Drained(t) }, "everything drained")
+	cancel()
+	if err := <-errs; err != nil {
+		t.Fatalf("the winning Run = %v, want nil", err)
+	}
+}
+
+// TestProgressSnapshotWhileRunning proves Snapshot is safe under -race when one
+// goroutine hammers it from before the Run starts until the Run returns, while
+// the Run claims and releases the Progress and fills the snapshot.
+func TestProgressSnapshotWhileRunning(t *testing.T) {
+	e, ctx := harness.NewEnv(t, 1), harness.Ctx(t)
+	e.Produce(t, "w1", 3)
+	var p offsetkeeper.Progress
+	cfg := e.Cfg(func(_ context.Context, r *kgo.Record) error { return nil })
+	cfg.Progress = &p
+	stop, fin := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(fin)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				p.Snapshot()
+			}
+		}
+	}()
+	cctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- offsetkeeper.Run(cctx, cfg) }()
+	testenv.Eventually(t, harness.WaitFor, func() bool { return e.Drained(t) }, "everything drained")
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run = %v, want nil", err)
+	}
+	close(stop)
+	<-fin
 }
 
 // BenchmarkProgressRecord times the per-record cost of Config.Progress against

@@ -83,6 +83,9 @@ func isClosed(c <-chan struct{}) bool {
 // startStream readies the streaming state. It must come before the client is
 // created: kgo can call onAssigned inside NewClient.
 func (w *worker) startStream(ctx context.Context) {
+	// Under mu: Run claims its Progress before this runs, and a Snapshot may
+	// already read w.parts.
+	w.mu.Lock()
 	w.ctx, w.cancel = context.WithCancel(ctx)
 	w.parts = map[topicPart]*part{}
 	w.draining = map[topicPart]map[*part]struct{}{}
@@ -90,6 +93,7 @@ func (w *worker) startStream(ctx context.Context) {
 	w.callCtx, w.callCancel = context.WithCancel(context.WithoutCancel(ctx))
 	w.unknown, w.noResult = map[string]bool{}, map[string]bool{}
 	w.recreated, w.checking = map[string]bool{}, map[string]bool{}
+	w.mu.Unlock()
 }
 
 // fail records the first error that stops a streaming Run and cancels it.
@@ -636,6 +640,10 @@ func (w *worker) runRecord(p *part, it *item) bool {
 			p.drained++
 			p.left--
 		}
+	default:
+		// takes, not ok, no error: the era ended — a cancel, a revoke or a loss.
+		// Mark it stopped so the snapshot does not keep the phase of its last try.
+		markStopped(it)
 	}
 	if p.dead && p.active == 0 {
 		w.leave(p)
@@ -699,8 +707,8 @@ func (w *worker) logLate(it *item, o outcome) {
 	}
 }
 
-// markStopped says the lane stopped on an error: the record and everything
-// behind it wait for the shutdown that follows. mu is held; the child that
+// markStopped says the lane stopped: the record and everything behind it wait
+// for the shutdown or redelivery that follows. mu is held; the child that
 // settled the record has returned, so nothing else writes the cell.
 func markStopped(it *item) {
 	if it.phase != nil {
