@@ -86,14 +86,31 @@ func ExampleUnavailable() {
 	_ = offsetkeeper.Config{Handler: handler}
 }
 
+// exampleProgressConfig is the Config ExampleProgress runs, so a test can run
+// exactly the published example against a broker.
+func exampleProgressConfig(progress *offsetkeeper.Progress, handler offsetkeeper.Handler) offsetkeeper.Config {
+	return offsetkeeper.Config{
+		Brokers: []string{"localhost:9092"},
+		Group:   "billing",
+		Topics:  []string{"invoices"},
+		// ByPartition streams only with a window set: without
+		// PartitionWindow the Run keeps the batch path, and the
+		// Progress stays empty however long it runs.
+		PartitionWindow: 1000,
+		Progress:        progress,
+		Handler:         handler,
+	}
+}
+
 // ExampleProgress samples a streaming Run's checkpoint progress while it goes.
 // It needs a broker, so it compiles but has no output comment. Progress is safe
 // for concurrent use, and Snapshot never holds the Run's locks across your code,
 // so it is also safe from hooks and from an error's Unwrap.
 func ExampleProgress() {
 	var progress offsetkeeper.Progress
-	stop := make(chan struct{})
+	stop, sampled := make(chan struct{}), make(chan struct{})
 	go func() {
+		defer close(sampled)
 		t := time.NewTicker(5 * time.Second)
 		defer t.Stop()
 		for {
@@ -108,17 +125,12 @@ func ExampleProgress() {
 			}
 		}
 	}()
-	defer close(stop)
-	err := offsetkeeper.Run(context.Background(), offsetkeeper.Config{
-		Brokers:  []string{"localhost:9092"},
-		Group:    "billing",
-		Topics:   []string{"invoices"},
-		Progress: &progress,
-		Handler: func(_ context.Context, r *kgo.Record) error {
-			log.Printf("handled %s", r.Value)
-			return nil
-		},
-	})
+	err := offsetkeeper.Run(context.Background(), exampleProgressConfig(&progress, func(_ context.Context, r *kgo.Record) error {
+		log.Printf("handled %s", r.Value)
+		return nil
+	}))
+	close(stop)
+	<-sampled // the sampler has stopped before the example returns
 	if err != nil {
 		log.Fatal(err)
 	}

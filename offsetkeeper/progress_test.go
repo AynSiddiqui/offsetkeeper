@@ -938,10 +938,13 @@ func (h *clientCounter) OnNewClient(*kgo.Client) { h.n.Add(1) }
 // TestProgressConcurrentClaim proves two concurrent Runs on one Progress create
 // only one client: the claim is taken atomically before the client exists, so
 // the loser returns the in-use error without creating a client or joining the
-// group, and the winner keeps the claim until the Run ends.
+// group, and the winner keeps the claim until the Run ends. The claim is not
+// streaming-only — concurrent batch startups race for it too, and one of them
+// can lose it — but this test waits for the snapshot, which only a streaming
+// Run fills.
 func TestProgressConcurrentClaim(t *testing.T) {
 	if testenv.ConsumerProtocol() {
-		t.Skip("KIP-848 runs the batch path (ServerSideBalancer); the claim is streaming-only")
+		t.Skip("KIP-848 runs the batch path (ServerSideBalancer); the claim is taken on both paths, but the snapshot wait needs the streaming path")
 	}
 	e, ctx := harness.NewEnv(t, 1), harness.Ctx(t)
 	e.Produce(t, "c1", 3)
@@ -1024,6 +1027,45 @@ func TestProgressSnapshotWhileRunning(t *testing.T) {
 	}
 	close(stop)
 	<-fin
+}
+
+// TestExampleProgressStreams proves the published ExampleProgress config takes
+// the streaming path: it sets Config.PartitionWindow, because a ByPartition Run
+// without a window keeps the batch path and never fills the Progress. The test
+// runs exampleProgressConfig, the config the example itself runs.
+func TestExampleProgressStreams(t *testing.T) {
+	if testenv.ConsumerProtocol() {
+		t.Skip("KIP-848 runs the batch path (ServerSideBalancer); the example streams")
+	}
+	brokers := testenv.Brokers(t)
+	topic, group := testenv.Topic(t, brokers, 1), testenv.Group(t)
+	var p offsetkeeper.Progress
+	held, release := make(chan struct{}), make(chan struct{})
+	var heldOnce, releaseOnce sync.Once
+	cfg := exampleProgressConfig(&p, func(context.Context, *kgo.Record) error {
+		heldOnce.Do(func() { close(held) })
+		<-release
+		return nil
+	})
+	cfg.Brokers, cfg.Topics, cfg.Group = brokers, []string{topic}, group
+	testenv.Produce(t, brokers, &kgo.Record{Topic: topic, Value: []byte("x")})
+	ctx, cancel := context.WithCancel(harness.Ctx(t))
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- offsetkeeper.Run(ctx, cfg) }()
+	select {
+	case <-held:
+	case <-time.After(harness.WaitFor):
+		t.Fatal("the handler never started")
+	}
+	if got := p.Snapshot(); len(got) != 1 || got[0].State != offsetkeeper.StateHandling {
+		t.Errorf("the example config's Snapshot while a record is held = %+v, want one partition handling: the example must set PartitionWindow so the Run streams", got)
+	}
+	releaseOnce.Do(func() { close(release) })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run = %v, want nil", err)
+	}
 }
 
 // BenchmarkProgressRecord times the per-record cost of Config.Progress against

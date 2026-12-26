@@ -227,9 +227,10 @@ type Config struct {
 	// without creating one, and the claim is dropped on every way out of Run. A
 	// batch Run holds the claim only while its client is created, then releases
 	// it: the batch path never fills the Progress, so its Snapshot stays empty
-	// (no validation error). The zero value and a nil receiver are ready:
-	// Snapshot returns nil while no streaming Run fills it. Do not copy a
-	// Progress once it is in use.
+	// (no validation error), unless another Run claims the released Progress
+	// after the batch Run releases it. Use one Progress per Run. The zero value
+	// and a nil receiver are ready: Snapshot returns nil while no streaming Run
+	// fills it. Do not copy a Progress once it is in use.
 	Progress *Progress
 }
 

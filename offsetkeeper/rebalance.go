@@ -135,12 +135,10 @@ func (w *worker) drain(parts []*part, deadline time.Time) {
 // promised). Each cause of the joined failure is judged on its own: one fatal
 // code stops a Run even when a neighbour's is transient.
 func (w *worker) finalFailed(err error) {
-	w.mu.Lock()
-	if w.closing {
-		w.finalErrs = append(w.finalErrs, err)
-		w.mu.Unlock()
-		return
-	}
+	// The causes are classified before the lock: transient walks the error's
+	// chain with errors.As, and the commit error can be the caller's own, whose
+	// Unwrap or Is runs caller code that may call Snapshot, which waits on this
+	// same mu. Only the verdicts below need the lock.
 	causes := []error{err}
 	if j, ok := err.(interface{ Unwrap() []error }); ok {
 		causes = j.Unwrap()
@@ -154,12 +152,16 @@ func (w *worker) finalFailed(err error) {
 			warns = append(warns, e)
 		}
 	}
+	w.mu.Lock()
+	if w.closing {
+		w.finalErrs = append(w.finalErrs, err)
+		w.mu.Unlock()
+		return
+	}
 	if failed {
 		w.failLocked(err)
-		w.mu.Unlock()
-	} else {
-		w.mu.Unlock()
 	}
+	w.mu.Unlock()
 	for _, e := range warns {
 		w.cfg.Logger.Warn("offsetkeeper: final commit failed, the records are left to the next owner", "err", e)
 	}

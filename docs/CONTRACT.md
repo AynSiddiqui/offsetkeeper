@@ -364,14 +364,23 @@ each owned partition's commit (guarantee 21): `Progress.Snapshot` is safe from
 any goroutine, including hooks and an error's `Unwrap`, and shows only the
 partitions the Run currently owns: a revoked, lost or draining partition leaves
 it at once, and the final commits of a revoke or a shutdown are not shown, so
-an empty snapshot does not mean the Run finished. The batch path holds the
-claim only while its client is created and never fills it. Proof:
+an empty snapshot does not mean the Run finished. A partition whose topic was
+recreated or changed its topic id leaves it too, although the Run still owns
+it, until a reassignment: `Run` logs a Warn when it stops such a topic, so
+alert on that log, and after a reassignment the partition shows as idle and
+Paused. The batch path holds the claim only while its client is created and
+never fills it; use one Progress per Run, because a later Run can claim a
+batch Run's released Progress and fill it. Proof:
 `TestProgressNilAndUnbound`, `TestProgressUnavailableHold`,
 `TestProgressStates`, `TestProgressWaitingForCommit`,
 `TestProgressRevokeAndLoss`, `TestProgressAfterRun`, `TestProgressReuse`,
 `TestProgressSnapshotFromUnwrap`, `TestProgressConcurrentClaim`,
 `TestProgressSnapshotWhileRunning`, `TestProgressStoppedStates`,
-`TestProgressSnapshotSorted`, `TestProgressReleaseIdentity`.
+`TestProgressSnapshotSorted`, `TestProgressReleaseIdentity`,
+`TestProgressFinalFailedUnwrap`, `TestProgressSealResetsUnwrap`,
+`TestProgressStartStreamUnwrap`, `TestProgressRecreatedPaused`,
+`TestProgressSealedResetStopsPhase`, `TestBatchPathLogsIgnoredProgress`,
+`TestExampleProgressStreams`.
 
 15. **Window.** At most `PartitionWindow` records of a partition (1000 by
     default with `ByKey`; a streaming `ByPartition` takes the window you set)
@@ -649,14 +658,24 @@ claim only while its client is created and never fills it. Proof:
     only the partitions the Run currently owns: a revoked, lost or draining
     partition leaves the snapshot at once, and the final commits of a revoke or
     a shutdown are not shown, so an empty snapshot does not mean the Run
-    finished. `ConfirmedNextOffset` is the next offset this Run confirmed for
+    finished. A partition whose topic was recreated or changed its topic id
+    leaves the snapshot too, although this Run still owns it, until a
+    reassignment: `Run` logs a Warn when it stops such a topic, so alert on
+    that log, and after a reassignment the partition shows as idle and Paused
+    until Run restarts. `ConfirmedNextOffset` is the next offset this Run
+    confirmed for
     the era and `Confirmed` reports it: a fresh era after a reassignment
     reports false and 0, unknown what the broker holds from another member, and
     a lost commit reply can leave it behind. `Age` runs from the blocking
-    record's admission, held time included. The batch path holds the claim only
+    record's admission, held time included. `idle` means an empty window, not
+    caught up: a partition whose fetch is outaged reads idle too. `queued` at
+    the head of the window can mean an older era of the partition is still
+    draining, or a slow `OnSettled`. The batch path holds the claim only
     while its client is created, then releases it, and never fills it: its
     snapshot stays empty, as before the Run, after the Run returned, and for a
-    nil receiver or the zero value, which return nil. One Progress serves one
+    nil receiver or the zero value, which return nil. Use one Progress per
+    Run: a batch Run releases its claim after its client is created, and a
+    later Run can claim it and fill the snapshot. One Progress serves one
     running Run: a Run claims it before it creates its client, so a Run whose
     Progress is in use returns an error without creating one, and the claim is
     dropped on every way out of Run. The per-record cost is one small allocation
@@ -667,7 +686,10 @@ claim only while its client is created and never fills it. Proof:
     `TestProgressReuse`, `TestProgressSnapshotFromUnwrap`,
     `TestProgressConcurrentClaim`, `TestProgressSnapshotWhileRunning`,
     `TestProgressStoppedStates`, `TestProgressSnapshotSorted`,
-    `TestProgressReleaseIdentity`.
+    `TestProgressReleaseIdentity`, `TestProgressFinalFailedUnwrap`,
+    `TestProgressSealResetsUnwrap`, `TestProgressStartStreamUnwrap`,
+    `TestProgressRecreatedPaused`, `TestProgressSealedResetStopsPhase`,
+    `TestBatchPathLogsIgnoredProgress`, `TestExampleProgressStreams`.
 
 ## Not promised
 

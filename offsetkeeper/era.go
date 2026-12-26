@@ -83,14 +83,19 @@ func isClosed(c <-chan struct{}) bool {
 // startStream readies the streaming state. It must come before the client is
 // created: kgo can call onAssigned inside NewClient.
 func (w *worker) startStream(ctx context.Context) {
-	// Under mu: Run claims its Progress before this runs, and a Snapshot may
-	// already read w.parts.
+	// Both contexts are built before the lock: context.WithCancel and
+	// WithoutCancel read the parent ctx (Done, Value), and a caller ctx whose
+	// methods run caller code may call Snapshot, which waits on this same mu.
+	// Under mu only the publication stays: Run claims its Progress before this
+	// runs, and a Snapshot may already read w.parts.
+	stream, streamCancel := context.WithCancel(ctx)
+	call, callCancel := context.WithCancel(context.WithoutCancel(ctx))
 	w.mu.Lock()
-	w.ctx, w.cancel = context.WithCancel(ctx)
+	w.ctx, w.cancel = stream, streamCancel
 	w.parts = map[topicPart]*part{}
 	w.draining = map[topicPart]map[*part]struct{}{}
 	w.kick = make(chan struct{}, 1)
-	w.callCtx, w.callCancel = context.WithCancel(context.WithoutCancel(ctx))
+	w.callCtx, w.callCancel = call, callCancel
 	w.unknown, w.noResult = map[string]bool{}, map[string]bool{}
 	w.recreated, w.checking = map[string]bool{}, map[string]bool{}
 	w.mu.Unlock()
@@ -226,6 +231,24 @@ func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mi
 			w.cfg.Logger.Error("offsetkeeper: log reset", "err", err)
 		}
 	}()
+	// The notices are collected before the lock: errors.AsType walks a fetch
+	// error's chain, and a kgo.Dialer error's Unwrap is caller code that may
+	// call Snapshot, which waits on this same mu. Every notice is kept, in
+	// order: two can read the same partition and differ (TestDistinctNotices
+	// BothKept), and the map keeps the last one per partition, as before.
+	type notice struct {
+		tp topicPart
+		dl *kgo.ErrDataLoss
+	}
+	var ordered []notice
+	notices := map[topicPart]*kgo.ErrDataLoss{}
+	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
+		if dl, ok := errors.AsType[*kgo.ErrDataLoss](fp.Err); ok {
+			tp := topicPart{fp.Topic, fp.Partition}
+			ordered = append(ordered, notice{tp, dl})
+			notices[tp] = dl
+		}
+	})
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	ids, mixed = partitionIDs(fetches)
@@ -245,13 +268,11 @@ func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mi
 	}
 	// Every notice first, against the ledger as it was before this poll: kgo
 	// returns them after the records.
-	notices := map[topicPart]*kgo.ErrDataLoss{}
-	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
-		tp := topicPart{fp.Topic, fp.Partition}
+	for _, n := range ordered {
+		tp, dl := n.tp, n.dl
 		p := w.parts[tp]
-		dl, ok := errors.AsType[*kgo.ErrDataLoss](fp.Err)
-		if !ok || w.recreated[tp.topic] {
-			return
+		if w.recreated[tp.topic] {
+			continue
 		}
 		if p == nil {
 			// Not owned any more: a commit made while it was may sit past replaced
@@ -259,15 +280,14 @@ func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mi
 			if dl.ResetTo < dl.ConsumedTo {
 				fail(resetError(tp.topic, tp.partition, dl))
 			}
-			return
+			continue
 		}
-		notices[tp] = dl
 		// ConsumedTo too: a fresh era has received nothing, and kgo may find its
 		// committed offset beyond the log's end.
 		if len(p.window)+len(p.held) > 0 || dl.ResetTo < max(p.next, dl.ConsumedTo) {
 			seal(p, resetError(tp.topic, tp.partition, dl))
 		}
-	})
+	}
 	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
 		tp := topicPart{fp.Topic, fp.Partition}
 		p := w.parts[tp]
@@ -614,6 +634,10 @@ func (w *worker) runRecord(p *part, it *item) bool {
 	takes := !p.sealed && !isClosed(p.abandon)
 	switch {
 	case !takes:
+		// Sealed by a log reset, or abandoned: the record's last attempt must not
+		// outlive the stop as handling. The child has returned, so nothing else
+		// writes the cell.
+		markStopped(it)
 	case o.goexit: // before leave below: no later era starts after a fatal outcome
 		w.failLocked(goexitError(own.rec))
 		markStopped(it)

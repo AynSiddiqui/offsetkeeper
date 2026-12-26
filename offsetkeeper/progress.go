@@ -14,9 +14,12 @@ import (
 var errProgressInUse = errors.New("offsetkeeper: Config.Progress is in use by another Run")
 
 // The values of [PartitionProgress.State]. A partition with an empty window is
-// idle; one whose whole window is settled and not yet confirmed committed is
+// idle — empty, not caught up: a partition whose fetch is outaged reads idle
+// too; one whose whole window is settled and not yet confirmed committed is
 // waiting-for-commit. The others describe the first unsettled record: queued
-// (in its lane's queue, not popped), handling (an attempt is running or waiting
+// (in its lane's queue, not popped — at the head of the window that can mean an
+// older era of the partition is still draining, or a slow OnSettled hook),
+// handling (an attempt is running or waiting
 // for a handler slot), backoff (a counted retry waits, the OnRetry hook included),
 // unavailable (held against an [Unavailable] error), dead-letter (inside its
 // dead-letter produce) or stopped (its lane stopped: on an error, or because its
@@ -47,14 +50,20 @@ const (
 
 // Progress reports what blocks each streaming partition's commit: give it via
 // [Config.Progress] and call Snapshot from any goroutine, including hooks. It
-// covers only the partitions the Run currently owns: a revoked, lost or drained
+// covers only the partitions the Run currently owns: a revoked, lost or draining
 // partition leaves the snapshot at once, and the final commits of a revoke or a
 // shutdown are not shown, so an empty snapshot does not mean the Run finished.
+// A partition whose topic was recreated or changed its topic id leaves the
+// snapshot too, although this Run still owns it, until a reassignment; Run logs
+// a Warn when it stops such a topic, so alert on that log. After a reassignment
+// the partition shows as idle and Paused until Run restarts.
 // One Progress serves one running Run: a Run claims it before it creates its
 // client, so a Run whose Progress is in use returns an error without creating
 // one, and the claim is dropped on every way out of Run. A batch Run holds the
 // claim only while its client is created, then releases it, and the batch path
-// never fills the Progress: its Snapshot stays empty.
+// never fills the Progress: its own Snapshot stays empty, unless another Run
+// claims the released Progress after the batch Run releases it. Use one
+// Progress per Run.
 // The zero value is an unused Progress, ready for use, and a nil receiver is
 // safe: both return nil from Snapshot. Do not copy a Progress once it is in
 // use: it holds a mutex and a worker pointer. It is safe for concurrent use.
@@ -95,7 +104,8 @@ type PartitionProgress struct {
 	HeldRecords int
 	// BufferedBytes is the key and value bytes of the window and the held records.
 	BufferedBytes int
-	// Paused reports whether the partition's fetch is paused.
+	// Paused reports whether the partition's fetch is paused. A partition of a
+	// recreated topic reports true from its reassignment on, until Run restarts.
 	Paused bool
 	// State is one of the State* constants: idle, queued, handling, backoff,
 	// unavailable, dead-letter, stopped or waiting-for-commit.
@@ -106,7 +116,10 @@ type PartitionProgress struct {
 // owns, sorted by topic and partition: empty when no streaming Run fills p, when
 // the Run takes the batch path, before the client exists, after the Run returned
 // and for a revoked, lost or draining partition, whose final commits it does not
-// show. An empty snapshot does not mean the Run finished. It is a sample of the
+// show. An empty snapshot does not mean the Run finished. A partition whose
+// topic was recreated or changed its topic id leaves the snapshot too,
+// although this Run still owns it, until a reassignment; Run logs a Warn when
+// it stops such a topic. It is a sample of the
 // captured binding: one that a Run that has since returned leaves empty, and it
 // copies state under the Run's lock without holding it across user code, so it
 // is safe from hooks and from an error's Unwrap. It never reads the broker, so
@@ -125,7 +138,9 @@ func (p *Progress) Snapshot() []PartitionProgress {
 	out := make([]PartitionProgress, 0, len(w.parts))
 	now := time.Now() // one clock reading for every age of this snapshot
 	for _, part := range w.parts {
-		out = append(out, progressOf(part, now))
+		// The recreated flag is read here, under the lock: a recreated topic's
+		// partitions stay paused until Run restarts, whatever the era says.
+		out = append(out, progressOf(part, w.recreated[part.tp.topic], now))
 	}
 	w.mu.Unlock() // sort after unlocking: no lock is held across the sort
 	slices.SortFunc(out, func(a, b PartitionProgress) int {
@@ -137,9 +152,11 @@ func (p *Progress) Snapshot() []PartitionProgress {
 	return out
 }
 
-// progressOf copies one era's picture. mu is held: no user code, client call or
+// progressOf copies one era's picture. recreated reports whether the era's
+// topic was recreated under this Run: its fetch stays paused until Run
+// restarts. mu is held: no user code, client call or
 // other lock runs here, so a caller error's methods can call Snapshot.
-func progressOf(p *part, now time.Time) PartitionProgress {
+func progressOf(p *part, recreated bool, now time.Time) PartitionProgress {
 	pp := PartitionProgress{
 		Topic:                p.tp.topic,
 		Partition:            p.tp.partition,
@@ -149,7 +166,7 @@ func progressOf(p *part, now time.Time) PartitionProgress {
 		WindowRecords:        len(p.window),
 		HeldRecords:          len(p.held),
 		BufferedBytes:        p.bytes,
-		Paused:               p.paused,
+		Paused:               p.paused || recreated,
 	}
 	switch {
 	case len(p.window) == 0:
