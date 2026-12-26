@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -82,13 +83,29 @@ func isClosed(c <-chan struct{}) bool {
 // startStream readies the streaming state. It must come before the client is
 // created: kgo can call onAssigned inside NewClient.
 func (w *worker) startStream(ctx context.Context) {
-	w.ctx, w.cancel = context.WithCancel(ctx)
+	// Both contexts are built before the lock: context.WithCancel and
+	// WithoutCancel read the parent ctx (Done, Value), and a caller ctx whose
+	// methods run caller code may call Snapshot, which waits on this same mu.
+	// Under mu only the publication stays: Run claims its Progress before this
+	// runs, and a Snapshot may already read w.parts.
+	//
+	// stream comes from base, not from the caller's ctx: w.cancel runs under
+	// mu (failLocked, sealResets), and cancelling a direct child of the
+	// caller's ctx makes Go run the caller's Done and Value there. Cancelling
+	// stream stops at base; stopStream cancels base outside any lock.
+	base, baseCancel := context.WithCancel(ctx)
+	stream, streamCancel := context.WithCancel(base)
+	call, callCancel := context.WithCancel(context.WithoutCancel(ctx))
+	w.mu.Lock()
+	w.ctx, w.cancel = stream, streamCancel
+	w.baseCancel = baseCancel
 	w.parts = map[topicPart]*part{}
 	w.draining = map[topicPart]map[*part]struct{}{}
 	w.kick = make(chan struct{}, 1)
-	w.callCtx, w.callCancel = context.WithCancel(context.WithoutCancel(ctx))
+	w.callCtx, w.callCancel = call, callCancel
 	w.unknown, w.noResult = map[string]bool{}, map[string]bool{}
 	w.recreated, w.checking = map[string]bool{}, map[string]bool{}
+	w.mu.Unlock()
 }
 
 // fail records the first error that stops a streaming Run and cancels it.
@@ -221,6 +238,25 @@ func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mi
 			w.cfg.Logger.Error("offsetkeeper: log reset", "err", err)
 		}
 	}()
+	// The notices are collected before the lock: errors.AsType walks a fetch
+	// error's chain, and a kgo.Dialer error's Unwrap is caller code that may
+	// call Snapshot, which waits on this same mu. Every notice is kept, in
+	// order: two can read the same partition and differ
+	// (TestDistinctNoticesBothKept), and the map keeps the last one per
+	// partition, as before.
+	type notice struct {
+		tp topicPart
+		dl *kgo.ErrDataLoss
+	}
+	var ordered []notice
+	notices := map[topicPart]*kgo.ErrDataLoss{}
+	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
+		if dl, ok := errors.AsType[*kgo.ErrDataLoss](fp.Err); ok {
+			tp := topicPart{fp.Topic, fp.Partition}
+			ordered = append(ordered, notice{tp, dl})
+			notices[tp] = dl
+		}
+	})
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	ids, mixed = partitionIDs(fetches)
@@ -240,13 +276,11 @@ func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mi
 	}
 	// Every notice first, against the ledger as it was before this poll: kgo
 	// returns them after the records.
-	notices := map[topicPart]*kgo.ErrDataLoss{}
-	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
-		tp := topicPart{fp.Topic, fp.Partition}
+	for _, n := range ordered {
+		tp, dl := n.tp, n.dl
 		p := w.parts[tp]
-		dl, ok := errors.AsType[*kgo.ErrDataLoss](fp.Err)
-		if !ok || w.recreated[tp.topic] {
-			return
+		if w.recreated[tp.topic] {
+			continue
 		}
 		if p == nil {
 			// Not owned any more: a commit made while it was may sit past replaced
@@ -254,15 +288,14 @@ func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mi
 			if dl.ResetTo < dl.ConsumedTo {
 				fail(resetError(tp.topic, tp.partition, dl))
 			}
-			return
+			continue
 		}
-		notices[tp] = dl
 		// ConsumedTo too: a fresh era has received nothing, and kgo may find its
 		// committed offset beyond the log's end.
 		if len(p.window)+len(p.held) > 0 || dl.ResetTo < max(p.next, dl.ConsumedTo) {
 			seal(p, resetError(tp.topic, tp.partition, dl))
 		}
-	})
+	}
 	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
 		tp := topicPart{fp.Topic, fp.Partition}
 		p := w.parts[tp]
@@ -568,6 +601,11 @@ func (w *worker) next(p *part, k laneKey, l *lane) *item {
 	it := l.q[0]
 	l.q = slices.Delete(l.q, 0, 1)
 	p.active++
+	if w.cfg.Progress != nil {
+		// The phase cell [Progress.Snapshot] reads, created here: this is where
+		// the item is handed to its lane's goroutine, under the existing mu.
+		it.phase = new(uint32)
+	}
 	return it
 }
 
@@ -583,7 +621,7 @@ type outcome struct {
 // still takes results. It reports whether the lane may go on.
 func (w *worker) runRecord(p *part, it *item) bool {
 	// The child works on a copy: a late or abandoned one never touches the ledger.
-	own := &item{rec: it.rec, admitted: it.admitted, ended: p.ended}
+	own := &item{rec: it.rec, admitted: it.admitted, ended: p.ended, phase: it.phase}
 	res := make(chan outcome, 1)
 	go w.settleChild(p, own, res)
 	var o outcome
@@ -604,10 +642,16 @@ func (w *worker) runRecord(p *part, it *item) bool {
 	takes := !p.sealed && !isClosed(p.abandon)
 	switch {
 	case !takes:
+		// Sealed by a log reset, or abandoned: the record's last attempt must not
+		// outlive the stop as handling. The child has returned, so nothing else
+		// writes the cell.
+		markStopped(it)
 	case o.goexit: // before leave below: no later era starts after a fatal outcome
 		w.failLocked(goexitError(own.rec))
+		markStopped(it)
 	case o.err != nil:
 		w.failLocked(o.err)
+		markStopped(it)
 	case o.ok:
 		before := p.headB
 		it.done, it.settledAt, it.lastErr = true, own.settledAt, own.lastErr
@@ -628,6 +672,10 @@ func (w *worker) runRecord(p *part, it *item) bool {
 			p.drained++
 			p.left--
 		}
+	default:
+		// takes, not ok, no error: the era ended — a cancel, a revoke or a loss.
+		// Mark it stopped so the snapshot does not keep the phase of its last try.
+		markStopped(it)
 	}
 	if p.dead && p.active == 0 {
 		w.leave(p)
@@ -688,6 +736,15 @@ func (w *worker) logLate(it *item, o outcome) {
 	if err != nil {
 		w.cfg.Logger.Error("offsetkeeper: failure after the partition was lost or the handler abandoned",
 			"topic", it.rec.Topic, "partition", it.rec.Partition, "offset", it.rec.Offset, "err", err)
+	}
+}
+
+// markStopped says the lane stopped: the record and everything behind it wait
+// for the shutdown or redelivery that follows. mu is held; the child that
+// settled the record has returned, so nothing else writes the cell.
+func markStopped(it *item) {
+	if it.phase != nil {
+		atomic.StoreUint32(it.phase, phaseStopped)
 	}
 }
 

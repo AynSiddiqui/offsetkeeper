@@ -220,6 +220,18 @@ type Config struct {
 	DrainTimeout time.Duration
 	// Hooks are optional observers; the zero value observes nothing.
 	Hooks Hooks
+	// Progress optionally reports what blocks each streaming partition's commit:
+	// give it here and call [Progress.Snapshot] from any goroutine, including
+	// hooks. One Progress serves one running Run: a Run claims it before it
+	// creates its client, so a Run whose Progress is in use returns an error
+	// without creating one, and the claim is dropped on every way out of Run. A
+	// batch Run holds the claim only while its client is created, then releases
+	// it: the batch path never fills the Progress, so its Snapshot stays empty
+	// (no validation error), unless another Run claims the released Progress
+	// after the batch Run releases it. Use one Progress per Run. The zero value
+	// and a nil receiver are ready: Snapshot returns nil while no streaming Run
+	// fills it. Do not copy a Progress once it is in use.
+	Progress *Progress
 }
 
 // withDefaults validates c and fills defaults. It does not modify c.
@@ -301,13 +313,14 @@ type worker struct {
 
 	// Streaming state; set by startStream. mu guards parts, draining,
 	// firstErr and every part, and is never held across a handler, produce or hook.
-	mu       sync.Mutex
-	parts    map[topicPart]*part              // the current era of each owned partition
-	draining map[topicPart]map[*part]struct{} // dead eras with records still waited for
-	ctx      context.Context                  // of the streaming Run
-	cancel   context.CancelFunc
-	firstErr error
-	resets   []error // the log resets that stop Run
+	mu         sync.Mutex
+	parts      map[topicPart]*part              // the current era of each owned partition
+	draining   map[topicPart]map[*part]struct{} // dead eras with records still waited for
+	ctx        context.Context                  // of the streaming Run
+	cancel     context.CancelFunc
+	baseCancel context.CancelFunc // of the layer between the caller's ctx and cancel; stopStream runs it outside mu
+	firstErr   error
+	resets     []error // the log resets that stop Run
 	// drainEntry is a test hook: it runs as a drain goroutine starts, standing
 	// for one the scheduler runs late. nil outside tests.
 	drainEntry func()
@@ -400,6 +413,7 @@ type item struct {
 	admitted, started time.Time // poll returned; first attempt started
 	settledAt         time.Time
 	ended             <-chan struct{} // streaming: closed once the first attempt may not start
+	phase             *uint32         // streaming: the phase cell [Progress.Snapshot] reads, shared with the child; nil unless Config.Progress is set
 }
 
 // laneResult is one lane's outcome for a batch. Each lane goroutine writes only
@@ -478,12 +492,25 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	w := newWorker(cfg, nil)
+	if cfg.Progress != nil {
+		// Claim before the client: the loser of the race returns the error
+		// without creating a client or joining the group.
+		if err := cfg.Progress.claim(w); err != nil {
+			return err
+		}
+		defer cfg.Progress.release(w) // every way out of Run drops the pointer
+	}
 	// Before the client: kgo can call onAssigned inside NewClient.
 	w.startStream(ctx)
 	defer w.stopStream()
 	cl, err := w.newClient()
 	if err != nil {
 		return fmt.Errorf("offsetkeeper: create client: %w", err)
+	}
+	if !w.path.on && cfg.Progress != nil {
+		// A batch Run never fills the Progress: it keeps the claim only while its
+		// client is created, and the deferred release then finds nothing to drop.
+		cfg.Progress.release(w)
 	}
 	defer func() {
 		// Close alone hangs if the last poll did not AllowRebalance (error exit).
@@ -1041,6 +1068,11 @@ func (w *worker) settle(ctx context.Context, it *item) (bool, error) {
 func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok bool, err error) {
 	r := it.rec
 	attempts, err = retryNotify(ctx, w.cfg.MaxAttempts, w.cfg.Backoff, it.ended, func(ctx context.Context) error {
+		// Every attempt starts as handling, before the slot wait: a resumed try
+		// never reads as its previous phase (backoff, unavailable, dead-letter).
+		if it.phase != nil {
+			atomic.StoreUint32(it.phase, phaseHandling)
+		}
 		ended := it.ended
 		if !it.started.IsZero() && !isUnavailable(it.lastErr) {
 			ended = nil // a record already started keeps its retries while its era drains; a held one does not
@@ -1094,7 +1126,18 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 		}
 		return err
 	}, func(attempt int, err error, backoff time.Duration) {
-		safeHook(w, "OnRetry", w.cfg.Hooks.OnRetry, RetryEvent{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Attempt: attempt, Err: err, Backoff: backoff, Unavailable: isUnavailable(err)})
+		// Once, outside any lock: the caller's error can run code of its own (As,
+		// Unwrap), which may call Snapshot, and the phase and the event below
+		// share this one verdict.
+		unavailable := isUnavailable(err)
+		if it.phase != nil {
+			if unavailable {
+				atomic.StoreUint32(it.phase, phaseUnavailable)
+			} else {
+				atomic.StoreUint32(it.phase, phaseBackoff)
+			}
+		}
+		safeHook(w, "OnRetry", w.cfg.Hooks.OnRetry, RetryEvent{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Attempt: attempt, Err: err, Backoff: backoff, Unavailable: unavailable})
 	})
 	if err == nil {
 		return attempts, false, true, nil
@@ -1114,6 +1157,9 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 	herr := fmt.Errorf("offsetkeeper: %s/%d offset %d failed after %d attempt(s): %w", r.Topic, r.Partition, r.Offset, attempts, err)
 	if w.cfg.DLQTopic == "" || isUnavailable(err) { // an outage (batch path): the record is not bad
 		return attempts, false, false, herr
+	}
+	if it.phase != nil {
+		atomic.StoreUint32(it.phase, phaseDeadLetter) // the produce below may wait
 	}
 	if derr := w.deadLetter(ctx, r, attempts, err); derr != nil {
 		if ctx.Err() != nil {

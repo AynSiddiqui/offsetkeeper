@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"sync/atomic"
+	"time"
 
 	"github.com/AynSiddiqui/offsetkeeper/offsetkeeper"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -83,6 +84,54 @@ func ExampleUnavailable() {
 		return nil
 	}
 	_ = offsetkeeper.Config{Handler: handler}
+}
+
+// ExampleProgress samples a streaming Run's checkpoint progress while it goes.
+// It needs a broker, so it compiles but has no output comment. Progress is safe
+// for concurrent use, and Snapshot never holds the Run's locks across your code,
+// so it is also safe from hooks and from an error's Unwrap.
+//
+// The Config sets PartitionWindow because a ByPartition Run without a window
+// keeps the batch path, which never fills the Progress: the snapshot would stay
+// empty however long the Run goes.
+func ExampleProgress() {
+	var progress offsetkeeper.Progress
+	stop, sampled := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(sampled)
+		t := time.NewTicker(5 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				for _, pp := range progress.Snapshot() {
+					log.Printf("%s/%d: %s, first unsettled %d, age %s, confirmed %v at %d",
+						pp.Topic, pp.Partition, pp.State, pp.FirstUnsettledOffset, pp.Age, pp.Confirmed, pp.ConfirmedNextOffset)
+				}
+			}
+		}
+	}()
+	err := offsetkeeper.Run(context.Background(), offsetkeeper.Config{
+		Brokers: []string{"localhost:9092"},
+		Group:   "billing",
+		Topics:  []string{"invoices"},
+		// ByPartition streams only with a window set: without
+		// PartitionWindow the Run keeps the batch path, and the
+		// Progress stays empty however long it runs.
+		PartitionWindow: 1000,
+		Progress:        &progress,
+		Handler: func(_ context.Context, r *kgo.Record) error {
+			log.Printf("handled %s", r.Value)
+			return nil
+		},
+	})
+	close(stop)
+	<-sampled // the sampler has stopped before the example returns
+	if err != nil {
+		log.Fatal(err)
+	}
 }
 
 func ExamplePublisher_Publish() {

@@ -359,6 +359,32 @@ Proof: `TestStreamingEligibility`, `TestIneligibleKeepsBatch`,
 `TestSelectionKeepsSASLOpen`, `TestFallbackAssignWaitsForBatch`. The tests of
 guarantees 15 to 18 that inject broker faults run on kfake only.
 
+Where the consumer streams, `Config.Progress` optionally reports what blocks
+each owned partition's commit (guarantee 21): `Progress.Snapshot` is safe from
+any goroutine, including hooks and an error's `Unwrap`, and shows only the
+partitions the Run currently owns: a revoked, lost or draining partition leaves
+it at once, and the final commits of a revoke or a shutdown are not shown, so
+an empty snapshot does not mean the Run finished. A partition whose topic was
+recreated or changed its topic id leaves it too, although the Run still owns
+it, until a reassignment: `Run` logs a Warn in either case, so alert on that
+log. The two Warn cases differ (guarantee 17): fresh metadata that confirms a
+recreation stops the topic's partitions until Run restarts, and a reassignment
+leaves them paused, idle and Paused; a fetched topic id mismatch alone drops
+and pauses that one partition, and a reassignment resumes it, unpaused, and it
+handles records again. The batch path holds the claim only while its client is created and
+never fills it; use one Progress per Run, because a later Run can claim a
+batch Run's released Progress and fill it. Proof:
+`TestProgressNilAndUnbound`, `TestProgressUnavailableHold`,
+`TestProgressStates`, `TestProgressWaitingForCommit`,
+`TestProgressRevokeAndLoss`, `TestProgressAfterRun`, `TestProgressReuse`,
+`TestProgressSnapshotFromUnwrap`, `TestProgressConcurrentClaim`,
+`TestProgressSnapshotWhileRunning`, `TestProgressStoppedStates`,
+`TestProgressSnapshotSorted`, `TestProgressReleaseIdentity`,
+`TestProgressFinalFailedUnwrap`, `TestProgressSealResetsUnwrap`,
+`TestProgressStartStreamUnwrap`, `TestProgressRecreatedPaused`,
+`TestProgressSealedResetStopsPhase`, `TestBatchPathLogsIgnoredProgress`,
+`TestProgressIDMismatchResumes`.
+
 15. **Window.** At most `PartitionWindow` records of a partition (1000 by
     default with `ByKey`; a streaming `ByPartition` takes the window you set)
     are queued, running or settled and not yet confirmed committed. A
@@ -624,6 +650,54 @@ guarantees 15 to 18 that inject broker faults run on kfake only.
     Proof: `TestOffsetCommitV0CapRejected`, `TestOffsetCommitMinVersions` (the
     rows where `Run` starts are kfake only), `TestOffsetCommitBrokerFloor`
     (kfake only), `TestVerdictRejectsV0Response`.
+
+21. **Progress.** Where the consumer streams, `Config.Progress` reports what
+    blocks each owned partition's commit. `Progress.Snapshot` returns one
+    `PartitionProgress` per currently owned partition, sorted by topic and
+    partition, safe to call from any goroutine, including hooks and an error's
+    `Unwrap`: it copies state under the Run's lock without holding it across
+    user code, takes one clock reading for all ages and never reads the broker,
+    so it cannot tell an in-flight commit from an unanswered one. It covers
+    only the partitions the Run currently owns: a revoked, lost or draining
+    partition leaves the snapshot at once, and the final commits of a revoke or
+    a shutdown are not shown, so an empty snapshot does not mean the Run
+    finished. A partition whose topic was recreated or changed its topic id
+    leaves the snapshot too, although this Run still owns it, until a
+    reassignment: `Run` logs a Warn in either case, so alert on that log. The
+    two Warn cases differ (guarantee 17): fresh metadata that confirms a
+    recreation stops the topic's partitions until Run restarts, and a
+    reassignment leaves them paused, idle and Paused; a fetched topic id
+    mismatch alone drops and pauses that one partition, and a reassignment
+    resumes it, unpaused, and it handles records again.
+    `ConfirmedNextOffset` is the next offset this Run
+    confirmed for
+    the era and `Confirmed` reports it: a fresh era after a reassignment
+    reports false and 0, unknown what the broker holds from another member, and
+    a lost commit reply can leave it behind. `Age` runs from the blocking
+    record's admission, held time included. `idle` means an empty window, not
+    caught up: a partition whose fetch is failing reads idle too. `queued` at
+    the head of the window can mean an older era of the partition is still
+    draining, or a slow `OnSettled`. The batch path holds the claim only
+    while its client is created, then releases it, and never fills it: its
+    snapshot stays empty, as before the Run, after the Run returned, and for a
+    nil receiver or the zero value, which return nil. Use one Progress per
+    Run: a batch Run releases its claim after its client is created, and a
+    later Run can claim it and fill the snapshot. One Progress serves one
+    running Run: a Run claims it before it creates its client, so a Run whose
+    Progress is in use returns an error without creating one, and the claim is
+    dropped on every way out of Run. The per-record cost is one small allocation
+    and a few atomic stores (`BenchmarkProgressRecord`).
+    Proof: `TestProgressNilAndUnbound`, `TestProgressUnavailableHold`,
+    `TestProgressStates`, `TestProgressWaitingForCommit`,
+    `TestProgressRevokeAndLoss`, `TestProgressAfterRun`,
+    `TestProgressReuse`, `TestProgressSnapshotFromUnwrap`,
+    `TestProgressConcurrentClaim`, `TestProgressSnapshotWhileRunning`,
+    `TestProgressStoppedStates`, `TestProgressSnapshotSorted`,
+    `TestProgressReleaseIdentity`, `TestProgressFinalFailedUnwrap`,
+    `TestProgressSealResetsUnwrap`, `TestProgressStartStreamUnwrap`,
+    `TestProgressRecreatedPaused`, `TestProgressSealedResetStopsPhase`,
+    `TestBatchPathLogsIgnoredProgress`,
+    `TestProgressIDMismatchResumes`.
 
 ## Not promised
 
