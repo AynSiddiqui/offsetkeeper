@@ -313,13 +313,14 @@ type worker struct {
 
 	// Streaming state; set by startStream. mu guards parts, draining,
 	// firstErr and every part, and is never held across a handler, produce or hook.
-	mu       sync.Mutex
-	parts    map[topicPart]*part              // the current era of each owned partition
-	draining map[topicPart]map[*part]struct{} // dead eras with records still waited for
-	ctx      context.Context                  // of the streaming Run
-	cancel   context.CancelFunc
-	firstErr error
-	resets   []error // the log resets that stop Run
+	mu         sync.Mutex
+	parts      map[topicPart]*part              // the current era of each owned partition
+	draining   map[topicPart]map[*part]struct{} // dead eras with records still waited for
+	ctx        context.Context                  // of the streaming Run
+	cancel     context.CancelFunc
+	baseCancel context.CancelFunc // of the layer between the caller's ctx and cancel; stopStream runs it outside mu
+	firstErr   error
+	resets     []error // the log resets that stop Run
 	// drainEntry is a test hook: it runs as a drain goroutine starts, standing
 	// for one the scheduler runs late. nil outside tests.
 	drainEntry func()

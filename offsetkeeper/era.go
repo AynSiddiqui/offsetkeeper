@@ -88,10 +88,17 @@ func (w *worker) startStream(ctx context.Context) {
 	// methods run caller code may call Snapshot, which waits on this same mu.
 	// Under mu only the publication stays: Run claims its Progress before this
 	// runs, and a Snapshot may already read w.parts.
-	stream, streamCancel := context.WithCancel(ctx)
+	//
+	// stream comes from base, not from the caller's ctx: w.cancel runs under
+	// mu (failLocked, sealResets), and cancelling a direct child of the
+	// caller's ctx makes Go run the caller's Done and Value there. Cancelling
+	// stream stops at base; stopStream cancels base outside any lock.
+	base, baseCancel := context.WithCancel(ctx)
+	stream, streamCancel := context.WithCancel(base)
 	call, callCancel := context.WithCancel(context.WithoutCancel(ctx))
 	w.mu.Lock()
 	w.ctx, w.cancel = stream, streamCancel
+	w.baseCancel = baseCancel
 	w.parts = map[topicPart]*part{}
 	w.draining = map[topicPart]map[*part]struct{}{}
 	w.kick = make(chan struct{}, 1)
@@ -234,8 +241,9 @@ func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mi
 	// The notices are collected before the lock: errors.AsType walks a fetch
 	// error's chain, and a kgo.Dialer error's Unwrap is caller code that may
 	// call Snapshot, which waits on this same mu. Every notice is kept, in
-	// order: two can read the same partition and differ (TestDistinctNotices
-	// BothKept), and the map keeps the last one per partition, as before.
+	// order: two can read the same partition and differ
+	// (TestDistinctNoticesBothKept), and the map keeps the last one per
+	// partition, as before.
 	type notice struct {
 		tp topicPart
 		dl *kgo.ErrDataLoss

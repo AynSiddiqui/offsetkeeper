@@ -74,7 +74,10 @@ func TestProgressSealResetsUnwrap(t *testing.T) {
 // TestProgressStartStreamUnwrap proves startStream builds its contexts before
 // it takes w.mu: context.WithCancel and WithoutCancel read the caller's ctx
 // (Done, Value), and a caller ctx whose methods call Snapshot must not
-// deadlock against the worker that already holds the claim.
+// deadlock against the worker that already holds the claim. It also proves
+// w.cancel never reaches the caller's ctx: fail runs it under w.mu, and only
+// the base layer between stream and the caller's ctx keeps the caller's Done
+// and Value out of that path (stopStream cancels the base outside any lock).
 func TestProgressStartStreamUnwrap(t *testing.T) {
 	var p Progress
 	base, cancel := context.WithCancel(context.Background())
@@ -85,6 +88,7 @@ func TestProgressStartStreamUnwrap(t *testing.T) {
 	}
 	within(t, "startStream", func() { w.startStream(snapCtx{base, &p}) })
 	if w.cancel != nil { // not set when startStream deadlocked before the fix
+		within(t, "fail", func() { w.fail(&unwrapErr{&p}) })
 		w.stopStream()
 	}
 }
@@ -124,6 +128,45 @@ func TestProgressRecreatedPaused(t *testing.T) {
 			t.Errorf("%s/%d fetch not paused, want paused", pp.Topic, pp.Partition)
 		}
 	}
+}
+
+// TestProgressIDMismatchResumes proves a fetched topic id mismatch alone is
+// resumable (guarantee 17): the mismatched partition is dropped and paused, and
+// a reassignment resumes it, so a new record is handled and Snapshot reports
+// Paused false. Only a confirmed recreation stays paused until Run restarts
+// (TestProgressRecreatedPaused).
+func TestProgressIDMismatchResumes(t *testing.T) {
+	g := newGated()
+	var p Progress
+	w := engine(t, g, func(c *Config) { c.Progress = &p })
+	if err := p.claim(w); err != nil { // as Run does before its client
+		t.Fatalf("claim: %v", err)
+	}
+	assign(w, 0)
+	w.admit(fetchWithID(1, 0, 0, "a0"))
+	g.await(t, "a0")
+	g.release("a0")
+	// A fetched id that differs drops and pauses the one partition.
+	w.admit(fetchWithID(2, 0, 1, "b0"))
+	if current(w, 0) != nil || !fetchPaused(w, 0) || g.ran("b0") {
+		t.Errorf("current %v, fetch paused %v, b0 ran %v; want the partition dropped and paused", current(w, 0), fetchPaused(w, 0), g.ran("b0"))
+	}
+	if snap := p.Snapshot(); len(snap) != 0 {
+		t.Errorf("Snapshot after the mismatch = %+v, want the partition gone although still owned", snap)
+	}
+	// A reassignment resumes it: only a recreated topic stays paused.
+	revoke(w, 0)
+	lose(w, 0)
+	assign(w, 0)
+	if fetchPaused(w, 0) {
+		t.Error("fetch paused after the reassignment, want resumed: only a recreated topic stays paused")
+	}
+	w.admit(fetchWithID(2, 0, 1, "b0"))
+	g.await(t, "b0")
+	if snap := p.Snapshot(); len(snap) != 1 || snap[0].Paused {
+		t.Errorf("Snapshot after the reassignment = %+v, want one partition, unpaused", snap)
+	}
+	g.release("b0")
 }
 
 // TestProgressSealedResetStopsPhase proves an era sealed by a log reset does

@@ -62,7 +62,10 @@ func (w *worker) shutdown() error {
 }
 
 // stopStream cancels the contexts of startStream, on every way out of Run.
+// It runs outside any lock: cancelling base reads the caller's ctx, whose
+// Done and Value may be caller code.
 func (w *worker) stopStream() {
 	w.cancel()
 	w.callCancel()
+	w.baseCancel()
 }

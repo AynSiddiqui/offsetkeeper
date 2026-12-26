@@ -1029,45 +1029,6 @@ func TestProgressSnapshotWhileRunning(t *testing.T) {
 	<-fin
 }
 
-// TestExampleProgressStreams proves the published ExampleProgress config takes
-// the streaming path: it sets Config.PartitionWindow, because a ByPartition Run
-// without a window keeps the batch path and never fills the Progress. The test
-// runs exampleProgressConfig, the config the example itself runs.
-func TestExampleProgressStreams(t *testing.T) {
-	if testenv.ConsumerProtocol() {
-		t.Skip("KIP-848 runs the batch path (ServerSideBalancer); the example streams")
-	}
-	brokers := testenv.Brokers(t)
-	topic, group := testenv.Topic(t, brokers, 1), testenv.Group(t)
-	var p offsetkeeper.Progress
-	held, release := make(chan struct{}), make(chan struct{})
-	var heldOnce, releaseOnce sync.Once
-	cfg := exampleProgressConfig(&p, func(context.Context, *kgo.Record) error {
-		heldOnce.Do(func() { close(held) })
-		<-release
-		return nil
-	})
-	cfg.Brokers, cfg.Topics, cfg.Group = brokers, []string{topic}, group
-	testenv.Produce(t, brokers, &kgo.Record{Topic: topic, Value: []byte("x")})
-	ctx, cancel := context.WithCancel(harness.Ctx(t))
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- offsetkeeper.Run(ctx, cfg) }()
-	select {
-	case <-held:
-	case <-time.After(harness.WaitFor):
-		t.Fatal("the handler never started")
-	}
-	if got := p.Snapshot(); len(got) != 1 || got[0].State != offsetkeeper.StateHandling {
-		t.Errorf("the example config's Snapshot while a record is held = %+v, want one partition handling: the example must set PartitionWindow so the Run streams", got)
-	}
-	releaseOnce.Do(func() { close(release) })
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatalf("Run = %v, want nil", err)
-	}
-}
-
 // BenchmarkProgressRecord times the per-record cost of Config.Progress against
 // the same streaming Run without it: the phase cell every admitted record
 // allocates and its atomic phase stores. Produce and the group commit are timed

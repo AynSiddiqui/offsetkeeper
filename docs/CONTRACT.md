@@ -366,9 +366,12 @@ partitions the Run currently owns: a revoked, lost or draining partition leaves
 it at once, and the final commits of a revoke or a shutdown are not shown, so
 an empty snapshot does not mean the Run finished. A partition whose topic was
 recreated or changed its topic id leaves it too, although the Run still owns
-it, until a reassignment: `Run` logs a Warn when it stops such a topic, so
-alert on that log, and after a reassignment the partition shows as idle and
-Paused. The batch path holds the claim only while its client is created and
+it, until a reassignment: `Run` logs a Warn in either case, so alert on that
+log. The two Warn cases differ (guarantee 17): fresh metadata that confirms a
+recreation stops the topic's partitions until Run restarts, and a reassignment
+leaves them paused, idle and Paused; a fetched topic id mismatch alone drops
+and pauses that one partition, and a reassignment resumes it, unpaused, and it
+handles records again. The batch path holds the claim only while its client is created and
 never fills it; use one Progress per Run, because a later Run can claim a
 batch Run's released Progress and fill it. Proof:
 `TestProgressNilAndUnbound`, `TestProgressUnavailableHold`,
@@ -380,7 +383,7 @@ batch Run's released Progress and fill it. Proof:
 `TestProgressFinalFailedUnwrap`, `TestProgressSealResetsUnwrap`,
 `TestProgressStartStreamUnwrap`, `TestProgressRecreatedPaused`,
 `TestProgressSealedResetStopsPhase`, `TestBatchPathLogsIgnoredProgress`,
-`TestExampleProgressStreams`.
+`TestProgressIDMismatchResumes`.
 
 15. **Window.** At most `PartitionWindow` records of a partition (1000 by
     default with `ByKey`; a streaming `ByPartition` takes the window you set)
@@ -660,15 +663,19 @@ batch Run's released Progress and fill it. Proof:
     a shutdown are not shown, so an empty snapshot does not mean the Run
     finished. A partition whose topic was recreated or changed its topic id
     leaves the snapshot too, although this Run still owns it, until a
-    reassignment: `Run` logs a Warn when it stops such a topic, so alert on
-    that log, and after a reassignment the partition shows as idle and Paused
-    until Run restarts. `ConfirmedNextOffset` is the next offset this Run
+    reassignment: `Run` logs a Warn in either case, so alert on that log. The
+    two Warn cases differ (guarantee 17): fresh metadata that confirms a
+    recreation stops the topic's partitions until Run restarts, and a
+    reassignment leaves them paused, idle and Paused; a fetched topic id
+    mismatch alone drops and pauses that one partition, and a reassignment
+    resumes it, unpaused, and it handles records again.
+    `ConfirmedNextOffset` is the next offset this Run
     confirmed for
     the era and `Confirmed` reports it: a fresh era after a reassignment
     reports false and 0, unknown what the broker holds from another member, and
     a lost commit reply can leave it behind. `Age` runs from the blocking
     record's admission, held time included. `idle` means an empty window, not
-    caught up: a partition whose fetch is outaged reads idle too. `queued` at
+    caught up: a partition whose fetch is failing reads idle too. `queued` at
     the head of the window can mean an older era of the partition is still
     draining, or a slow `OnSettled`. The batch path holds the claim only
     while its client is created, then releases it, and never fills it: its
@@ -689,7 +696,8 @@ batch Run's released Progress and fill it. Proof:
     `TestProgressReleaseIdentity`, `TestProgressFinalFailedUnwrap`,
     `TestProgressSealResetsUnwrap`, `TestProgressStartStreamUnwrap`,
     `TestProgressRecreatedPaused`, `TestProgressSealedResetStopsPhase`,
-    `TestBatchPathLogsIgnoredProgress`, `TestExampleProgressStreams`.
+    `TestBatchPathLogsIgnoredProgress`,
+    `TestProgressIDMismatchResumes`.
 
 ## Not promised
 

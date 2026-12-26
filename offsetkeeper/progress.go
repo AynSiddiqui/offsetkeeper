@@ -14,7 +14,7 @@ import (
 var errProgressInUse = errors.New("offsetkeeper: Config.Progress is in use by another Run")
 
 // The values of [PartitionProgress.State]. A partition with an empty window is
-// idle — empty, not caught up: a partition whose fetch is outaged reads idle
+// idle — empty, not caught up: a partition whose fetch is failing reads idle
 // too; one whose whole window is settled and not yet confirmed committed is
 // waiting-for-commit. The others describe the first unsettled record: queued
 // (in its lane's queue, not popped — at the head of the window that can mean an
@@ -54,9 +54,13 @@ const (
 // partition leaves the snapshot at once, and the final commits of a revoke or a
 // shutdown are not shown, so an empty snapshot does not mean the Run finished.
 // A partition whose topic was recreated or changed its topic id leaves the
-// snapshot too, although this Run still owns it, until a reassignment; Run logs
-// a Warn when it stops such a topic, so alert on that log. After a reassignment
-// the partition shows as idle and Paused until Run restarts.
+// snapshot too, although this Run still owns it, until a reassignment; Run
+// logs a Warn in either case, so alert on that log. The two Warn cases differ
+// (guarantee 17): fresh metadata that confirms a recreation stops the topic's
+// partitions until Run restarts, and a reassignment leaves them paused, idle
+// and Paused; a fetched topic id mismatch alone drops and pauses that one
+// partition, and a reassignment resumes it, unpaused, and it handles records
+// again.
 // One Progress serves one running Run: a Run claims it before it creates its
 // client, so a Run whose Progress is in use returns an error without creating
 // one, and the claim is dropped on every way out of Run. A batch Run holds the
@@ -118,8 +122,9 @@ type PartitionProgress struct {
 // and for a revoked, lost or draining partition, whose final commits it does not
 // show. An empty snapshot does not mean the Run finished. A partition whose
 // topic was recreated or changed its topic id leaves the snapshot too,
-// although this Run still owns it, until a reassignment; Run logs a Warn when
-// it stops such a topic. It is a sample of the
+// although this Run still owns it, until a reassignment; Run logs a Warn in
+// either case: a confirmed recreation stays paused until Run restarts, a
+// fetched topic id mismatch alone resumes on a reassignment. It is a sample of the
 // captured binding: one that a Run that has since returned leaves empty, and it
 // copies state under the Run's lock without holding it across user code, so it
 // is safe from hooks and from an error's Unwrap. It never reads the broker, so
