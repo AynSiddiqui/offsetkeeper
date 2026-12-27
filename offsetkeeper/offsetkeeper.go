@@ -153,10 +153,16 @@ type Config struct {
 	// errors and the records stay uncommitted meanwhile. A fatal code the broker
 	// reports (authorization, for example) still stops Run either way.
 	// A start/reset policy that does not resume at or before the unsettled
-	// record — kgo.ConsumeStartOffset or kgo.ConsumeResetOffset with AtEnd — can
-	// make the next owner skip records a hold left uncommitted after a clean
-	// stop, with no error (Not promised); the default policy resumes at or
-	// before them.
+	// record — kgo.ConsumeStartOffset or kgo.ConsumeResetOffset with AtEnd —
+	// would let the next owner skip records a hold left uncommitted after a
+	// clean stop: Run pins the offset of the first record it receives for a
+	// partition with no checkpoint, committing it before any handler runs, so a
+	// restart redelivers from it (Not promised). Only records at or after a
+	// confirmed pin are protected, per partition, so until the confirmation a
+	// latest-offset policy can still skip, and retention moving the log start
+	// past the checkpoint can still skip. An AdjustFetchOffsetsFn decides the
+	// start itself and sends no pin. The default policy resumes at or before
+	// the unsettled record and sends no pin.
 	// Producer options are not protected: kgo.RequiredAcks(kgo.LeaderAck()) or
 	// kgo.NoAck(), and kgo.DisableIdempotentWrite, weaken the DLQ produce and void
 	// the guarantee that a dead letter is durable before its source is committed.
@@ -317,6 +323,7 @@ type worker struct {
 	// that died, not a misconfiguration (commit.go, transient).
 	proven atomic.Bool
 	urgent chan struct{}              // cap 1: a window just reached half full of settled records, half the byte bound, or a commit pop left that much settled, so commit now
+	pins   bool                       // a start policy that can skip uncommitted records: a start offset past AtStart (AtStart itself, and its NoResetOffset form, do not pin), with no AdjustFetchOffsetsFn deciding the start
 	warned bool                       // MaxConcurrency Warn logged; set on the batch and streaming paths
 	path   path                       // streaming path, selected while the client is created
 	owner  atomic.Pointer[kgo.Client] // the client path was selected on
@@ -760,6 +767,16 @@ func (w *worker) newClient() (*kgo.Client, error) {
 	)
 	cl, err := kgo.NewClient(opts...)
 	w.cl = cl
+	if err == nil {
+		start, _ := cl.OptValue(kgo.ConsumeStartOffset).(kgo.Offset)
+		adjust, _ := cl.OptValue(kgo.AdjustFetchOffsetsFn).(func(context.Context, map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error))
+		// Both AtStart forms read the whole log, so they never skip and need no
+		// pin; the NoResetOffset form starts at the log start too. Any other
+		// start — AtEnd, or AtStart moved past the log start by a positive
+		// Relative — can skip, so it pins. Comparing the whole Offset keeps
+		// AtStart().Relative(positive) pinning.
+		w.pins = start != kgo.NewOffset().AtStart() && start != kgo.NoResetOffset().AtStart() && adjust == nil
+	}
 	return cl, err
 }
 
@@ -779,6 +796,17 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 	if w.sem != nil && len(byPart) > w.cfg.MaxConcurrency && !w.warned {
 		w.warned = true
 		w.cfg.Logger.Warn("offsetkeeper: Config.MaxConcurrency is below the partitions of one poll", "max_concurrency", w.cfg.MaxConcurrency, "partitions", len(byPart))
+	}
+
+	if pins := w.unpinned(byPart); len(pins) > 0 {
+		first := make([]*kgo.Record, 0, len(pins))
+		for tp := range pins {
+			// commitConfirmed commits one past the record it is given.
+			first = append(first, &kgo.Record{Topic: tp.topic, Partition: tp.partition, Offset: byPart[tp][0].Offset - 1, LeaderEpoch: -1})
+		}
+		if err := w.commitBatch(ctx, first, false); err != nil {
+			return fmt.Errorf("offsetkeeper: commit: %w", err)
+		}
 	}
 
 	var (
@@ -852,6 +880,21 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// unpinned returns the partitions of byPart the group has no checkpoint for.
+func (w *worker) unpinned(byPart map[topicPart][]*kgo.Record) map[topicPart]bool {
+	if !w.pins || len(byPart) == 0 {
+		return nil
+	}
+	known := w.cl.CommittedOffsets()
+	out := map[topicPart]bool{}
+	for tp := range byPart {
+		if _, ok := known[tp.topic][tp.partition]; !ok {
+			out[tp] = true
+		}
+	}
+	return out
 }
 
 // commitBatch gives a live batch a separate, bounded wait for kgo to finish

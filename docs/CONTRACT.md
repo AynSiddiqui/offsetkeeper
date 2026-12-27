@@ -10,11 +10,29 @@ cluster, Apache Kafka and Redpanda.
    rebalance, failed commit). A record whose handler returned nil is never
    lost. [IDEMPOTENCY.md](IDEMPOTENCY.md) shows how to live with that.
    Redelivery needs a recoverable source and a start/reset policy that resumes
-   at or before the unsettled record (the default does): a hold lives in
-   memory, and a clean stop can leave no checkpoint, so a latest-offset policy
-   or retention can then skip records, with no error (Not promised).
+   at or before the unsettled record (the default does). A hold lives in
+   memory, and a clean stop can leave no checkpoint: a latest-offset start
+   policy would then skip records a Run received but never committed, so under
+   one (`kgo.ConsumeStartOffset` or `ConsumeResetOffset` past `AtStart`, with no
+   `AdjustFetchOffsetsFn`) Run commits the offset of the first record it
+   receives for a partition with no checkpoint — the pin — before any handler
+   runs, and waits for the broker to confirm it. Where the consumer streams, a
+   refused pin is retried and gates its partition's handlers until confirmed, a
+   fatal code stops `Run`, and a reply for an old era starts nothing; on the
+   batch paths a pin that fails stops `Run` before any handler of that poll.
+   Only records at or after a *confirmed* pin are protected, per partition.
+   Until then — nothing received yet, or the partition lost, revoked or stopped
+   before the confirmation, its final commit refused, `Run` cancelled, or a
+   crash — a latest-offset policy can still skip, with no error (Not promised).
+   With a checkpoint (0 included), with an `AdjustFetchOffsetsFn`, or on the
+   default policy, no pin is sent. Retention can still skip records, with no
+   error (Not promised).
    Proof: `TestCrashBeforeCommitRedelivers`, `TestKafkaKeyIsNotMessageID`,
-   `TestHoldRestartPolicy`, `TestHoldRestartBelowLogStart` (kfake only).
+   `TestHoldRestartPolicy`, `TestHoldRestartBelowLogStart` (kfake only),
+   `TestPinGatesDispatch`, `TestPinRefusedIsRetried`, `TestPinIsolation`,
+   `TestPinRevokeCarriesPin`, `TestPinPendingShutdown`, `TestPinPendingRevoke`,
+   `TestPinNotSent`, `TestPinStartPolicy`, `TestPinBatch`, `TestPinBatchRefused`
+   (kfake only).
 2. **Order within a partition.** With `Ordering: ByPartition` (the default),
    records of one partition are handled one at a
    time in offset order; the next starts only after the previous is settled,
@@ -78,11 +96,14 @@ cluster, Apache Kafka and Redpanda.
    error. When `Run` stops on an error, the settled prefix of every
    partition is committed first, not only the failing one's. A commit error makes
    `Run` return it. Handlers cannot change the committed offset by modifying
-   their record.
+   their record. Under a latest-offset start policy the pin (guarantee 1) is the
+   one commit that is not a settled prefix: on the batch paths it is committed
+   before the batch's handlers, and a pin that fails stops `Run` before any
+   handler of that poll.
    Proof: `TestNoCommitPastFailedRecord`, `TestHandlerReturnOwnsSettlement`,
    `TestErrorExitCommitsOtherPartitions`, `TestBatchErrorCommitsOtherPartitions` (internal),
    `TestCommitErrorStopsRun`, `TestCommitMustConfirmEveryPartition` (kfake only),
-   `TestHandlerCannotMoveCommit`.
+   `TestHandlerCannotMoveCommit`, `TestPinBatchRefused` (kfake only).
    Where the consumer streams (see "Streaming"), commits do not wait for a poll batch:
    guarantee 17 replaces "after each poll batch" and "A commit error makes `Run`
    return it"; the prefix rules stand.
@@ -272,7 +293,11 @@ cluster, Apache Kafka and Redpanda.
     Records settled beyond a gap are handled again after a crash or restart.
     Proof: `TestKeyCommitContiguousPrefix`, `TestCrashRedeliversBeyondPrefix`,
     `TestPrefixSkipsOffsetGaps` (internal). Where the consumer streams, the records
-    received are those of the current ownership of the partition.
+    received are those of the current ownership of the partition. The pin is the
+    one commit that is not a settled prefix: under a latest-offset start policy,
+    the offset of the first record received for a partition with no checkpoint is
+    committed before any handler runs, settling no record (guarantee 1). Proof:
+    `TestPinGatesDispatch`, `TestPinBatch` (kfake only).
 13. **Errors.** A record that cannot be settled (no `DLQTopic`, DLQ
     produce failed, `runtime.Goexit`) stops `Run`: with `ByKey` or where the
     consumer streams the other lanes are cancelled, and every partition's
@@ -313,7 +338,8 @@ cluster, Apache Kafka and Redpanda.
     another attempt is scheduled, never for a `Permanent` error and not once the
     cancel is seen. `OnCommit` fires once per partition per commit attempt, after
     the commit returns or its local wait expires, never for zero records; check
-    `Err` before reading its numbers as committed. On the batch paths it runs on
+    `Err` before reading its numbers as committed. A pin settles no record and
+    fires no `OnCommit` (guarantee 1). On the batch paths it runs on
     `Run`'s goroutine. Where the consumer streams, the committing goroutine waits for
     it, and a late reply fires nothing; `OnWindowFull` fires once each time a
     partition's fetch is paused; `OnDrain` fires once per topic for each revoke,
@@ -326,8 +352,10 @@ cluster, Apache Kafka and Redpanda.
     nor `Cancelled`, but is redelivered. Where the consumer streams,
     `runtime.Goexit` in any hook stops `Run` with an error, except in a hook run
     for an abandoned handler, which is only logged. A slow hook delays the
-    goroutine that waits for it (a slow background `OnCommit` only the next
-    background commit); it must not block. Time spent in hooks is outside the
+    goroutine that waits for it; where the consumer streams, a slow background
+    `OnCommit` delays the next background commit, and with it the first handler
+    of a partition whose pin is not yet confirmed.
+    It must not block. Time spent in hooks is outside the
     time bounds of guarantees 16 and 18, which assume hooks return promptly: a
     slow hook of a revoke can also leave a shutdown no time for its final commit.
     `OnWindowFull` and `OnDrain` never fire on the
@@ -337,6 +365,7 @@ cluster, Apache Kafka and Redpanda.
     `TestNoRetryEventWithoutRetry` (internal), `TestCommitEventMetrics`
     (internal), `TestSettleEventDurations` (internal), `TestCommitHookReportsError`
     (kfake only), `TestStreamingHookLifecycle`, `TestWindowFullHookOncePerPause`,
+    `TestPinBatch`, `TestPinOnCommit` (kfake only),
     `TestDrainHookReasons`, `TestSlowCommitHookDoesNotDelayRevoke`,
     `TestRevokeHookGoexitReleasesPollGate`,
     `TestLostWithoutReassignmentReportsDrain`, `TestLossReachesTakenEras`.
@@ -497,6 +526,14 @@ is guarantee 21.
     failing is an outage, so the commit is retried like the other transient
     connection errors. A dial the system forbids (permission denied) and a fatal
     code the broker reports still stop `Run` either way.
+    A pin (guarantee 1) commits like any other: it carries the member id and
+    generation, a refused or unanswered one is retried by the commit loop while
+    its partition's handlers stay gated, a fatal code stops `Run`, and a reply
+    for an old era dispatches nothing. This retry and gating are streaming; on
+    the batch paths a pin that fails stops `Run` before any handler of that poll
+    (guarantee 4). Proof: `TestPinRefusedIsRetried`,
+    `TestPinPendingShutdown`, `TestPinPendingRevoke`,
+    `TestPinOldEraLateReplyOpensNoGate` (internal).
     No new background commit is sent while an earlier request is still
     outstanding; the final commit of a revoke or shutdown does not wait for it.
     Exception to ordering: any attempt that was sent and not answered, including
@@ -673,15 +710,17 @@ is guarantee 21.
     reports false and 0, unknown what the broker holds from another member, and
     a lost commit reply can leave it behind; it can also be ahead of the broker:
     under guarantee 17 an old unanswered commit may land later and move the
-    offset back, while the field keeps the maximum. `Run` only confirms positive
-    offsets, so 0 is never a checkpoint value. The first unsettled offset is -1
+    offset back, while the field keeps the maximum. A confirmed pin (guarantee 1)
+    counts too, at offset 0 included: it reports true and the pinned offset
+    although no record has settled. The first unsettled offset is -1
     when every record of the window is settled: records held beyond the window
     (`OverflowRecords`) may still be waiting, so -1 does not mean the partition
     has nothing left. `FirstUnsettledAge` runs from the blocking
     record's admission, held time included. `idle` means an empty window, not
     caught up: a partition whose fetch is failing reads idle too. `queued` at
     the head of the window can mean an older era of the partition is still
-    draining, or a slow `OnSettled`. `handling` covers waiting for a
+    draining, an unconfirmed pin gating the partition's first records, or a slow
+    `OnSettled`. `handling` covers waiting for a
     `MaxConcurrency` slot: with every slot held by one partition, the others
     read handling with a growing age although their handlers have not started.
     `stopped` shows only briefly as Run ends: a revoked or lost partition leaves
@@ -703,7 +742,8 @@ is guarantee 21.
     Alert on a stall, not on age alone: `WindowRecords` above 0 with
     `ConfirmedNextOffset` unchanged for minutes. Then diagnose: `SettledPrefixRecords`
     above 0 points to commits; an age growing on the same `FirstUnsettledOffset`
-    points to a hold or slow handler. Partitions a Run should own missing from
+    points to a hold, a slow handler, or an unconfirmed pin — look for the
+    commit warning. Partitions a Run should own missing from
     the snapshot also need attention (a lost group session empties it until the
     member rejoins). `WindowRecords` counts unsettled records too, so above 0
     alone does not establish settlement, and age alone misses commit outages.
@@ -721,7 +761,7 @@ is guarantee 21.
     `TestProgressSealResetsUnwrap`, `TestProgressStartStreamUnwrap`,
     `TestProgressRecreatedPaused`, `TestProgressSealedResetStopsPhase`,
     `TestBatchPathLogsIgnoredProgress`,
-    `TestProgressIDMismatchResumes`.
+    `TestPinProgressConfirmedZero` (kfake only), `TestProgressIDMismatchResumes`.
 
 ## Not promised
 
@@ -745,29 +785,40 @@ is guarantee 21.
   unsettled record (the default does: franz-go starts a group with no
   checkpoint at the beginning of the log). A hold lives in memory: a clean stop
   leaves the held record uncommitted, and can leave the partition with no
-  checkpoint at all. A latest-offset policy (`kgo.ConsumeStartOffset` or
-  `ConsumeResetOffset` with `AtEnd`), or retention moving the log start past
-  the checkpoint and deleting unsettled records at or above it, can then let
-  the next owner skip them, with no error and no dead letter. The resume
-  warning, when there is a checkpoint to compare, compares that checkpoint with
-  the log start, not the position the client finally resumes from, so it cannot
-  say how many surviving records were skipped.
+  checkpoint at all. Under a latest-offset start policy (`kgo.ConsumeStartOffset`
+  or `ConsumeResetOffset` with `AtEnd`) Run closes that case itself: it pins the
+  first offset it receives for a partition with no checkpoint before handling
+  anything, and a restart redelivers from it (guarantee 1). But only records at
+  or after a *confirmed* pin are protected, per partition: until then — nothing
+  received yet, or the partition lost, revoked, its final commit refused, or
+  `Run` cancelled before the confirmation, or a crash — a latest-offset policy
+  may still skip, with no error and no dead letter. Retention moving the log
+  start past the checkpoint and deleting unsettled records at or above it also
+  still skips. The resume warning, when there is a checkpoint to
+  compare, compares that checkpoint with the log start, not the position the
+  client finally resumes from, so it cannot say how many surviving records were
+  skipped.
 
-  Safe recovery for a group with no checkpoint, per partition and across every
-  member: before the stop, note `FirstUnsettledOffset` from each `Progress`
-  snapshot (the snapshot is empty after `Run` returns), commit that offset while
-  the group is empty, then restart. Only a value of 0 or more that is still in
-  the log helps: -1 (a settled window, even with overflow records waiting) names
-  no offset, and an offset below the log start cannot protect the surviving
-  records under a reset to `AtEnd`. With no usable value, restart on the default
-  policy and handle the whole retained log.
+  An `AdjustFetchOffsetsFn` in `ClientOpts` decides the start itself, so Run
+  sends no pin and the manual recovery still applies to it: before the stop,
+  note `FirstUnsettledOffset` from each `Progress` snapshot, per partition and
+  across every member (empty after `Run` returns), commit that offset while the
+  group is empty, then restart; it helps only if your function keeps a committed
+  offset. Only a
+  value of 0 or more that is still in the log helps: -1 (a settled window, even
+  with overflow records waiting) names no offset, and an offset below the log
+  start cannot protect the surviving records under a reset to `AtEnd`. With no
+  usable value, restart on the default policy and handle the whole retained
+  log.
+
   The default policy suits a group that already has a checkpoint, or that wants
   the full log. `ConsumeStartOffset(AtEnd)` matters only with no checkpoint;
   `ConsumeResetOffset(AtEnd)` decides an out-of-range first fetch and also sets
   the start unless a start is set, while, with no checkpoint, an explicit
-  `AtStart` start resumes at the log start. Committing the first received offset of a partition with no
-  checkpoint would close the no-checkpoint case; it needs an issue.
-  Proof: `TestHoldRestartPolicy`, `TestHoldRestartBelowLogStart` (kfake only).
+  `AtStart` start resumes at the log start.
+  Proof: `TestHoldRestartPolicy`, `TestHoldRestartBelowLogStart` (kfake only),
+  `TestPinGatesDispatch`, `TestPinRefusedIsRetried`, `TestPinNotSent`,
+  `TestPinBatch` (kfake only).
 - **Protection when `ClientOpts` weaken acks** (for example `kgo.RequiredAcks`
   below all, or disabling idempotence). Such options void guarantees 3, 7 and 8.
 - **Handler batches longer than the rebalance timeout** (batch paths only). A poll batch, retries

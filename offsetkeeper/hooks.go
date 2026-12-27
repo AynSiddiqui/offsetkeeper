@@ -34,7 +34,8 @@ type Hooks struct {
 	// OnRetry fires when an attempt failed and another is scheduled.
 	OnRetry func(RetryEvent)
 	// OnCommit fires once per partition after each commit attempt, on success or
-	// failure. Where the consumer streams, an attempt whose reply does not arrive in time
+	// failure. A pin (guarantee 1) settles no record and fires no OnCommit. Where
+	// the consumer streams, an attempt whose reply does not arrive in time
 	// is a failure, and the late reply fires nothing.
 	OnCommit func(CommitEvent)
 	// OnWindowFull fires when a partition's fetch is paused because its

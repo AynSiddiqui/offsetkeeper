@@ -61,6 +61,12 @@ func claimsOf(parts []*part) (cs []claim) {
 	for _, p := range parts {
 		if k := prefixLen(p.window); k > 0 && !p.sealed {
 			cs = append(cs, claim{p: p, topicID: p.topicID, epoch: p.window[k-1].rec.LeaderEpoch, ev: commitEvent(p.window, k, nil)})
+		} else if p.pin && !p.sealed && len(p.window) > 0 {
+			// The pin: the group has no checkpoint for this partition, so commit the
+			// offset of the first record received before any handler runs. It settles
+			// no record: Records stays 0.
+			r := p.window[0].rec
+			cs = append(cs, claim{p: p, topicID: p.topicID, epoch: -1, ev: CommitEvent{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset}})
 		}
 	}
 	return cs
@@ -189,7 +195,20 @@ wait:
 			if c.ev.Offset > c.p.committed {
 				c.p.committed = c.ev.Offset
 			}
-			w.popCommitted(c.p, c.ev.Records)
+			// A confirmed commit confirms this era even at offset 0, which no
+			// settled prefix can reach: a pin confirmed at offset 0 (guarantee 1).
+			c.p.confirmed = true
+			if c.ev.Records == 0 {
+				// A pin settles no record and pops nothing: its confirmation only
+				// opens the partition's dispatch gate. A reply for an old era is not
+				// current and never reaches here.
+				c.p.pin = false
+				for k, l := range c.p.lanes {
+					w.dispatch(c.p, k, l)
+				}
+			} else {
+				w.popCommitted(c.p, c.ev.Records)
+			}
 		}
 		// What the window holds now. Nothing pops a detached era's, and its
 		// records may be released already.
@@ -417,6 +436,9 @@ func (w *worker) warnOnce(seen map[string]bool, msg string, c claim) {
 
 func (w *worker) fireCommit(cs []claim) {
 	for _, c := range cs {
+		if c.ev.Records == 0 {
+			continue // a pin settles nothing and fires no OnCommit
+		}
 		runHookWaited(w, "OnCommit", w.cfg.Hooks.OnCommit, c.ev)
 	}
 }
