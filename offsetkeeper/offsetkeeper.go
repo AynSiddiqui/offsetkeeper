@@ -140,22 +140,25 @@ type Config struct {
 	// ClientOpts are extra kgo options (TLS, SASL, tuning). offsetkeeper appends
 	// its own group, commit and rebalance opts last, so those cannot be undone.
 	// Setting a partition callback or an eager balancer keeps the consumer on
-	// the batch path (see ByKey). Where the consumer streams, before this Run has
-	// confirmed a commit, a commit that fails as franz-go would not retry stops
-	// Run: for example an EOF on a connection's first read, often a TLS or SASL
-	// misconfiguration (kgo.AlwaysRetryEOF retries it), or a dial that cannot
-	// succeed (no such host, permission denied). A refused or timed out
-	// connection is retried. Once a commit has succeeded, the configuration is
-	// proven, so a first-read EOF (a broker killed mid-connection) is retried
-	// like the other transient connection errors and the records stay
-	// uncommitted meanwhile; a dial that cannot succeed and a fatal code the
-	// broker reports (authorization, for example) still stop Run.
+	// the batch path (see ByKey). Where the consumer streams, a commit that
+	// fails as franz-go would not retry stops Run: for example an EOF on a
+	// connection's first read from a client where no broker ever answered,
+	// often a TLS or SASL misconfiguration (kgo.AlwaysRetryEOF retries it
+	// always; franz-go retries it itself once any broker of this client has
+	// answered, and for at most a minute per broker), or a dial the system
+	// forbids (permission denied). A refused or timed out connection
+	// is retried. A broker name that does not resolve stops Run only before the
+	// first confirmed commit: once one succeeded, the resolver failing is an
+	// outage, so the commit is retried like the other transient connection
+	// errors and the records stay uncommitted meanwhile. A fatal code the broker
+	// reports (authorization, for example) still stops Run either way.
 	// Producer options are not protected: kgo.RequiredAcks(kgo.LeaderAck()) or
 	// kgo.NoAck(), and kgo.DisableIdempotentWrite, weaken the DLQ produce and void
 	// the guarantee that a dead letter is durable before its source is committed.
 	// The DLQ produce retries a transient failure with a fresh record within its
 	// 30s deadline, so kgo.RecordRetries and kgo.RecordDeliveryTimeout limit one
-	// produce, not the dead letter. Franz-go enforces them, and the deadline, only
+	// produce, not the dead letter; a dead letter still pending at the deadline
+	// can stop Run, on either path. Franz-go enforces them, and the deadline, only
 	// when it can safely fail the record.
 	// Records above ~1 MB need kgo.ProducerBatchMaxBytes in ClientOpts for the
 	// DLQ write, as franz-go defaults to ~1 MB producer batches.

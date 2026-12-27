@@ -3,7 +3,9 @@ package offsetkeeper
 import (
 	"context"
 	"errors"
+	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -183,8 +185,11 @@ func TestLostPartitionDeadLetterKeepsOthers(t *testing.T) {
 }
 
 // Path C: a dead letter that needs a new connection and gets a first-read EOF
-// is produced again once this Run has confirmed a commit; before one, it still
-// stops Run, as a first-read EOF usually means wrong TLS or SASL. The p0 dead
+// is produced again: franz-go v1.22.5 retries the EOF itself once the broker
+// has answered at least once, confirmed commit or not, so the dead letter
+// lands on a retry once the broker recovers and Run does not stop either way.
+// A broker that never answered still fails it, as a TLS or SASL
+// misconfiguration usually means (TestFirstReadEOFClassification). The p0 dead
 // letter lands first so the producer id is loaded and the DLQ connection is
 // up; the idle connection is then reaped (kgo.ConnIdleTimeout) and every
 // produce-path request kills its connection, so a0's dead letter dials a new
@@ -192,7 +197,7 @@ func TestLostPartitionDeadLetterKeepsOthers(t *testing.T) {
 // sent, franz-go would not fail it, and the test would hang in cleanup.
 func TestDeadLetterFirstReadEOF(t *testing.T) {
 	for _, proven := range []bool{false, true} {
-		name := "unproven stops Run"
+		name := "unproven retries too"
 		if proven {
 			name = "proven retries"
 		}
@@ -232,41 +237,125 @@ func TestDeadLetterFirstReadEOF(t *testing.T) {
 			}
 			<-time.After(700 * time.Millisecond) // the live fetch connection dies first
 			g.release("a0")
-			if proven {
-				// While the broker is unreachable the dead letter is produced again:
-				// each attempt dies on the first-read EOF about 2s in. It lands on a
-				// retry once the broker recovers, and Run does not stop. The check
-				// before the fault lifts proves it fired: a0's record settles only
-				// once its dead letter is acked, so an unsettled a0 five seconds in
-				// means only p0's record is in the DLQ. Were the fault not armed, a0's
-				// dead letter would land inside this window and settle the record.
-				// A fresh client cannot make this check while the fault is armed —
-				// even its ApiVersions is killed — so the worker's own state is read.
-				<-time.After(5 * time.Second)
-				if s, n := l.state(0); s != 0 || n != 1 {
-					killOn.Store(false)
-					t.Fatalf("partition 0 holds %d settled of %d records during the outage, want 0 of 1: a0 settled, so its dead letter landed and the fault did not fire", s, n)
-				}
+			// While the broker is unreachable the dead letter is produced again:
+			// each attempt dies on the first-read EOF about 2s in and franz-go
+			// retries it. It lands once the broker recovers, and Run does not
+			// stop. The check before the fault lifts proves it fired: a0's record
+			// settles only once its dead letter is acked, so an unsettled a0 five
+			// seconds in means only p0's record is in the DLQ. Were the fault not
+			// armed, a0's dead letter would land inside this window and settle the
+			// record.
+			<-time.After(5 * time.Second)
+			wantS, wantN := 0, 1 // proven: p0 popped by the proven commit
+			if !proven {
+				wantS, wantN = 1, 2 // p0 settled but uncommitted: nothing has proven yet
+			}
+			if s, n := l.state(0); s != wantS || n != wantN {
 				killOn.Store(false)
-				eventually(t, "the dead letter to land after the retry", func() bool {
-					return len(testenv.Records(t, brokers, dlq)) == 2
-				})
-				if err := l.w.failure(); err != nil {
-					t.Errorf("Run failure = %v, want none", err)
-				}
-				if got := l.committed(0); got != 1 {
+				t.Fatalf("partition 0 holds %d settled of %d records during the outage, want %d of %d: a0 settled, so its dead letter landed and the fault did not fire", s, n, wantS, wantN)
+			}
+			killOn.Store(false)
+			eventually(t, "the dead letter to land after the retry", func() bool {
+				return len(testenv.Records(t, brokers, dlq)) == 2
+			})
+			if err := l.w.failure(); err != nil {
+				t.Errorf("Run failure = %v, want none", err)
+			}
+			if got := l.committed(0); proven {
+				if got != 1 {
 					t.Errorf("committed %d, want 1: nothing past the dead-lettered record", got)
 				}
+			} else if got != -1 {
+				t.Errorf("committed %d, want none: no commit has succeeded yet", got)
+			}
+		})
+	}
+}
+
+// cutDialer answers every dial with "no such host" once cut, and dials for
+// real otherwise: a broker name that stops resolving, as a broker restart in
+// a container does when the resolver answers NXDOMAIN. cutNow also closes the
+// connections it handed out, so the next request must dial: that is when the
+// name matters.
+type cutDialer struct {
+	cut   atomic.Bool
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func (d *cutDialer) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	if d.cut.Load() {
+		return nil, &net.OpError{Op: "dial", Net: network, Err: &net.DNSError{Err: "no such host", Name: addr, IsNotFound: true}}
+	}
+	c, err := new(net.Dialer).DialContext(ctx, network, addr)
+	if err == nil {
+		d.mu.Lock()
+		d.conns = append(d.conns, c)
+		d.mu.Unlock()
+	}
+	return c, err
+}
+
+func (d *cutDialer) cutNow() {
+	d.cut.Store(true)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, c := range d.conns {
+		_ = c.Close() // the connection is cut either way: its Close error is noise
+	}
+	d.conns = nil
+}
+
+// A broker name that stops resolving must not stop a streaming Run that has
+// already confirmed a commit (guarantee 17): the commit fails transiently and
+// is retried, and the Run resumes when the name resolves again. Before the
+// first confirmed commit it stays fatal, as a configuration problem no amount
+// of retrying mends.
+func TestDNSLossAfterCommitKeepsRun(t *testing.T) {
+	for _, proven := range []bool{false, true} {
+		name := "no commit yet, stops Run"
+		if proven {
+			name = "after a commit, Run survives and resumes"
+		}
+		t.Run(name, func(t *testing.T) {
+			shortCommits(t, 500*time.Millisecond)
+			_, brokers, topic := faults(t, 1)
+			var d cutDialer
+			l := consume(t, brokers, topic, testenv.Group(t), liveOpts{opts: []kgo.Opt{kgo.Dialer(d.dial)}})
+			l.assigned(1)
+			l.produce(0, "a0")
+			l.settled(0, 1, 1)
+			if proven {
+				l.w.commitBackground()
+				eventually(t, "a proven commit", func() bool { return l.w.proven.Load() })
+			}
+			l.produce(0, "b1")
+			if proven {
+				l.settled(0, 1, 1) // a0 popped by the commit above
+			} else {
+				l.settled(0, 2, 2)
+			}
+			// The name goes away only once b1 is fetched and settled: with the
+			// connections cut the consumer cannot fetch again until it returns.
+			d.cutNow()
+			l.w.commitBackground()
+			if !proven {
+				stopped(t, l.w, "no such host")
 				return
 			}
-			stopped(t, l.w, "offsetkeeper: dead-letter")
-			killOn.Store(false) // let the cleanup's own clients through
-			var eof *kgo.ErrFirstReadEOF
-			if !errors.As(l.w.failure(), &eof) {
-				t.Errorf("failure %v, want a first-read EOF", l.w.failure())
+			if err := l.w.failure(); err != nil {
+				t.Fatalf("Run failure = %v, want none: a broker name that stops resolving must not stop a proven Run", err)
 			}
-			if got := l.committed(0); got != -1 {
-				t.Errorf("committed %d, want none: nothing was committed", got)
+			if warns := l.buf.lines("level=WARN", "commit failed"); len(warns) == 0 {
+				t.Errorf("log %s; want the failed commit retried", l.buf.String())
+			}
+			d.cut.Store(false)
+			// The committer, not one call: kgo backs a broker off after failed
+			// dials, so the first attempt after the name returns may still fail.
+			l.w.wg.Go(l.w.commitLoop)
+			eventually(t, "the commit to land once the name resolves again", func() bool { return l.committed(0) == 2 })
+			if err := l.w.failure(); err != nil {
+				t.Errorf("Run failure = %v, want none", err)
 			}
 		})
 	}
