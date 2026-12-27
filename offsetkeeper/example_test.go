@@ -78,12 +78,19 @@ func ExampleUnavailable() {
 			// An outage of something the handler needs, not a fault of the record:
 			// hold it instead of dead-lettering it. Where the consumer streams, the
 			// record is repeated until it works or its era ends, uncounted in
-			// MaxAttempts; on the batch paths it counts as an attempt.
+			// MaxAttempts; on the batch paths it counts as an ordinary attempt and
+			// Run stops when they run out.
 			return offsetkeeper.Unavailable(down)
 		}
 		return nil
 	}
-	_ = offsetkeeper.Config{Handler: handler}
+	_ = offsetkeeper.Config{
+		Handler: handler,
+		// PartitionWindow makes this ByPartition Run stream, where an Unavailable
+		// error holds: without it (or on the batch fallback your ClientOpts can
+		// cause) the error counts as an ordinary attempt and Run stops.
+		PartitionWindow: 1000,
+	}
 }
 
 // ExampleProgress samples a streaming Run's checkpoint progress while it goes.
@@ -108,7 +115,7 @@ func ExampleProgress() {
 			case <-t.C:
 				for _, pp := range progress.Snapshot() {
 					log.Printf("%s/%d: %s, first unsettled %d, age %s, confirmed %v at %d",
-						pp.Topic, pp.Partition, pp.State, pp.FirstUnsettledOffset, pp.Age, pp.Confirmed, pp.ConfirmedNextOffset)
+						pp.Topic, pp.Partition, pp.State, pp.FirstUnsettledOffset, pp.FirstUnsettledAge, pp.Confirmed, pp.ConfirmedNextOffset)
 				}
 			}
 		}

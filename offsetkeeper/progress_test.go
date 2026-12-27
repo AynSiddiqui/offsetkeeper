@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -269,10 +270,10 @@ func one(xs []offsetkeeper.PartitionProgress, topic string, partition int32) *of
 }
 
 // TestProgressNilAndUnbound proves Progress is safe while unused: a nil receiver
-// and the zero value return nil from Snapshot, and a Run on the batch path holds
-// the claim only while its client is created and never fills it, so its Snapshot
-// stays empty while the Run is going; the batch fallback of a streaming-eligible
-// Run does the same.
+// and the zero value return nil from Snapshot, a batch ByPartition Run (no
+// window) rejects Config.Progress like MaxConcurrency, and the batch fallback of
+// a streaming-eligible Run holds the claim only while its client is created and
+// never fills it, so its Snapshot stays empty while the Run is going.
 func TestProgressNilAndUnbound(t *testing.T) {
 	var nilP *offsetkeeper.Progress
 	if got := nilP.Snapshot(); got != nil {
@@ -286,21 +287,15 @@ func TestProgressNilAndUnbound(t *testing.T) {
 	e.Produce(t, "b1", 5)
 	var p offsetkeeper.Progress
 
-	// The batch path: ByPartition without a window.
+	// The batch path: ByPartition without a window rejects Config.Progress.
 	cfg := e.Cfg(func(_ context.Context, r *kgo.Record) error { return nil })
 	cfg.PartitionWindow = 0 // the batch path
 	cfg.Progress = &p
-	r := harness.Start(t, ctx, cfg)
-	testenv.Eventually(t, harness.WaitFor, func() bool { return e.Drained(t) }, "the batch Run to drain")
-	if got := p.Snapshot(); len(got) != 0 {
-		t.Errorf("batch Run Snapshot = %v, want empty", got)
-	}
-	r.Cancel()
-	if err := r.Wait(t, harness.WaitFor); err != nil {
-		t.Fatalf("Run = %v, want nil", err)
+	if err := offsetkeeper.Run(ctx, cfg); err == nil || !strings.Contains(err.Error(), "Config.Progress") {
+		t.Errorf("Run on the batch path with Config.Progress = %v, want a validation error naming Config.Progress", err)
 	}
 	if got := p.Snapshot(); len(got) != 0 {
-		t.Errorf("batch Run after return Snapshot = %v, want empty", got)
+		t.Errorf("rejected batch Run Snapshot = %v, want empty", got)
 	}
 
 	// The batch fallback of a streaming-eligible Run: a callback of the caller's.
@@ -360,7 +355,7 @@ func TestProgressUnavailableHold(t *testing.T) {
 	var pp *offsetkeeper.PartitionProgress
 	testenv.Eventually(t, harness.WaitFor, func() bool {
 		pp = one(p.Snapshot(), topic, 0)
-		return pp != nil && pp.State == offsetkeeper.StateUnavailable && pp.FirstUnsettledOffset == 5
+		return pp != nil && pp.State == offsetkeeper.ProgressUnavailable && pp.FirstUnsettledOffset == 5
 	}, "offset 5 held against the outage")
 	// Records 4 to 7 are the uncommitted ones whatever a commit has popped by
 	// now: the window stays full while the hold keeps records beyond it, and
@@ -368,7 +363,7 @@ func TestProgressUnavailableHold(t *testing.T) {
 	if pp.WindowRecords != 2 {
 		t.Errorf("WindowRecords = %d, want 2 (the window stays full while the hold keeps records beyond it)", pp.WindowRecords)
 	}
-	if n := pp.WindowRecords + pp.HeldRecords; n != 3 && n != 4 {
+	if n := pp.WindowRecords + pp.OverflowRecords; n != 3 && n != 4 {
 		t.Errorf("window + held = %d records, want 3 or 4 (records 4 to 7, minus any committed prefix)", n)
 	}
 	if pp.BufferedBytes < 9 || pp.BufferedBytes > 12 {
@@ -377,17 +372,17 @@ func TestProgressUnavailableHold(t *testing.T) {
 	if !pp.Paused {
 		t.Error("Paused = false, want true while the window is full")
 	}
-	if pp.Age <= 0 {
-		t.Errorf("Age = %s, want a duration since the admission", pp.Age)
+	if pp.FirstUnsettledAge <= 0 {
+		t.Errorf("FirstUnsettledAge = %s, want a duration since the admission", pp.FirstUnsettledAge)
 	}
-	age1 := pp.Age
+	age1 := pp.FirstUnsettledAge
 	pause(ctx, 150*time.Millisecond)
 	pp2 := one(p.Snapshot(), topic, 0)
-	if pp2 == nil || pp2.Age <= age1 {
-		t.Errorf("Age = %s then %s, want it to grow since the admission", age1, pp2Age(pp2))
+	if pp2 == nil || pp2.FirstUnsettledAge <= age1 {
+		t.Errorf("FirstUnsettledAge = %s then %s, want it to grow since the admission", age1, pp2Age(pp2))
 	}
 	testenv.Eventually(t, harness.WaitFor, func() bool { return held.Load() >= 2 }, "the hold to retry")
-	if pp3 := one(p.Snapshot(), topic, 0); pp3 == nil || (pp3.State != offsetkeeper.StateUnavailable && pp3.State != offsetkeeper.StateHandling) {
+	if pp3 := one(p.Snapshot(), topic, 0); pp3 == nil || (pp3.State != offsetkeeper.ProgressUnavailable && pp3.State != offsetkeeper.ProgressHandling) {
 		t.Errorf("state while held = %q, want unavailable (or a try in flight)", pp3State(pp3))
 	}
 }
@@ -397,7 +392,7 @@ func pp2Age(pp *offsetkeeper.PartitionProgress) string {
 	if pp == nil {
 		return "<gone>"
 	}
-	return pp.Age.String()
+	return pp.FirstUnsettledAge.String()
 }
 
 func pp3State(pp *offsetkeeper.PartitionProgress) string {
@@ -493,16 +488,16 @@ func TestProgressStates(t *testing.T) {
 		gotRetry := slices.Clone(retryAt)
 		gotHdlr := inHdlr
 		mu.Unlock()
-		if !slices.Equal(gotRetry, []string{offsetkeeper.StateBackoff, offsetkeeper.StateUnavailable}) {
+		if !slices.Equal(gotRetry, []string{offsetkeeper.ProgressBackoff, offsetkeeper.ProgressUnavailable}) {
 			t.Errorf("states seen from OnRetry = %v, want [backoff unavailable]", gotRetry)
 		}
-		if gotHdlr != offsetkeeper.StateHandling {
+		if gotHdlr != offsetkeeper.ProgressHandling {
 			t.Errorf("state seen from the third handler try = %q, want handling", gotHdlr)
 		}
 		// The settled prefix and the first unsettled record: a-0 settled before
 		// the holder, a-2 settled past it but not in the prefix.
 		pp := one(p.Snapshot(), e.Topic, 0)
-		if pp == nil || pp.FirstUnsettledOffset != 1 || pp.SettledPrefixRecords != 1 || pp.State != offsetkeeper.StateHandling {
+		if pp == nil || pp.FirstUnsettledOffset != 1 || pp.SettledPrefixRecords != 1 || pp.State != offsetkeeper.ProgressHandling {
 			t.Errorf("snapshot = %+v, want first unsettled 1, prefix 1, handling", pp)
 		}
 		if pp != nil && pp.WindowRecords != 4 {
@@ -558,7 +553,7 @@ func TestProgressStates(t *testing.T) {
 		mu.Lock()
 		gs, gu := gotState, gotUnset
 		mu.Unlock()
-		if gs != offsetkeeper.StateQueued || gu != 1 {
+		if gs != offsetkeeper.ProgressQueued || gu != 1 {
 			t.Errorf("state = %q, first unsettled = %d, want queued and 1", gs, gu)
 		}
 		releaseOnce.Do(func() { close(release) }) // before the drain wait: the hook holds the lane
@@ -598,7 +593,7 @@ func TestProgressStates(t *testing.T) {
 		t.Cleanup(r.Cancel)
 		<-heldOrDie(t, held)
 		pp := one(p.Snapshot(), topic, 0)
-		if pp == nil || pp.State != offsetkeeper.StateDeadLetter || pp.FirstUnsettledOffset != 0 {
+		if pp == nil || pp.State != offsetkeeper.ProgressDeadLetter || pp.FirstUnsettledOffset != 0 {
 			t.Errorf("snapshot = %+v, want dead-letter at offset 0", pp)
 		}
 		releaseOnce.Do(func() { close(release) })
@@ -664,7 +659,7 @@ func TestProgressWaitingForCommit(t *testing.T) {
 	var pp *offsetkeeper.PartitionProgress
 	testenv.Eventually(t, harness.WaitFor, func() bool {
 		pp = one(p.Snapshot(), topic, 0)
-		return pp != nil && pp.State == offsetkeeper.StateWaitingCommit &&
+		return pp != nil && pp.State == offsetkeeper.ProgressWaitingForCommit &&
 			pp.FirstUnsettledOffset == -1 && pp.SettledPrefixRecords == n &&
 			pp.WindowRecords == n && !pp.Confirmed && pp.ConfirmedNextOffset == 0
 	}, "the settled window to wait for its commit")
@@ -709,7 +704,7 @@ func TestProgressRevokeAndLoss(t *testing.T) {
 	a := harness.Start(t, ctx, aCfg)
 	testenv.Eventually(t, harness.WaitFor, func() bool {
 		pp := one(p.Snapshot(), e.Topic, 0)
-		return pp != nil && pp.State == offsetkeeper.StateHandling && pp.FirstUnsettledOffset == 0
+		return pp != nil && pp.State == offsetkeeper.ProgressHandling && pp.FirstUnsettledOffset == 0
 	}, "A to hold offset 0 of partition 0")
 
 	b := harness.Start(t, ctx, e.Cfg(func(_ context.Context, r *kgo.Record) error { return nil }))
@@ -742,7 +737,7 @@ func TestProgressRevokeAndLoss(t *testing.T) {
 		t.Errorf("fresh era of partition %d: Confirmed = %v, ConfirmedNextOffset = %d, want false and 0", moved, pp.Confirmed, pp.ConfirmedNextOffset)
 	}
 	for _, n := range []int32{0, 1} {
-		if pp := one(p.Snapshot(), e.Topic, n); pp.State != offsetkeeper.StateIdle || pp.FirstUnsettledOffset != -1 {
+		if pp := one(p.Snapshot(), e.Topic, n); pp.State != offsetkeeper.ProgressIdle || pp.FirstUnsettledOffset != -1 {
 			t.Errorf("state of partition %d = %q at %d, want idle at -1 (everything committed, nothing left to handle)", n, pp.State, pp.FirstUnsettledOffset)
 		}
 	}
@@ -809,7 +804,7 @@ func TestProgressAfterRun(t *testing.T) {
 		cfg.Progress = &p
 		r := harness.Start(t, ctx, cfg)
 		heldOrDie(t, held)
-		if pp := one(p.Snapshot(), e.Topic, 0); pp == nil || pp.State != offsetkeeper.StateHandling {
+		if pp := one(p.Snapshot(), e.Topic, 0); pp == nil || pp.State != offsetkeeper.ProgressHandling {
 			t.Errorf("snapshot = %+v, want the held record handling", pp)
 		}
 		r.Cancel() // the shutdown drains the held record and commits nothing past it
@@ -851,7 +846,7 @@ func TestProgressReuse(t *testing.T) {
 	t.Cleanup(r.Cancel)
 	testenv.Eventually(t, harness.WaitFor, func() bool {
 		pp := one(p.Snapshot(), e.Topic, 0)
-		return pp != nil && pp.State == offsetkeeper.StateHandling
+		return pp != nil && pp.State == offsetkeeper.ProgressHandling
 	}, "the first Run to hold offset 0")
 
 	// A second Run while the first holds the Progress: an error, before any

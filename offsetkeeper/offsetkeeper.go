@@ -228,12 +228,13 @@ type Config struct {
 	// hooks. One Progress serves one running Run: a Run claims it before it
 	// creates its client, so a Run whose Progress is in use returns an error
 	// without creating one, and the claim is dropped on every way out of Run. A
-	// batch Run holds the claim only while its client is created, then releases
-	// it: the batch path never fills the Progress, so its Snapshot stays empty
-	// (no validation error), unless another Run claims the released Progress
-	// after the batch Run releases it. Use one Progress per Run. The zero value
-	// and a nil receiver are ready: Snapshot returns nil while no streaming Run
-	// fills it. Do not copy a Progress once it is in use.
+	// batch ByPartition Run (PartitionWindow 0) rejects it, like MaxConcurrency;
+	// the batch fallback of a streaming Run ignores it, named in the same Warn
+	// log as the other ignored settings, and its Snapshot stays empty unless
+	// another Run claims the released Progress after the batch Run releases it.
+	// Use one Progress per Run. The detail is guarantee 21 of docs/CONTRACT.md.
+	// The zero value and a nil receiver are ready: Snapshot returns nil while no
+	// streaming Run fills it. Do not copy a Progress once it is in use.
 	Progress *Progress
 }
 
@@ -262,10 +263,11 @@ func (c Config) withDefaults() (Config, error) {
 		return c, fmt.Errorf("offsetkeeper: Config.PartitionWindowBytes must be >= 0, got %d", c.PartitionWindowBytes)
 	case c.DrainTimeout < 0:
 		return c, fmt.Errorf("offsetkeeper: Config.DrainTimeout must be >= 0, got %s", c.DrainTimeout)
-	case c.Ordering == ByPartition && c.PartitionWindow == 0 && (c.MaxConcurrency != 0 || c.DrainTimeout != 0 || c.PartitionWindowBytes != 0):
-		// The batch path has no handler cap, no drain timeout and no byte bound:
-		// the combination would silently do nothing, so refuse it instead.
-		return c, fmt.Errorf("offsetkeeper: Config.MaxConcurrency, Config.DrainTimeout and Config.PartitionWindowBytes are rejected with ByPartition unless Config.PartitionWindow is set (ByPartition streams only then); set PartitionWindow to stream, or leave them 0 for the batch path")
+	case c.Ordering == ByPartition && c.PartitionWindow == 0 && (c.MaxConcurrency != 0 || c.DrainTimeout != 0 || c.PartitionWindowBytes != 0 || c.Progress != nil):
+		// The batch path has no handler cap, no drain timeout, no byte bound and
+		// never fills the Progress: the combination would silently do nothing, so
+		// refuse it instead. The batch fallback of a streaming Run keeps the log.
+		return c, fmt.Errorf("offsetkeeper: Config.MaxConcurrency, Config.DrainTimeout, Config.PartitionWindowBytes and Config.Progress are rejected with ByPartition unless Config.PartitionWindow is set (ByPartition streams only then); set PartitionWindow to stream, or leave them unset for the batch path")
 	case c.DLQTopic != "" && slices.Contains(c.Topics, c.DLQTopic):
 		// A dead letter would be consumed again, fail again and be re-dead-lettered forever.
 		return c, fmt.Errorf("offsetkeeper: Config.DLQTopic %q must not be in Config.Topics", c.DLQTopic)
