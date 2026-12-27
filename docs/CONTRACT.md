@@ -731,7 +731,9 @@ is guarantee 21.
   is the contiguous prefix, so a restart handles those records again.
 - **Redelivery after a failed final commit.** A final commit that fails
   transiently — a timeout, a retriable code, or a dropped connection — leaves
-  its records settled but uncommitted: a revoke logs the failure and keeps
+  its records settled and not confirmed committed (a lost reply means the broker
+  may have committed them, so read the stored offset before you replay): a
+  revoke logs the failure and keeps
   `Run` going (guarantee 16), while a shutdown returns it (guarantee 18). A
   refusal because ownership moved is logged too. The next owner may handle
   those records again, or skip them with a latest-offset policy or retention.
@@ -751,14 +753,19 @@ is guarantee 21.
   the log start, not the position the client finally resumes from, so it cannot
   say how many surviving records were skipped.
 
-  Safe recovery for a group with no checkpoint: before the stop, note
-  `FirstUnsettledOffset` from a `Progress` snapshot (the snapshot is empty after
-  `Run` returns), commit that offset while the group is empty, then restart.
+  Safe recovery for a group with no checkpoint, per partition and across every
+  member: before the stop, note `FirstUnsettledOffset` from each `Progress`
+  snapshot (the snapshot is empty after `Run` returns), commit that offset while
+  the group is empty, then restart. Only a value of 0 or more that is still in
+  the log helps: -1 (a settled window, even with overflow records waiting) names
+  no offset, and an offset below the log start cannot protect the surviving
+  records under a reset to `AtEnd`. With no usable value, restart on the default
+  policy and handle the whole retained log.
   The default policy suits a group that already has a checkpoint, or that wants
   the full log. `ConsumeStartOffset(AtEnd)` matters only with no checkpoint;
   `ConsumeResetOffset(AtEnd)` decides an out-of-range first fetch and also sets
-  the start unless a start is set, while an explicit `AtStart` start resumes at
-  the log start. Committing the first received offset of a partition with no
+  the start unless a start is set, while, with no checkpoint, an explicit
+  `AtStart` start resumes at the log start. Committing the first received offset of a partition with no
   checkpoint would close the no-checkpoint case; it needs an issue.
   Proof: `TestHoldRestartPolicy`, `TestHoldRestartBelowLogStart` (kfake only).
 - **Protection when `ClientOpts` weaken acks** (for example `kgo.RequiredAcks`
