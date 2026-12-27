@@ -104,7 +104,7 @@ type PartitionProgress struct {
 	WindowRecords int
 	// OverflowRecords is the records held beyond a full window.
 	OverflowRecords int
-	// BufferedBytes is the key and value bytes of the window and the held records.
+	// BufferedBytes is the key and value bytes of the window and the overflow records.
 	BufferedBytes int
 	// Paused reports whether the partition's fetch is paused. A partition of a
 	// recreated topic reports true from its reassignment on, until Run restarts.

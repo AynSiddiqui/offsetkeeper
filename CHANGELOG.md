@@ -28,6 +28,7 @@ Upgrade note: no existing exported identifier changed, but the default `ByPartit
 - A streaming Run also sends a background commit at once when the commit just confirmed leaves half a window settled at the head of a partition (with `ByPartition`, or half its byte bound settled): records that settled while that commit was in flight no longer wait out the 100ms floor. Contract guarantee 17.
 - A streaming `ByPartition` Run also sends a background commit at once when half its 4 MiB byte bound has settled at the head, and with `Config.PartitionWindowBytes` set either ordering does the same at half that bound. Contract guarantee 17.
 - The 500ms `kgo.FetchMaxWait` that v0.6.0 set for streaming `ByKey` now applies to every Run, the batch path of the default `ByPartition` included. A `ClientOpts` value still wins.
+- The batch-path fallback log is `Warn` instead of `Info` when it ignores a setting you set (`Config.PartitionWindow`, `Config.PartitionWindowBytes`, `Config.DrainTimeout`, `Config.Progress`). This also reaches v0.6.0 `ByKey` Runs that set `Config.PartitionWindow` or `Config.DrainTimeout` and keep the batch path, for example under KIP-848 (`kgo.ServerSideBalancer()`).
 
 ### Known issues
 
