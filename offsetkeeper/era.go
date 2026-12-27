@@ -52,6 +52,10 @@ type part struct {
 
 	warnedSkip int64 // the log start this ownership last warned about; 0 for none
 
+	// holdLast is the time of the partition's last held dead-letter Warn: at
+	// most one per 10s while a dead letter is held. w.mu guards it.
+	holdLast time.Time
+
 	topicID [16]byte // its records' topic id, zero while it commits by name
 
 	// pin is set while the group has no checkpoint for the partition and none of
@@ -84,6 +88,16 @@ func isClosed(c <-chan struct{}) bool {
 	default:
 		return false
 	}
+}
+
+// holdLogAt reports whether p's held dead letter may Warn now: at most once per
+// 10s. w.mu is held.
+func (p *part) holdLogAt(now time.Time) bool {
+	if p.holdLast.IsZero() || now.Sub(p.holdLast) >= 10*time.Second {
+		p.holdLast = now
+		return true
+	}
+	return false
 }
 
 // startStream readies the streaming state. It must come before the client is
@@ -633,7 +647,7 @@ type outcome struct {
 // still takes results. It reports whether the lane may go on.
 func (w *worker) runRecord(p *part, it *item) bool {
 	// The child works on a copy: a late or abandoned one never touches the ledger.
-	own := &item{rec: it.rec, admitted: it.admitted, ended: p.ended, phase: it.phase}
+	own := &item{rec: it.rec, admitted: it.admitted, ended: p.ended, phase: it.phase, part: p}
 	res := make(chan outcome, 1)
 	go w.settleChild(p, own, res)
 	var o outcome

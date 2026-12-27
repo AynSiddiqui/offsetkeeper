@@ -41,7 +41,7 @@ Source: [Code Review Comments: contexts](https://go.dev/wiki/CodeReviewComments#
 
 ## Concurrency and goroutine ownership
 - Prefer synchronous functions; the caller adds concurrency.
-- Every `go` statement has one owner that waits for it (`sync.WaitGroup` or `errgroup`) and a documented stop condition (ctx cancellation or channel close).
+- Every `go` statement has one owner that waits for it (`sync.WaitGroup` or `errgroup`) and a documented stop condition (ctx cancellation or channel close). The exception: the dead-letter hold's produce goroutine is not waited for; it ends at the DLQ's answer, when franz-go fails the record on its cancelled context, or at the client's close, and `kgo.MaxBufferedRecords` bounds how many outlive their hold.
 - No goroutines in `init` or package-level vars.
 - Data crosses goroutines by channel or by a result slot written by one goroutine and read after `Wait` (see `laneResult`). A mutex is fine for a small guarded value; document what it guards.
 - Document concurrency safety on every exported type: safe for concurrent use or not.
@@ -110,11 +110,11 @@ Source: [Uber: performance](https://github.com/uber-go/guide/blob/master/style.m
 ## Reliability rules for this library
 These come from CONTRACT.md and are never traded for convenience.
 1. **Never commit past unsettled.** An offset is committed only for a contiguous prefix of settled records (handled without error, or DLQ-acked) per partition. A failed record without DLQ, a skipped record, or an in-flight record blocks its partition's commit.
-2. **DLQ write is acked before the source commit.** If the DLQ cannot be written, `Run` stops with an error; it never drops the record.
+2. **DLQ write is acked before the source commit.** If the DLQ cannot be written, `Run` stops with an error; it never drops the record. Exception: with `Config.HoldDLQ` on a streaming path, `Run` holds a dead letter the DLQ has not acked instead of stopping: the record stays unsettled, its partition's commit still waits for the ack, and the era's end (revoke, loss, reset, shutdown) ends the hold — an ack already in when the try ends may still settle it, one arriving later settles nothing; the ack-before-commit rule itself never bends.
 3. **Every wait has a `ctx` or a timeout.** Network calls, commits, DLQ produce, retries and shutdown. Commits ignore the run `ctx` on shutdown, so they carry their own timeout.
 4. **Handlers may see a record twice.** Document it; never promise exactly-once.
 5. **A handler panic is a failed attempt; `runtime.Goexit` is a terminal failure.** Neither crashes the process or counts as success: a panic triggers retry/DLQ, whereas `runtime.Goexit` halts `Run` with an error while preserving earlier settled commits.
-6. **Retries and backoff are bounded** (`MaxAttempts`, capped backoff) and must fit the group rebalance timeout; document the budget.
+6. **Retries and backoff are bounded** (`MaxAttempts`, capped backoff) and must fit the group rebalance timeout; document the budget. Exception: a `Config.HoldDLQ` hold retries its dead letter for as long as its era lives — franz-go's own record retries plus a capped, cancellable backoff between fresh records, with no time bound of its own; the wait ends with the era (guarantees 16 and 18), and `Config.HoldDLQ`'s doc comment names the cost.
 7. **Shutdown order:** stop polling, wait for goroutines, commit settled offsets, close the client.
 8. **Weakening options are documented, not hidden.** If a user can void a guarantee through `ClientOpts`, the doc comment says which options.
 

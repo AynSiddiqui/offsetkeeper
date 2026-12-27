@@ -136,7 +136,29 @@ type Config struct {
 	// not be in Topics (rejected); if ClientOpts adds kgo.ConsumeRegex, make the
 	// pattern exclude it, since that cannot be checked here.
 	DLQTopic string
-	Logger   *slog.Logger // nil means slog.Default()
+	// HoldDLQ holds a dead letter the DLQ has not acknowledged, where the
+	// consumer streams, instead of stopping Run when the DLQ produce passes its
+	// 30s deadline: the produce stays outstanding, one record at a time, retried
+	// with a fresh record on a transient answer and a capped, cancellable
+	// backoff, while Run goes on. A full kgo buffer blocks the produce's
+	// goroutine, not the hold, and producing resumes when space opens; a caller's
+	// kgo produce hook may run shortly after Run returns. The record stays unsettled and its partition's commit
+	// waits for the ack; other partitions commit; Progress keeps showing
+	// dead-letter. Run logs a Warn when the hold starts, at the 30s deadline,
+	// then about every 30s per held record, at most one per 10s per partition
+	// ownership; it names err only when the hold saw one, and the DLQ's own
+	// refusal is franz-go's to keep, so set kgo.WithLogger to see the cause.
+	// A fatal code, an unknown topic and ErrRecordTimeout still stop Run at
+	// once. A revoke, a loss, a log reset or a shutdown ends
+	// the held try with the era, within the drain and shutdown bounds: an ack
+	// already in when the try ends may still settle the record — the dead letter
+	// is durable, so the commit is safe — and one arriving later settles
+	// nothing. A lost or revoked era's held dead letters can stay in franz-go's
+	// buffer until the DLQ answers and land later as duplicates. Requires
+	// DLQTopic: Run rejects it without one, and when the Run takes a batch path.
+	// false (the default) keeps the 30s deadline and stops Run as before.
+	HoldDLQ bool
+	Logger  *slog.Logger // nil means slog.Default()
 	// ClientOpts are extra kgo options (TLS, SASL, tuning). offsetkeeper appends
 	// its own group, commit and rebalance opts last, so those cannot be undone.
 	// Setting a partition callback or an eager balancer keeps the consumer on
@@ -169,7 +191,8 @@ type Config struct {
 	// The DLQ produce retries a transient failure with a fresh record within its
 	// 30s deadline, so kgo.RecordRetries and kgo.RecordDeliveryTimeout limit one
 	// produce, not the dead letter; a dead letter still pending at the deadline
-	// can stop Run, on either path. Franz-go enforces them, and the deadline, only
+	// can stop Run, on either path, unless Config.HoldDLQ holds it where the
+	// consumer streams. Franz-go enforces them, and the deadline, only
 	// when it can safely fail the record.
 	// Records above ~1 MB need kgo.ProducerBatchMaxBytes in ClientOpts for the
 	// DLQ write, as franz-go defaults to ~1 MB producer batches.
@@ -279,6 +302,9 @@ func (c Config) withDefaults() (Config, error) {
 		// never fills the Progress: the combination would silently do nothing, so
 		// refuse it instead. The batch fallback of a streaming Run keeps the log.
 		return c, fmt.Errorf("offsetkeeper: Config.MaxConcurrency, Config.DrainTimeout, Config.PartitionWindowBytes and Config.Progress are rejected with ByPartition unless Config.PartitionWindow is set (ByPartition streams only then); set PartitionWindow to stream, or leave them unset for the batch path")
+	case c.HoldDLQ && c.DLQTopic == "":
+		// There is no dead letter to hold: the record would only stop Run.
+		return c, errors.New("offsetkeeper: Config.HoldDLQ requires Config.DLQTopic")
 	case c.DLQTopic != "" && slices.Contains(c.Topics, c.DLQTopic):
 		// A dead letter would be consumed again, fail again and be re-dead-lettered forever.
 		return c, fmt.Errorf("offsetkeeper: Config.DLQTopic %q must not be in Config.Topics", c.DLQTopic)
@@ -431,6 +457,7 @@ type item struct {
 	settledAt         time.Time
 	ended             <-chan struct{} // streaming: closed once the first attempt may not start
 	phase             *uint32         // streaming: the phase cell [Progress.Snapshot] reads, shared with the child; nil unless Config.Progress is set
+	part              *part           // streaming: the era holding the record, for its per-partition hold log; nil on the batch path
 }
 
 // laneResult is one lane's outcome for a batch. Each lane goroutine writes only
@@ -547,6 +574,12 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	if w.path.err != nil {
 		return w.path.err
+	}
+	if w.cfg.HoldDLQ && !w.path.on {
+		// A held dead letter is a streaming feature: the batch paths keep the
+		// 30s deadline and the stop it ends in. The deferred close cleans the
+		// client up; nothing was polled.
+		return fmt.Errorf("offsetkeeper: Config.HoldDLQ needs the streaming path, but this Run takes the batch path: %s", w.path.why)
 	}
 	w.logPath()
 	if w.path.on {
@@ -1214,7 +1247,12 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 	if it.phase != nil {
 		atomic.StoreUint32(it.phase, phaseDeadLetter) // the produce below may wait
 	}
-	if derr := w.deadLetter(ctx, r, attempts, err); derr != nil {
+	if derr := w.deadLetter(ctx, it, attempts, err); derr != nil {
+		if derr == errEraEnded {
+			// The era ended while the dead letter was held: the record stays
+			// unsettled, nothing commits past it, and a late ack settles nothing.
+			return attempts, false, false, nil
+		}
 		if ctx.Err() != nil {
 			if !isCancel(derr) {
 				it.lastErr = errors.Join(err, derr) // r stays unsettled; logLate may report why
