@@ -27,12 +27,6 @@ jobs:
         # The harness starts and stops its own okw-fo-* cluster (on first use);
         # every object carries OKW_FO_RUN in its name.
         run: go test -tags failover -count=1 -timeout 27m -v ./test/failover/
-      - name: remove the cluster if a run left it behind
-        # down removes exactly the containers and network whose names carry
-        # this job's run id, so this step can never see another run's cluster,
-        # even if the test process was killed before its own teardown.
-        if: always()
-        run: ./test/failover/cluster.sh down
       - name: remove the restart project if a run left it behind
         # The restart test's t.Cleanup removes it; if the process was killed
         # first, this matches exactly this job's compose project — the
@@ -45,3 +39,9 @@ jobs:
           nids=$(docker network ls -q --filter "label=com.docker.compose.project=$proj") || exit 1
           [ -z "$nids" ] || docker network rm $nids
           docker image rm "$proj-consumer" 2>/dev/null || true
+      - name: remove the cluster if a run left it behind
+        # down removes exactly the containers and network whose names carry
+        # this job's run id, so this step can never see another run's cluster,
+        # even if the test process was killed before its own teardown.
+        if: always()
+        run: ./test/failover/cluster.sh down

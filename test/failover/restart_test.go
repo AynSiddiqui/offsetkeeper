@@ -19,8 +19,8 @@ import (
 )
 
 // The restart test's fixed settings. restartPort is the broker's host-side
-// listener, fixed as the chaos cluster's 29091-29093 are: a second concurrent
-// run fails to bind it instead of colliding on names. restartRecords is
+// listener, fixed as the chaos cluster's 29091-29093 are: one of two concurrent
+// runs fails to bind it instead of colliding on names. restartRecords is
 // produced before the restart; at the probe's 10ms stand-in for handler work
 // the whole backlog settles in about 10s, less than restartHold, so what keeps
 // the commit loop retrying while the broker is away is the uncommitted prefix
@@ -294,10 +294,24 @@ func TestBrokerRestartStreaming(t *testing.T) {
 	if err := compose("stop", "kafka"); err != nil {
 		t.Fatalf("compose stop kafka: %v", err)
 	}
+	// The evidence is ordered: what the probe counted before the cut does not
+	// prove this outage was met, so only failures from here on count.
+	before, ok := readRestartReport(statePath)
+	if !ok {
+		t.Fatalf("no state file at %s after the broker stopped", statePath)
+	}
 	if err := compose("kill", "-s", "USR1", "consumer"); err != nil {
 		t.Fatalf("compose kill -s USR1 consumer: %v", err)
 	}
 	holdFor(restartHold)
+	during, ok := readRestartReport(statePath)
+	if !ok {
+		t.Fatalf("no state file at %s during the outage", statePath)
+	}
+	if !during.RunReturned && (during.CommitNotFound <= before.CommitNotFound || during.MaxCommitted >= restartRecords) {
+		t.Errorf("the fault was never met: during the outage NXDOMAIN commit failures went %d -> %d with %d of %d committed, so this run proves nothing about the fix",
+			before.CommitNotFound, during.CommitNotFound, during.MaxCommitted, restartRecords)
+	}
 	if err := compose("start", "kafka"); err != nil {
 		t.Fatalf("compose start kafka: %v", err)
 	}
@@ -335,9 +349,6 @@ func TestBrokerRestartStreaming(t *testing.T) {
 	}
 	for _, v := range rep.Violations {
 		t.Errorf("commit or record violation: %s", v)
-	}
-	if rep.CommitNotFound == 0 {
-		t.Errorf("the fault was never met: no commit failed with a NXDOMAIN during the outage, so this run proves nothing about the fix")
 	}
 	if rep.Commits == 0 {
 		t.Errorf("the probe never committed")

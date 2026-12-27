@@ -58,8 +58,8 @@ own single-node compose project (`okw-restart-<run id>`, removed by
 `t.Cleanup` and by the workflow's `always` step), produces 1000 records, and
 streams them with a probe container that dials the broker's network alias
 (`kafka.okw-restart-<run id>.example`) from inside the Docker network. The
-broker's host-side listener is the fixed `127.0.0.1:29094`, so a second
-concurrent run fails to bind it instead of colliding on names. After the
+broker's host-side listener is the fixed `127.0.0.1:29094`, so of two
+concurrent runs, one fails to bind it instead of colliding on names. After the
 first confirmed commit it stops the broker — the alias leaves the resolver and
 answers a real NXDOMAIN — and cuts the client's connections, so the commit
 loop meets the vanished name instead of hanging on a zombie connection. The
@@ -83,8 +83,8 @@ passes it to every `cluster.sh` invocation, so `down` removes exactly the
 names carrying this run's id — no other run's container or network can be
 matched. The restart test's cleanup matches only its own compose project (the
 workflow's `always` step matches the same project by its Compose label), and
-the host ports stay fixed (`localhost:29091-29093` and `29094`): a second
-concurrent run fails to start instead of colliding on names, and its teardown
+the host ports stay fixed (`localhost:29091-29093` and `29094`): of two
+concurrent runs, one fails to start instead of colliding on names, and its teardown
 removes only its own (usually no) names. `down` treats an already-absent object
 as success and returns non-zero if anything with the run id still exists
 afterwards or docker cannot be queried; `TestMain` fails the run when down
