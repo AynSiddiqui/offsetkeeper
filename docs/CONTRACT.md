@@ -51,8 +51,9 @@ cluster, Apache Kafka and Redpanda.
    deadline, on the batch path as on the streaming one; The 30s deadline cancels the produce context, and franz-go can continue retrying while it cannot safely fail the record, so it counts as failed only once franz-go fails it (Not promised). A first-read
    EOF is retried by franz-go itself once any broker of this client has answered,
    on either path, confirmed commit or not, and for at most a minute per broker
-   from that broker's first immediate EOF: an EOF from an answered client is a
-   broker that died mid-connection, not a misconfiguration. It fails as
+   from that broker's first immediate EOF: usually a
+   broker that died mid-connection, though a listener with wrong TLS or SASL
+   settings looks the same, so check the listeners if it persists. It fails as
    before only when no broker of the client ever answered — a TLS or SASL misconfiguration usually means — or once a broker's immediate EOFs last more than a minute, which franz-go treats as a configuration problem; `kgo.AlwaysRetryEOF` retries it in every case. A dead letter still pending at the 30s deadline can stop `Run`, on either path, however the broker answered. A fatal code, an unknown topic and kgo's own record retry or deadline limit (`ErrRecordRetries`,
    `ErrRecordTimeout`) fail as fast as before. A handler goroutine that ends without
    returning (`runtime.Goexit`, for example `t.FailNow`) is a failure of that
@@ -502,9 +503,9 @@ batch Run's released Progress and fill it. Proof:
     ever answered — often a TLS or SASL misconfiguration; `kgo.AlwaysRetryEOF`
     in `ClientOpts` retries it in every case. franz-go retries a first-read EOF
     itself once any broker of this client has answered and for at most a minute
-    per broker from that broker's first immediate EOF, an EOF from an answered
-    client being a broker that died mid-connection rather than a
-    misconfiguration, so it does not stop `Run` whether or not this `Run` has
+    per broker from that broker's first immediate EOF, usually a broker that died
+    mid-connection (a listener with wrong TLS or SASL settings looks the same, so
+    check the listeners if it persists), so it does not stop `Run` whether or not this `Run` has
     confirmed a commit, and the records stay uncommitted meanwhile. A broker
     name that does not resolve stops `Run` only before the first confirmed
     commit, the rule a first-read EOF has: once a commit worked, the resolver
