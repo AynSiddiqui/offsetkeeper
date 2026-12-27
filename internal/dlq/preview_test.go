@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -464,6 +465,27 @@ func TestPreviewUncertainty(t *testing.T) {
 		t.Fatalf("create: %v %v", err, resp.Err)
 	}
 	testenv.AwaitPartitions(t, brokers, recreated, 1)
+	// DeleteTopic and CreateTopic return once the controller accepts them;
+	// the leader applies them afterwards, and until it does the name still
+	// resolves to the old log and its checkpoint. The kafka-3-9 CI job once
+	// failed here with [0,3) saved=2 resume: the "new" record appended to the
+	// old log while its checkpoint was still up. Wait for the real condition
+	// the assertions need: the broker serves the recreated topic as an empty
+	// log, and the replay group holds no checkpoint for it.
+	testenv.Eventually(t, 30*time.Second, func() bool {
+		wctx, wcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer wcancel()
+		wadm := kadm.NewClient(cl)
+		ends, err := wadm.ListEndOffsets(wctx, recreated)
+		if err != nil || ends.Error() != nil || len(ends[recreated]) != 1 {
+			return false
+		}
+		offs, err := wadm.FetchOffsets(wctx, "offsetkeeper-replay."+recreated)
+		if err != nil {
+			return false
+		}
+		return ends[recreated][0].Offset == 0 && len(offs[recreated]) == 0
+	}, "the recreation of "+recreated+" to be served as a new empty log")
 	produceSeq(t, brokers, recreated, 0, &kgo.Record{Value: []byte("new")})
 	ranges, rows, err = previewCapture(t, ctx, cl, recreated)
 	if err != nil {
