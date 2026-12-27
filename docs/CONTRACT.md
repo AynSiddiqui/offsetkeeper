@@ -78,7 +78,7 @@ cluster, Apache Kafka and Redpanda.
    broker that died mid-connection, though a listener with wrong TLS or SASL
    settings looks the same, so check the listeners if it persists. It fails as
    before only when no broker of the client ever answered — a TLS or SASL misconfiguration usually means — or once a broker's immediate EOFs last more than a minute, which franz-go treats as a configuration problem; `kgo.AlwaysRetryEOF` retries it in every case. A dead letter still pending at the 30s deadline can stop `Run`, on either path, however the broker answered. A fatal code, an unknown topic and kgo's own record retry or deadline limit (`ErrRecordRetries`,
-   `ErrRecordTimeout`) fail as fast as before. A handler goroutine that ends without
+   `ErrRecordTimeout`) fail as fast as before. With `Config.HoldDLQ` and a streaming path, however, a dead letter still pending at the deadline is held instead of stopping `Run`: the produce stays outstanding with no per-record deadline, one record at a time, a fresh one only after a transient answer and a capped cancellable backoff, while `Run` goes on; a full kgo buffer blocks the produce's goroutine, not the hold, and producing resumes when space opens (with `kgo.ManualFlushing` a full buffer stops `Run`, as without `HoldDLQ`). The record stays unsettled and its partition's commit waits for the ack; other partitions commit; `Progress` keeps showing dead-letter. `Run` logs a `Warn` when the hold starts, at the 30s deadline, then about every 30s per held record, at most one per 10s per partition ownership; it names err only when the hold saw one, and the DLQ's own refusal is franz-go's to keep, so set `kgo.WithLogger` to see the cause. A fatal code, an unknown topic and `ErrRecordTimeout` still stop `Run` at once, and a revoke, a loss, a log reset or a shutdown ends the held try with the era (guarantees 16 and 18): an ack already in when the try ends may still settle the record — the dead letter is durable, so the commit is safe — and one arriving later settles nothing. A lost or revoked era's held dead letters can stay in franz-go's buffer until the DLQ answers and land later as duplicates (Not promised). `Run` rejects `HoldDLQ` without a `DLQTopic` and when it takes a batch path. A handler goroutine that ends without
    returning (`runtime.Goexit`, for example `t.FailNow`) is a failure of that
    record too: `Run` returns an error and the partition's earlier settled
    records stay committed.
@@ -88,7 +88,15 @@ cluster, Apache Kafka and Redpanda.
    `TestDLQProduceTimeoutStopsRun`, `TestLostPartitionDeadLetterKeepsOthers`,
    `TestDeadLetterFirstReadEOF` (kfake only), `TestUnavailableWraps`,
    `TestUnavailableHolds`, `TestFailureAfterHoldIsCounted`,
-   `TestBatchUnavailableStopsRunNotDLQ`, `TestBatchUnavailableWinsOverPermanent`.
+   `TestBatchUnavailableStopsRunNotDLQ`, `TestBatchUnavailableWinsOverPermanent`,
+   `TestDLQHoldRefusedThenHeals`, `TestDLQHoldUnansweredThenHeals`,
+   `TestDLQHoldNeighbourCancelWhileHeld`, `TestDLQHoldReturnedTransientThenHeals`,
+   `TestDLQHoldFatalStopsRun`, `TestDLQHoldRecordTimeoutStopsRun`,
+   `TestDLQHoldStopWaitsForLateAck`, `TestDLQHoldBufferFullDoesNotBlock`,
+   `TestDLQHoldLossAndResetEndHold`, `TestEndOfHeldEra`,
+   `TestDLQHoldWarnOmitsNilErr`, `TestHoldDLQRejected` (kfake only),
+   `TestHoldLogRate`, `TestDLQHoldLingerHealthy`, `TestDLQHoldRevokeInFlight`,
+   `TestDLQHoldUnknownTopicStops`.
 4. **Commit.** Offsets are committed synchronously after each poll batch, at the
    highest contiguous settled offset per partition (offset plus one). Never past an
    unsettled record. A commit succeeds only when the broker confirms every
@@ -143,7 +151,7 @@ cluster, Apache Kafka and Redpanda.
    through `ClientOpts`. A join followed by an unanswered sync takes up to
    about 130s with the defaults (derived from kgo's source, not tested); no
    upper bound is promised then. The 17s also excludes a DLQ produce that was
-   sent and never answered (see Not promised).
+   sent and never answered (see Not promised). With `Config.HoldDLQ`, a dead letter held at the cancel ends with its era like any held record: `Run` returns nil if the shutdown succeeds, with nothing committed past it. Proof (kfake only): `TestDLQHoldStopWhileHeld`.
    Proof: `TestShutdownDrains`, `TestShutdownDrainsWithDLQ`,
    `TestNoRecordHandledAfterCancel`, `TestRetryBackoffStopsOnShutdown`,
    `TestRun_BrokerBlackholeBoundedShutdown`, `TestRunLeavesGroupOnShutdown`,
@@ -309,7 +317,12 @@ cluster, Apache Kafka and Redpanda.
     redelivered — then `Run` returns the error naming topic, partition and
     offset. On the batch paths the current batch finishes first and the
     settled prefixes are committed.
-    Proof: `TestKeyFailureNoDLQStopsRun`, `TestKeyGoexitStopsRun`. Where the consumer
+    Proof: `TestKeyFailureNoDLQStopsRun`, `TestKeyGoexitStopsRun`. With
+    `Config.HoldDLQ` a dead letter the DLQ does not acknowledge does not stop
+    `Run` where the consumer streams: it is held while the record stays
+    unsettled (guarantee 3); a fatal code still stops `Run` at once. Proof
+    (kfake only): `TestDLQHoldRefusedThenHeals`, `TestDLQHoldFatalStopsRun`.
+    Where the consumer
     streams, the stop drains as in guarantee 18. Partition loss cancels the produce context of its dead letter: the record stays unsettled, the dead letter may still land, and a cancellation franz-go acts on fails the dead letters buffered behind it too;
     those are retried within their remaining deadlines and can
     still fail like any dead letter; the neighbour's cancellation alone does not
@@ -386,7 +399,7 @@ streams, what an outage does not stop is a transient failure of a revoke's final
 commit, logged and left to the next owner (guarantee 16), a background commit
 that fails transiently, retried (guarantee 17), and fetch outages; a transiently failing DLQ
 produce is retried within its 30s deadline, which can write a dead letter twice
-(guarantees 3 and 7). A pending dead letter is not covered: one still pending at the 30s deadline can stop `Run`, on either path. A committed streaming Run that loses its group session runs up to `PartitionWindow` records per partition again, with an intact checkpoint and a retained log. `Run` still stops on a dead letter franz-go fails after the 30s deadline (guarantee 3), on your `kgo.RecordRetries` and `kgo.RecordDeliveryTimeout`
+(guarantees 3 and 7). A pending dead letter is not covered: one still pending at the 30s deadline can stop `Run`, on either path — unless `Config.HoldDLQ` is set, where the consumer streams it is held instead (guarantee 3); the batch path and a `Run` without `HoldDLQ` stop as before. Proof (kfake only): `TestDLQHoldRefusedThenHeals`, `TestHoldDLQRejected`. A committed streaming Run that loses its group session runs up to `PartitionWindow` records per partition again, with an intact checkpoint and a retained log. `Run` still stops on a dead letter franz-go fails after the 30s deadline (guarantee 3), on your `kgo.RecordRetries` and `kgo.RecordDeliveryTimeout`
 limits on a DLQ produce (`ErrRecordRetries` and `ErrRecordTimeout` are not
 retried, Not promised), on a first-read EOF franz-go does not retry — from a client where no broker ever answered, usually a TLS or SASL misconfiguration, or once a broker's immediate EOFs last more than a minute; franz-go retries it itself once any broker of this client has answered and for at most a minute per broker, and `kgo.AlwaysRetryEOF` retries it always — and when a commit meets a dial the system forbids or, before the first confirmed commit, a broker name that does not resolve (guarantee 17). The 30s deadline cancels the produce context, and franz-go can continue retrying while it cannot safely fail the record, for example while the broker cannot be reached or resolved: `Run` can then wait well past 30s with the record unsettled, without stopping (Not promised). The batch fallback still stops on a commit failure.
 In that batch fallback, if you
@@ -452,7 +465,7 @@ is guarantee 21.
     ends at once with the era instead, in its backoff wait or its slot wait,
     with or without a semaphore: it is not counted, retried or dead-lettered, and
     a resumed held try runs on a context cancelled with the era, so a
-    cooperative handler stops too. A held try that succeeds during the revoke can still settle while the era accepts results; the final commit includes it only if it is in the contiguous settled prefix.
+    cooperative handler stops too. A held try that succeeds during the revoke can still settle while the era accepts results; the final commit includes it only if it is in the contiguous settled prefix. A dead letter held by `Config.HoldDLQ` ends with the era too: an ack already there still settles it, otherwise the record stays unsettled and a late ack of its produce commits nothing for the era that ended. Proof (kfake only): `TestDLQHoldRevokeWhileHeld`, `TestDLQHoldRevokeInFlight`.
     It returns within `DrainTimeout`
     plus 20s. No partition is polled meanwhile. A revoke commit the broker
     refuses because ownership moved is logged. A failure of it that an outage
@@ -586,7 +599,7 @@ is guarantee 21.
     partitions drain together under one `DrainTimeout`; handlers and dead-letter
     produces still running then are abandoned. A record held against an outage
     ends at once with its era: `Run` does not fail because a record is held; it
-    returns nil if shutdown succeeds, with nothing committed past it and no dead letter for it. No background commit starts after
+    returns nil if shutdown succeeds, with nothing committed past it and no dead letter for it. A dead letter held by `Config.HoldDLQ` ends the same way: the shutdown returns nil with nothing committed past it, the unanswered produce is abandoned and can still land (Not promised). A held dead letter ends at once unless its ack is already in, which still settles it; one still within its first 30s — in flight, not yet held — is waited for on a stop up to `DrainTimeout`, as without `HoldDLQ`. Proof (kfake only): `TestDLQHoldStopWhileHeld`, `TestDLQHoldStopWaitsForLateAck`. No background commit starts after
     the stop, and all final commits share one deadline (`DrainTimeout` plus 20s).
     The settled prefixes are committed and the group is left, best effort: a
     dynamic member sends `LeaveGroup`; a static member (`kgo.InstanceID`) skips it
@@ -839,20 +852,29 @@ is guarantee 21.
   it at the drain deadline (guarantees 16 and 18).
   Likewise, while the DLQ broker cannot be reached or its name resolved, kgo
   may not fail the produce, and `Run` waits past the 30s; a broker that keeps refusing the write can do the same.
+  With `Config.HoldDLQ` the streaming wait is the era, not an answer: a held dead letter ends at a revoke, a loss, a log reset or a shutdown (guarantees 16 and 18), however long the produce takes, and an abandoned produce can still land.
+- **Held dead letters left in franz-go's buffer.** A DLQ that does not answer
+  cannot have its sent produces, or the records buffered behind them, failed.
+  A lost or revoked era's held dead letters can stay in franz-go's buffer until
+  the DLQ answers, and they then land as duplicates; a hold's produce waits for
+  room in the buffer in its own goroutine, so the hold itself keeps watching
+  its era.
 - **kgo's record-level limits on a DLQ produce.** `ErrRecordRetries` and
   `ErrRecordTimeout` are not retried: franz-go fails every record buffered for
   a partition with the first one's error, so one record whose kgo retry or
   deadline limit ran out can, when franz-go can safely fail the record, fail a
   neighbour's dead letter with the same error, and that failure stops `Run` as any DLQ failure does. A retry does get
   a fresh record, so `kgo.RecordRetries` bounds one produce, not the dead
-  letter: the retry loop can outlast it by up to the 30s deadline, or longer while franz-go cannot safely fail the record.
+  letter: the retry loop can outlast it by up to the 30s deadline, or longer while franz-go cannot safely fail the record, or for a `Config.HoldDLQ` hold, for as long as the era lives.
 - **A fatal reply to a revoke commit that arrives late.** The final commit
   waits at most its deadline for the broker; a reply arriving after it, even a
   fatal one, is not applied to that commit — `Run` has moved on — and only a
   later commit sees the failure, and stops `Run` then.
 - **A dead letter written twice.** A transient produce failure is retried with
   a fresh record within the 30s deadline, so a produce the broker acked but
-  whose ack never reached `Run` can land twice (guarantee 7).
+  whose ack never reached `Run` can land twice (guarantee 7). A `Config.HoldDLQ`
+  hold retries a transient answer for as long as its era lives, with the same
+  risk.
 - **A drain timeout on shutdown for handlers that ignore `ctx`** (batch paths
   only; streaming has guarantee 18). `Run` waits
   for in-flight partition handlers to return (`wg.Wait`) before committing
