@@ -19,7 +19,8 @@ var errProgressInUse = errors.New("offsetkeeper: Config.Progress is in use by an
 // not yet confirmed committed is waiting-for-commit. The others describe the
 // first unsettled record: queued (in its lane's queue, not popped — at the head
 // of the window that can mean an older era of the partition is still draining,
-// or a slow OnSettled hook), handling (an attempt is running or waiting for a
+// an unconfirmed pin gating the partition's first records, or a slow OnSettled
+// hook), handling (an attempt is running or waiting for a
 // Config.MaxConcurrency slot, so with every slot held by one partition the
 // others read handling with a growing age although their handlers have not
 // started), backoff (a counted retry waits, the OnRetry hook included),
@@ -73,9 +74,10 @@ type PartitionProgress struct {
 	// Partition is the partition number.
 	Partition int32
 	// ConfirmedNextOffset is the next offset the group confirmed for this era,
-	// and Confirmed reports whether this Run confirmed one: Run only confirms
-	// positive offsets, so 0 is never a checkpoint value, and a fresh era after
-	// a reassignment reports false and 0 whatever the broker holds from another
+	// and Confirmed reports whether this Run confirmed one. A confirmed pin
+	// (guarantee 1) counts too, at offset 0 included: it reports true and the
+	// pinned offset although no record has settled. A fresh era after a
+	// reassignment reports false and 0 whatever the broker holds from another
 	// member. A lost commit reply can leave it behind, and it can also be ahead
 	// of the broker: under guarantee 17 an old unanswered commit may land later
 	// and move the offset back, while this field keeps the maximum.
@@ -97,7 +99,8 @@ type PartitionProgress struct {
 	// unsettled. Alert on a stall rather than on this age alone (guarantee 21):
 	// WindowRecords above 0 with ConfirmedNextOffset unchanged for minutes.
 	// Then diagnose: SettledPrefixRecords above 0 points to commits, and an age
-	// growing on the same FirstUnsettledOffset points to a hold or slow handler.
+	// growing on the same FirstUnsettledOffset points to a hold, a slow handler,
+	// or an unconfirmed pin — look for the commit warning.
 	// A held record flips between unavailable and handling on each try, and the
 	// age stayed near 0 through a short commit outage with the fetch paused.
 	FirstUnsettledAge time.Duration
@@ -167,7 +170,7 @@ func progressOf(p *part, recreated bool, now time.Time) PartitionProgress {
 		Topic:                p.tp.topic,
 		Partition:            p.tp.partition,
 		ConfirmedNextOffset:  p.committed,
-		Confirmed:            p.committed > 0,
+		Confirmed:            p.confirmed,
 		SettledPrefixRecords: p.head,
 		WindowRecords:        len(p.window),
 		OverflowRecords:      len(p.held),

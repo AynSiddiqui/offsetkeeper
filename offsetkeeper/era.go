@@ -48,10 +48,16 @@ type part struct {
 	headB   int   // and in key and value bytes, for the commit at half the byte bound
 
 	committed int64 // the offset the group committed for this era; 0 until its first commit
+	confirmed bool  // this era has a confirmed commit, a pin at offset 0 included
 
 	warnedSkip int64 // the log start this ownership last warned about; 0 for none
 
 	topicID [16]byte // its records' topic id, zero while it commits by name
+
+	// pin is set while the group has no checkpoint for the partition and none of
+	// this era is confirmed: commits then carry the first offset received, and no
+	// lane starts until the broker confirms that commit.
+	pin bool
 
 	ready  bool // no older era of the partition still runs: lanes may start
 	dead   bool // torn down: nothing more starts
@@ -164,6 +170,7 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	}
 	now := time.Now()
 	byPart := byPartition(fetches)
+	unpinned := w.unpinned(byPart) // before the lock: it reads the client
 	var changed []topicPart
 	defer func() { // after the unlock below
 		if w.sem != nil && len(byPart) > w.cfg.MaxConcurrency && !w.warned {
@@ -199,6 +206,10 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 		}
 		if done { // sealing a partition ends Run too, so this drops its records
 			continue
+		}
+		if p.prev == 0 && unpinned[tp] { // the era's first records
+			p.pin = true
+			w.wake()
 		}
 		for _, r := range recs {
 			it := &item{rec: r, admitted: now}
@@ -390,10 +401,11 @@ func (w *worker) enqueue(p *part, it *item) {
 	w.dispatch(p, k, l)
 }
 
-// dispatch gives lane l of p a goroutine, unless it has one or may not run. mu
-// is held.
+// dispatch gives lane l of p a goroutine, unless it has one or may not run. A
+// pending pin gates every lane of its partition: nothing starts before the
+// broker confirms the offset of the first record received. mu is held.
 func (w *worker) dispatch(p *part, k laneKey, l *lane) {
-	if p.ready && !l.running && !w.closing && w.ctx.Err() == nil {
+	if p.ready && !p.pin && !l.running && !w.closing && w.ctx.Err() == nil {
 		l.running = true
 		w.wg.Go(func() { w.runStreamLane(p, k, l) })
 	}

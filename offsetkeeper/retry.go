@@ -41,11 +41,13 @@ func (e *unavailableError) Unwrap() error { return e.err }
 // dead-letter the record, so three unwrapped timeouts spread over hours of outage
 // can dead-letter a good record even with holds between them. The hold lives in
 // memory: a hold longer than the topic's retention
-// can lose the unread records, and a clean stop can leave no checkpoint, so a
-// restart with an AtEnd policy, or retention, can skip the held records, with
-// no error (Not promised). On the batch paths it counts as an ordinary failed
-// attempt, and once they run out Run stops with it: the batch path does not
-// hold.
+// can lose the unread records, and a clean stop can leave no checkpoint — under
+// an AtEnd policy Run has confirmed a checkpoint at or before a held record
+// before its handler runs, so a restart redelivers it, unless a
+// kgo.AdjustFetchOffsetsFn is set (Run then sends no pin) or retention passed
+// the checkpoint (Not promised). On the
+// batch paths it counts as an ordinary failed attempt, and once they run out Run
+// stops with it: the batch path does not hold.
 func Unavailable(err error) error {
 	if err == nil {
 		return nil

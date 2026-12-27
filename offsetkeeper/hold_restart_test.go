@@ -70,11 +70,12 @@ func holdCfg(brokers []string, topic, group string, opts ...kgo.Opt) Config {
 	return cfg
 }
 
-// A held (Unavailable) head, a clean stop and a restart in the same group with
-// no checkpoint: the restart policy decides the held records' fate. The
-// default policy redelivers them; an AtEnd start or reset starts at the log
-// end and skips them, with no error and no warning (docs/CONTRACT.md, Not
-// promised). These pin the current behaviour.
+// A held (Unavailable) head, a clean stop and a restart in the same group: the
+// held record's fate. Under an AtEnd start or reset the first Run pins the
+// offset of the record it holds before handling it (guarantee 1), so the
+// restart resumes from that checkpoint and redelivers the held record; the
+// default policy resumes at the log start and redelivers it too. No mode skips
+// it. These pin the current behaviour.
 func TestHoldRestartPolicy(t *testing.T) {
 	for _, mode := range []string{"default", "start-at-end", "reset-at-end"} {
 		t.Run(mode, func(t *testing.T) {
@@ -115,8 +116,12 @@ func TestHoldRestartPolicy(t *testing.T) {
 			if err := stop(); err != nil {
 				t.Fatalf("Run one: %v", err)
 			}
-			if got := committedAt(t, brokers, group, topic, 0); got != -1 {
-				t.Fatalf("committed %d: a clean stop while the head is held commits nothing", got)
+			want := int64(0)
+			if mode == "default" {
+				want = -1
+			}
+			if got := committedAt(t, brokers, group, topic, 0); got != want {
+				t.Fatalf("committed %d, want %d", got, want)
 			}
 
 			fetch.reset()
@@ -136,8 +141,8 @@ func TestHoldRestartPolicy(t *testing.T) {
 				assertOffsets(t, h2, []int64{0, 1, 2, 3}, "the default policy redelivers the held records")
 				assertNoSkipWarn(t, &log)
 			default:
-				assertOffsets(t, h2, []int64{3}, "an AtEnd policy with no checkpoint skips the held records")
-				assertNoSkipWarn(t, &log) // the skip is silent: no error, no warning
+				assertOffsets(t, h2, []int64{0, 1, 2, 3}, "the first received offset is the checkpoint")
+				assertNoSkipWarn(t, &log) // the pin redelivers the held record; no skip warning
 			}
 		})
 	}
