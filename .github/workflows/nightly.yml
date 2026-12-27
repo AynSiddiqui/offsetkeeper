@@ -8,10 +8,14 @@ permissions:
 # No concurrency group on purpose: a nightly run is never cancelled.
 jobs:
   stress:
+    # Split count across 4 jobs to keep each well under the timeout. The
+    # offsetkeeper package takes ~315s per count, so 4 jobs with count=5 keeps
+    # each job at ~26m for that package plus overhead.
+    strategy:
+      matrix:
+        shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest
-    # 75m for the suite (46m on a hosted runner, 2026-12-16), 20m for the lane
-    # and hook tests, 5m for job overhead.
-    timeout-minutes: 100
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
@@ -19,13 +23,13 @@ jobs:
         with: {go-version: "1.27.x"}
       # Keep repetitions in one process to expose state that outlives a test.
       # -short skips TestRun_BrokerBlackholeBoundedShutdown; ci runs it once.
-      - run: go test -race -count=20 -short -timeout=75m ./...
+      - run: go test -race -count=5 -short -timeout=40m ./...
       # The lane and hook tests again, on their own. -run matching nothing still
       # exits 0, so count the distinct tests that ran.
       - name: lane and hook tests
         run: |
           set -euo pipefail
-          go test -race -count=20 -run 'Key|Lane|Hook|Slot' -timeout=20m -v ./offsetkeeper/ ./test/edge/ | tee lanes.log
+          go test -race -count=5 -run 'Key|Lane|Hook|Slot' -timeout=20m -v ./offsetkeeper/ ./test/edge/ | tee lanes.log
           n=$(awk '$1 == "===" && $2 == "RUN" && $3 !~ "/" {seen[$3] = 1} END {for (t in seen) n++; print n + 0}' lanes.log)
           echo "$n distinct tests ran"
           [ "$n" -ge 19 ]

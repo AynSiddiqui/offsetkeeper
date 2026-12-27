@@ -88,6 +88,27 @@ func (h *skipHandler) saw(offsets ...int64) bool {
 
 func (h *skipHandler) unblock() { close(h.release) }
 
+// clientCapture grabs the worker's kgo client so a test can pause and resume
+// its partitions. The worker adds its own hooks first (newClient), so a hook
+// supplied through ClientOpts runs after the worker's and still sees the same
+// client.
+type clientCapture struct {
+	mu sync.Mutex
+	cl *kgo.Client
+}
+
+func (c *clientCapture) OnNewClient(cl *kgo.Client) {
+	c.mu.Lock()
+	c.cl = cl
+	c.mu.Unlock()
+}
+
+func (c *clientCapture) client() *kgo.Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cl
+}
+
 func skipCfg(brokers []string, topic, group string, ordering Ordering, h Handler, log *syncBuf, mut func(*Config), opts ...kgo.Opt) Config {
 	c := Config{
 		Brokers: brokers, Topics: []string{topic}, Group: group, Ordering: ordering,
@@ -203,8 +224,9 @@ func TestSkipWhileRunningWarns(t *testing.T) {
 			// position where the test leaves it.
 			opts := []kgo.Opt{kgo.MaxConcurrentFetches(0)}
 			mut := func(*Config) {}
+			var cap clientCapture
 			if tc.batch {
-				opts = append(opts, kgo.OnPartitionsRevoked(func(context.Context, *kgo.Client, map[string][]int32) {}))
+				opts = append(opts, kgo.OnPartitionsRevoked(func(context.Context, *kgo.Client, map[string][]int32) {}), kgo.WithHooks(&cap))
 			} else {
 				// A full window pauses the fetch, so no fetch is in flight
 				// while the test produces below.
@@ -212,10 +234,27 @@ func TestSkipWhileRunningWarns(t *testing.T) {
 			}
 			stop := run(t, skipCfg(brokers, topic, group, tc.ordering, h.handle, &log, mut, opts...))
 			<-h.blocked // offset 0 fetched and held; kgo's position is 10, the end
-			// Produced while no fetch is in flight: the position stays at 10.
+			// Pause the partition so no fetch can buffer a pre-deletion response,
+			// then produce and delete. Unblock the handler so the member processes
+			// 0-9 and commits 10, then resume so the next fetch sees the new log start.
+			if tc.batch {
+				cl := cap.client()
+				if cl != nil {
+					cl.PauseFetchPartitions(map[string][]int32{topic: {0}})
+				}
+			}
 			testenv.Produce(t, brokers, records(topic, 10)...)
 			deleteTo(t, brokers, topic, 15) // retention overtook the position
 			h.unblock()
+			if tc.batch {
+				// Wait for the member to process 0-9 and commit 10 before resuming.
+				testenv.Eventually(t, 30*time.Second, func() bool {
+					return testenv.Committed(t, brokers, group, topic)[0] == 10
+				}, "member to commit offset 10")
+				if cl := cap.client(); cl != nil {
+					cl.ResumeFetchPartitions(map[string][]int32{topic: {0}})
+				}
+			}
 			testenv.Eventually(t, 30*time.Second, func() bool { return h.saw(15, 16, 17, 18, 19) }, "Run to handle the records above the new log start")
 			if err := stop(); err != nil {
 				t.Fatalf("Run: %v", err)
