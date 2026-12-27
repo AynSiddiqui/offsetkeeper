@@ -498,6 +498,9 @@ func verifyProtocol(t *testing.T, adm *kadm.Client, v *variant, want848 bool) {
 // Duplicates are reported, not failed: the contract is
 // at-least-once.
 func TestChaosFailover(t *testing.T) {
+	if err := ensureCluster(); err != nil {
+		t.Fatalf("the chaos cluster did not start: %v", err)
+	}
 	t0 = time.Now()
 	run := strconv.FormatInt(time.Now().Unix()%100000, 10) + "p" + strconv.Itoa(os.Getpid())
 	ctx, cancel := context.WithCancel(context.Background())

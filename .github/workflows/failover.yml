@@ -14,18 +14,31 @@ jobs:
     # job's cluster, and nothing of any other run can be matched by name.
     env:
       OKW_FO_RUN: fo-${{ github.run_id }}-${{ github.run_attempt }}
-    # Cluster up + chaos failover + truncation; the go test timeout is 25m,
-    # leaving 5m for checkout, setup and teardown.
-    timeout-minutes: 30
+    # Cluster up + chaos failover + truncation + the broker restart test (it
+    # runs in this package too); the go test timeout is 27m, leaving 5m for
+    # checkout, setup and teardown.
+    timeout-minutes: 32
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with: {go-version: "1.27.x"}
       - name: failover and truncation harness
-        # The harness starts and stops its own okw-fo-* cluster (TestMain);
+        # The harness starts and stops its own okw-fo-* cluster (on first use);
         # every object carries OKW_FO_RUN in its name.
-        run: go test -tags failover -count=1 -timeout 25m -v ./test/failover/
+        run: go test -tags failover -count=1 -timeout 27m -v ./test/failover/
+      - name: remove the restart project if a run left it behind
+        # The restart test's t.Cleanup removes it; if the process was killed
+        # first, this matches exactly this job's compose project — the
+        # label of okw-restart-$OKW_FO_RUN — and nothing of another run.
+        if: always()
+        run: |
+          proj="okw-restart-${OKW_FO_RUN}"
+          ids=$(docker ps -aq --filter "label=com.docker.compose.project=$proj") || exit 1
+          [ -z "$ids" ] || docker rm -f -v $ids
+          nids=$(docker network ls -q --filter "label=com.docker.compose.project=$proj") || exit 1
+          [ -z "$nids" ] || docker network rm $nids
+          docker image rm "$proj-consumer" 2>/dev/null || true
       - name: remove the cluster if a run left it behind
         # down removes exactly the containers and network whose names carry
         # this job's run id, so this step can never see another run's cluster,
