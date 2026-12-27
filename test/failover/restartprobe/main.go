@@ -1,5 +1,5 @@
 // Command restartprobe is the consumer of TestBrokerRestartStreaming, built by
-// that test and run inside the okw-restart compose project, on the same Docker
+// that test and run inside its okw-restart-<run id> compose project, on the same Docker
 // network as the broker it must survive the restart of. It streams the topic
 // with offsetkeeper and rewrites its state as JSON to PROBE_OUT (a bind mount
 // the test on the host reads) every 200ms, and once more after Run returns or
@@ -11,6 +11,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -65,12 +66,13 @@ func (d *trackedDialer) cut() int {
 // report is the probe's state file. It mirrors restartReport in
 // test/failover/restart_test.go, which reads it; the two must stay in step.
 type report struct {
-	Handled      int      `json:"handled"`      // distinct offsets the handler settled
-	Commits      int      `json:"commits"`      // successful commit attempts
-	MaxCommitted int64    `json:"maxCommitted"` // furthest offset a successful commit covered
-	RunReturned  bool     `json:"runReturned"`  // Run returned before the signal: only a cancellation may end one
-	RunErr       string   `json:"runErr"`       // the error Run returned, when RunReturned
-	Violations   []string `json:"violations"`   // commits past the settled prefix and malformed records
+	Handled        int      `json:"handled"`        // distinct offsets the handler settled
+	Commits        int      `json:"commits"`        // successful commit attempts
+	MaxCommitted   int64    `json:"maxCommitted"`   // furthest offset a successful commit covered
+	CommitNotFound int      `json:"commitNotFound"` // failed commits whose error is a NXDOMAIN: the test's proof the fault was met
+	RunReturned    bool     `json:"runReturned"`    // Run returned before the signal: only a cancellation may end one
+	RunErr         string   `json:"runErr"`         // the error Run returned, when RunReturned
+	Violations     []string `json:"violations"`     // commits past the settled prefix and malformed records
 }
 
 func main() {
@@ -134,9 +136,10 @@ func main() {
 	}
 
 	// The one Run goroutine; main owns it through errCh, which has room for
-	// its single result, so the goroutine never blocks and main always waits
-	// for it: Run ends on the signal's cancellation or, when the fault is the
-	// bug, on its own.
+	// its single result, so the goroutine never blocks. Main reads that result
+	// until Run returns — on the signal's cancellation or, when the fault is
+	// the bug, on its own — but on the cancellation it writes the last report
+	// and exits without waiting for Run to settle.
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- offsetkeeper.Run(ctx, offsetkeeper.Config{
@@ -145,9 +148,11 @@ func main() {
 			ClientOpts: []kgo.Opt{kgo.Dialer(dialer.dial)},
 			Logger:     slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
 			Handler: func(_ context.Context, r *kgo.Record) error {
-				// The stand-in for handler work keeps a backlog settling while
-				// the broker is away, so the commit loop keeps meeting the
-				// vanished name through the whole outage.
+				// The stand-in for handler work: the ~1000-record backlog
+				// settles in ~10s, less than the 15s outage. What keeps the
+				// commit loop retrying against the vanished name while the
+				// broker is away is the uncommitted prefix, not the backlog
+				// outlasting the outage.
 				time.Sleep(10 * time.Millisecond)
 				if id, err := strconv.ParseInt(string(r.Value), 10, 64); err != nil || id != r.Offset+1 {
 					mu.Lock()
@@ -168,6 +173,14 @@ func main() {
 					mu.Lock()
 					defer mu.Unlock()
 					if e.Err != nil {
+						// Count the outage the test must meet: a commit that
+						// failed because the broker's name stopped resolving
+						// (NXDOMAIN), the error class PR #67's fix
+						// reclassifies as transient once a commit is proven.
+						var dnsErr *net.DNSError
+						if errors.As(e.Err, &dnsErr) && dnsErr.IsNotFound {
+							rep.CommitNotFound++
+						}
 						return
 					}
 					rep.Commits++

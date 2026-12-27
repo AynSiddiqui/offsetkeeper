@@ -34,12 +34,14 @@ jobs:
         if: always()
         run: ./test/failover/cluster.sh down
       - name: remove the restart project if a run left it behind
-        # The restart test's t.Cleanup removes it; this matches only the
-        # okw-restart* names in case the process was killed first.
+        # The restart test's t.Cleanup removes it; if the process was killed
+        # first, this matches exactly this job's compose project — the
+        # label of okw-restart-$OKW_FO_RUN — and nothing of another run.
         if: always()
         run: |
-          ids=$(docker ps -aq --filter 'name=^okw-restart') || exit 1
+          proj="okw-restart-${OKW_FO_RUN}"
+          ids=$(docker ps -aq --filter "label=com.docker.compose.project=$proj") || exit 1
           [ -z "$ids" ] || docker rm -f -v $ids
-          nids=$(docker network ls -q --filter 'name=^okw-restart') || exit 1
+          nids=$(docker network ls -q --filter "label=com.docker.compose.project=$proj") || exit 1
           [ -z "$nids" ] || docker network rm $nids
-          docker image rm okw-restart-consumer 2>/dev/null || true
+          docker image rm "$proj-consumer" 2>/dev/null || true

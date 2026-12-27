@@ -7,7 +7,7 @@
 // command runs it (Docker required; every object it creates carries this
 // run's id in its name, and the teardown removes only those names):
 //
-//	go test -tags failover -count=1 -timeout 20m -v ./test/failover/
+//	go test -tags failover -count=1 -timeout 27m -v ./test/failover/
 //
 // The chaos cluster starts on first use (ensureCluster), so a run selected
 // with -run that needs no faulted cluster — the restart test brings its own

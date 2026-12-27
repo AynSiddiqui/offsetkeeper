@@ -5,9 +5,10 @@ three-node Kafka cluster (RF 3, min ISR 2). They live behind the `failover`
 build tag, so a normal `go test ./...` never sees them; they need Docker and a
 few minutes.
 
-One command runs everything (chaos failover over four consumer variants, then
-an unclean-election truncation over three consumer groups, then a single-node
-broker restart under a streaming Run), starting and stopping its own cluster:
+One command runs everything — in file order: chaos failover over four
+consumer variants, then a single-node broker restart under a streaming Run,
+then an unclean-election truncation over three consumer groups — starting and
+stopping its own cluster:
 
 ```sh
 go test -tags failover -count=1 -timeout 27m -v ./test/failover/
@@ -53,32 +54,43 @@ also be triggered manually with **Run workflow**.
 `TestBrokerRestartStreaming` is the real-broker proof of the fix in
 `offsetkeeper/commit.go` (PR #67): a name that stops resolving after a
 confirmed commit is an outage, not a configuration problem. It brings up its
-own single-node compose project (`okw-restart`, removed by `t.Cleanup` and by
-the workflow's `always` step), produces 1000 records, and streams them with a
-probe container that dials the broker's network alias from inside the Docker
-network. After the first confirmed commit it stops the broker — the alias
-leaves the resolver and answers a real NXDOMAIN — and cuts the client's
-connections, so the commit loop meets the vanished name instead of hanging on
-a zombie connection. The test fails if the streaming Run returns by itself, if
-a produced record is never settled, or if a commit covers an offset no handler
-settled. It passes with the fix and fails with it reverted (the review saw
-Runs stop 2 of 5 times before the fix became deterministic).
+own single-node compose project (`okw-restart-<run id>`, removed by
+`t.Cleanup` and by the workflow's `always` step), produces 1000 records, and
+streams them with a probe container that dials the broker's network alias
+(`kafka.okw-restart-<run id>.example`) from inside the Docker network. The
+broker's host-side listener is the fixed `127.0.0.1:29094`, so a second
+concurrent run fails to bind it instead of colliding on names. After the
+first confirmed commit it stops the broker — the alias leaves the resolver and
+answers a real NXDOMAIN — and cuts the client's connections, so the commit
+loop meets the vanished name instead of hanging on a zombie connection. The
+test fails if the streaming Run returns by itself, if a produced record is
+never settled, if a commit covers an offset no handler settled, if no commit
+failed with a NXDOMAIN during the outage (a run that never met the fault would
+otherwise pass), or if the committed offset does not reach the end of the log
+again after the broker returns. It fails with the fix reverted: the first
+commit that meets the vanished name is judged permanent and Run returns. (The
+review saw Runs stop only 2 of 5 times before the test came to cut the client's
+connections itself — the fault, not the fix, is what became deterministic.)
 
 ## Cleanup
 
-Every object the harness creates carries a random run id in its name:
-`okw-fo-k1-<id>` .. `okw-fo-k3-<id>` and `okw-fo-net-<id>`. `TestMain`
-generates the id (or takes `OKW_FO_RUN` from the environment) and passes it to
-every `cluster.sh` invocation, so `down` removes exactly the names carrying
-this run's id — no other run's container or network can be
-matched. The host ports stay fixed (`localhost:29091-29093`): a second
+Every object the harness creates carries this run's id in its name: the
+cluster's `okw-fo-k1-<id>` .. `okw-fo-k3-<id>` and `okw-fo-net-<id>`, and the
+restart test's `okw-restart-<id>-kafka-1`, `okw-restart-<id>-consumer-1`, its
+`okw-restart-<id>_default` network and its `okw-restart-<id>-consumer` image.
+`TestMain` generates the id (or takes `OKW_FO_RUN` from the environment) and
+passes it to every `cluster.sh` invocation, so `down` removes exactly the
+names carrying this run's id — no other run's container or network can be
+matched. The restart test's cleanup matches only its own compose project (the
+workflow's `always` step matches the same project by its Compose label), and
+the host ports stay fixed (`localhost:29091-29093` and `29094`): a second
 concurrent run fails to start instead of colliding on names, and its teardown
 removes only its own (usually no) names. `down` treats an already-absent object
 as success and returns non-zero if anything with the run id still exists
 afterwards or docker cannot be queried; `TestMain` fails the run when down
 fails, so a leftover cluster never passes as green. The weekly job's `always`
 step passes the same run id (`OKW_FO_RUN`), so it tears down exactly that job's
-cluster even if the test process was killed.
+cluster and restart project even if the test process was killed.
 
 To remove a leftover cluster by hand, use the run id `up` printed (a manual
 `up` without `OKW_FO_RUN` generates one and prints the teardown command):

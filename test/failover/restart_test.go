@@ -18,24 +18,28 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// The restart test's fixed settings. restartProject is the compose project
-// every object it creates carries in its name (containers, the network and
-// the image), so its teardown and the workflow's cleanup step match only
-// what this test made and never another container on the host. restartPort
-// is the broker's host-side listener; the chaos cluster holds 29091-29093.
-// restartRecords is produced before the restart, and the probe's 10ms
-// stand-in for handler work keeps a backlog settling through the whole
-// outage, so the commit loop meets the vanished name repeatedly.
+// The restart test's fixed settings. restartPort is the broker's host-side
+// listener, fixed as the chaos cluster's 29091-29093 are: a second concurrent
+// run fails to bind it instead of colliding on names. restartRecords is
+// produced before the restart; at the probe's 10ms stand-in for handler work
+// the whole backlog settles in about 10s, less than restartHold, so what keeps
+// the commit loop retrying while the broker is away is the uncommitted prefix
+// blocking the commit, not a backlog outlasting the outage.
 const (
-	restartProject = "okw-restart"
 	restartPort    = "127.0.0.1:29094"
 	restartRecords = 1000
 	restartHold    = 15 * time.Second
 )
 
-// restartCompose is the compose project of the restart test, written into a
-// temp dir next to the probe binary and its Dockerfile. The broker has two
-// listeners: EXTERNAL, published on the host for the test's producer and
+// restartProject is this run's compose project: the run id suffixes every
+// name the project produces (the containers, the network, the image and the
+// broker's alias), so this test's teardown and the workflow's cleanup step
+// match exactly this run's objects and never another run's.
+func restartProject() string { return "okw-restart-" + runID }
+
+// restartCompose is the compose file of this run's restart project, written
+// into a temp dir next to the probe binary and its Dockerfile. The broker has
+// two listeners: EXTERNAL, published on the host for the test's producer and
 // admin client, and INTERNAL, advertised under the network alias below, which
 // is what the probe dials from inside the network. The alias is multi-label
 // on purpose: with the broker container stopped, Docker's resolver forwards
@@ -46,23 +50,23 @@ const (
 // the fix.) Stopping the broker container removes the alias from the resolver,
 // which is the outage the fix must ride out.
 const restartCompose = `
-name: okw-restart
+name: %[1]s
 services:
   kafka:
     image: apache/kafka:4.4.0
     ports: ["127.0.0.1:29094:9092"]
     networks:
       default:
-        aliases: [kafka.okw-restart.example]
+        aliases: [kafka.%[1]s.example]
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: EXTERNAL://:9092,INTERNAL://:19092,CONTROLLER://:9093
-      KAFKA_ADVERTISED_LISTENERS: EXTERNAL://localhost:29094,INTERNAL://kafka.okw-restart.example:19092
+      KAFKA_ADVERTISED_LISTENERS: EXTERNAL://localhost:29094,INTERNAL://kafka.%[1]s.example:19092
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT,INTERNAL:PLAINTEXT
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@okw-restart-kafka-1:9093
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@%[1]s-kafka-1:9093
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
@@ -73,9 +77,9 @@ services:
     build: .
     volumes: ["./out:/out", "./resolv.conf:/etc/resolv.conf:ro"]
     environment:
-      PROBE_BROKERS: kafka.okw-restart.example:19092
-      PROBE_TOPIC: %[1]s
-      PROBE_GROUP: %[2]s
+      PROBE_BROKERS: kafka.%[1]s.example:19092
+      PROBE_TOPIC: %[2]s
+      PROBE_GROUP: %[3]s
       PROBE_OUT: /out/state.json
 `
 
@@ -92,12 +96,13 @@ const restartDockerfile = "FROM scratch\nCOPY probe /probe\nENTRYPOINT [\"/probe
 // restartReport mirrors the probe's JSON report (test/failover/restartprobe);
 // the two must stay in step.
 type restartReport struct {
-	Handled      int      `json:"handled"`
-	Commits      int      `json:"commits"`
-	MaxCommitted int64    `json:"maxCommitted"`
-	RunReturned  bool     `json:"runReturned"`
-	RunErr       string   `json:"runErr"`
-	Violations   []string `json:"violations"`
+	Handled        int      `json:"handled"`
+	Commits        int      `json:"commits"`
+	MaxCommitted   int64    `json:"maxCommitted"`
+	CommitNotFound int      `json:"commitNotFound"`
+	RunReturned    bool     `json:"runReturned"`
+	RunErr         string   `json:"runErr"`
+	Violations     []string `json:"violations"`
 }
 
 // readRestartReport reads the probe's state file, reporting ok false while it
@@ -126,19 +131,22 @@ func holdFor(d time.Duration) {
 
 // TestBrokerRestartStreaming restarts the only broker of a single-node
 // cluster while a streaming Run consumes it from inside the Docker network
-// (the okw-restart compose project), so the broker's name really stops
-// resolving: the chaos cluster publishes localhost, where no name ever
-// vanishes (stable-point review 2026-12-27, items 1-3). After the first
-// confirmed commit it stops the broker and cuts the client's connections, so
-// the commit loop meets the resolver's "no such host"; it fails if the
-// streaming Run returns by itself, loses a produced record, or commits an
-// offset no handler settled. With the PR #67 fix (commit.go transient: the
-// '!proven &&' before dns.IsNotFound) the Run rides the outage out; without
-// it, the first commit that meets the vanished name is judged permanent and
-// Run returns.
+// (this run's okw-restart-<run id> compose project), so the broker's name
+// really stops resolving: the chaos cluster publishes localhost, where no
+// name ever vanishes (stable-point review 2026-12-27, items 1-3). After the
+// first confirmed commit it stops the broker and cuts the client's
+// connections, so the commit loop meets the resolver's "no such host". It
+// fails if the streaming Run returns by itself, loses a produced record,
+// commits an offset no handler settled, meets no vanished name during the
+// outage (no commit failed with a NXDOMAIN — a run that never felt the fault
+// proves nothing), or does not commit the whole log again after the broker
+// returns. With the PR #67 fix (commit.go transient: the '!proven &&' before
+// dns.IsNotFound) the Run rides the outage out; without it, the first commit
+// that meets the vanished name is judged permanent and Run returns.
 func TestBrokerRestartStreaming(t *testing.T) {
 	t0 = time.Now()
 	topic, group := "restart-"+runID, "restart-group-"+runID
+	project := restartProject()
 
 	dir := t.TempDir()
 	// The probe is built here, on the host, for this host: the compose build
@@ -155,7 +163,7 @@ func TestBrokerRestartStreaming(t *testing.T) {
 	}
 	for name, content := range map[string]string{
 		"Dockerfile":   restartDockerfile,
-		"compose.yaml": fmt.Sprintf(restartCompose, topic, group),
+		"compose.yaml": fmt.Sprintf(restartCompose, project, topic, group),
 		"resolv.conf":  restartResolv,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
@@ -164,17 +172,23 @@ func TestBrokerRestartStreaming(t *testing.T) {
 	}
 	composeFile := filepath.Join(dir, "compose.yaml")
 	compose := func(args ...string) error {
-		return docker(append([]string{"compose", "-p", restartProject, "-f", composeFile}, args...)...)
+		return docker(append([]string{"compose", "-p", project, "-f", composeFile}, args...)...)
 	}
-	// down -v takes the containers, the network and the broker's anonymous
-	// volume; the image is removed by its exact project-scoped name. Every
-	// name here carries the project, so no other container can be matched.
+	// down -v takes this project's containers, the network and the broker's
+	// anonymous volume; the image is removed by its exact project-scoped
+	// name. The project carries this run's id, so nothing another run made
+	// can be matched. The image exists only once the consumer was built: a
+	// run that failed before that has no image to remove, and its absence is
+	// not an error this run caused.
 	t.Cleanup(func() {
 		if err := compose("down", "-v"); err != nil {
 			t.Errorf("compose down: %v", err)
 		}
-		if err := docker("image", "rm", restartProject+"-consumer"); err != nil {
-			t.Errorf("image rm %s-consumer: %v", restartProject, err)
+		image := project + "-consumer"
+		if err := docker("image", "inspect", image); err == nil {
+			if err := docker("image", "rm", image); err != nil {
+				t.Errorf("image rm %s: %v", image, err)
+			}
 		}
 	})
 
@@ -222,7 +236,7 @@ func TestBrokerRestartStreaming(t *testing.T) {
 			packed++
 		})
 	}
-	if !pollEvery(100*time.Millisecond, time.Now().Add(90*time.Second), func() bool {
+	if !pollEvery(rctx, 100*time.Millisecond, time.Now().Add(90*time.Second), func() bool {
 		pmu.Lock()
 		defer pmu.Unlock()
 		return produce != nil || packed == restartRecords
@@ -251,7 +265,7 @@ func TestBrokerRestartStreaming(t *testing.T) {
 	if err := compose("up", "-d", "--build", "consumer"); err != nil {
 		t.Fatalf("compose up consumer: %v", err)
 	}
-	ready := pollEvery(250*time.Millisecond, time.Now().Add(2*time.Minute), func() bool {
+	ready := pollEvery(rctx, 250*time.Millisecond, time.Now().Add(2*time.Minute), func() bool {
 		rep, ok := readRestartReport(statePath)
 		if !ok {
 			return false
@@ -260,7 +274,7 @@ func TestBrokerRestartStreaming(t *testing.T) {
 	})
 	rep, ok := readRestartReport(statePath)
 	if !ready || (!rep.RunReturned && (rep.Commits < 1 || rep.Handled < 100)) {
-		_ = docker("compose", "-p", restartProject, "-f", composeFile, "logs", "--no-color", "consumer")
+		_ = docker("compose", "-p", project, "-f", composeFile, "logs", "--no-color", "consumer")
 		t.Fatalf("the probe never reached its first commit with 100 records settled before the restart (report ok=%v: %+v)", ok, rep)
 	}
 	if rep.RunReturned {
@@ -287,18 +301,26 @@ func TestBrokerRestartStreaming(t *testing.T) {
 	if err := compose("start", "kafka"); err != nil {
 		t.Fatalf("compose start kafka: %v", err)
 	}
-	if !waitRestartBroker(rctx) {
+	// Recovery gets a fresh bounded context: rctx started at the first boot,
+	// and a slow first half would otherwise shorten — or already have spent —
+	// the waits below.
+	rctx2, rcancel2 := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer rcancel2()
+	if !waitRestartBroker(rctx2) {
 		t.Fatalf("the broker did not answer metadata again within 5m after the restart")
 	}
 
-	// Wait for the probe to settle the whole log (or to have returned by
-	// itself, which fails below); then judge the final report.
-	pollEvery(500*time.Millisecond, time.Now().Add(3*time.Minute), func() bool {
+	// Wait for the recovery to be judged on a fresh bounded context too: the
+	// probe must commit the whole log again, and a Run that never commits
+	// again must not pass by settling Handled during the outage.
+	fctx, fcancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer fcancel()
+	pollEvery(fctx, 500*time.Millisecond, time.Now().Add(3*time.Minute), func() bool {
 		r, ok := readRestartReport(statePath)
 		if !ok {
 			return false
 		}
-		return r.RunReturned || r.Handled >= restartRecords
+		return r.RunReturned || r.MaxCommitted >= restartRecords
 	})
 	rep, ok = readRestartReport(statePath)
 	if !ok {
@@ -314,15 +336,22 @@ func TestBrokerRestartStreaming(t *testing.T) {
 	for _, v := range rep.Violations {
 		t.Errorf("commit or record violation: %s", v)
 	}
+	if rep.CommitNotFound == 0 {
+		t.Errorf("the fault was never met: no commit failed with a NXDOMAIN during the outage, so this run proves nothing about the fix")
+	}
 	if rep.Commits == 0 {
 		t.Errorf("the probe never committed")
+	}
+	if rep.MaxCommitted < restartRecords {
+		t.Errorf("the restart did not finish the log: MaxCommitted %d of %d after the broker returned", rep.MaxCommitted, restartRecords)
 	}
 }
 
 // waitRestartBroker polls until the broker answers metadata on its host-side
-// listener.
+// listener, or ctx is done, whichever comes first (the 5m budget below is the
+// outer bound for a caller that passes a longer context).
 func waitRestartBroker(ctx context.Context) bool {
-	return pollEvery(time.Second, time.Now().Add(5*time.Minute), func() bool {
+	return pollEvery(ctx, time.Second, time.Now().Add(5*time.Minute), func() bool {
 		cl, err := kgo.NewClient(kgo.SeedBrokers(restartPort))
 		if err != nil {
 			return false
@@ -333,14 +362,21 @@ func waitRestartBroker(ctx context.Context) bool {
 	})
 }
 
-// pollEvery runs check every interval until it returns true or the deadline
-// passes, and reports whether check succeeded.
-func pollEvery(interval time.Duration, deadline time.Time, check func() bool) bool {
+// pollEvery runs check every interval until it returns true, ctx is done or
+// the deadline passes, and reports whether check succeeded.
+func pollEvery(ctx context.Context, interval time.Duration, deadline time.Time, check func() bool) bool {
 	for time.Now().Before(deadline) {
 		if check() {
 			return true
 		}
-		time.Sleep(interval)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(interval):
+		}
+	}
+	if ctx.Err() != nil {
+		return false
 	}
 	return check()
 }
