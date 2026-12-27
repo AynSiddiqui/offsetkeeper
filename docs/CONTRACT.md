@@ -49,10 +49,11 @@ cluster, Apache Kafka and Redpanda.
    A DLQ produce that fails transiently (a retriable broker code, a connection
    error, a cancellation) is retried with a fresh record within the 30s
    deadline, on the batch path as on the streaming one; The 30s deadline cancels the produce context, and franz-go can continue retrying while it cannot safely fail the record, so it counts as failed only once franz-go fails it (Not promised). A first-read
-   EOF is retried by franz-go itself once the broker has answered at least once,
-   on either path, confirmed commit or not: an EOF from a broker that answered
-   is a broker that died mid-connection, not a misconfiguration. It fails as
-   before only from a broker that never answered — a TLS or SASL misconfiguration usually means — or while immediate EOFs last more than a minute, which franz-go treats as a configuration problem; `kgo.AlwaysRetryEOF` retries it in every case. A fatal code, an unknown topic and kgo's own record retry or deadline limit (`ErrRecordRetries`,
+   EOF is retried by franz-go itself once any broker of this client has answered,
+   on either path, confirmed commit or not, and for at most a minute per broker
+   from that broker's first immediate EOF: an EOF from an answered client is a
+   broker that died mid-connection, not a misconfiguration. It fails as
+   before only when no broker of the client ever answered — a TLS or SASL misconfiguration usually means — or once a broker's immediate EOFs last more than a minute, which franz-go treats as a configuration problem; `kgo.AlwaysRetryEOF` retries it in every case. A dead letter still pending at the 30s deadline can stop `Run`, on either path, however the broker answered. A fatal code, an unknown topic and kgo's own record retry or deadline limit (`ErrRecordRetries`,
    `ErrRecordTimeout`) fail as fast as before. A handler goroutine that ends without
    returning (`runtime.Goexit`, for example `t.FailNow`) is a failure of that
    record too: `Run` returns an error and the partition's earlier settled
@@ -344,16 +345,13 @@ options were not replayed from another `Run`'s client. Otherwise (an eager
 balancer, `kgo.ServerSideBalancer`, a callback of yours) the consumer keeps the
 batch behaviour of guarantees 4 to 6, `Run` logs why once, and guarantees 15 to
 18 do not apply. `Run` never replaces your callbacks. Where the consumer
-streams, an outage does not stop it: a transient failure of a revoke's final
-commit is logged and left to the next owner (guarantee 16), a background commit
-that fails transiently is retried (guarantee 17), and a transiently failing DLQ
+streams, what an outage does not stop is a transient failure of a revoke's final
+commit, logged and left to the next owner (guarantee 16), a background commit
+that fails transiently, retried (guarantee 17), and fetch outages; a transiently failing DLQ
 produce is retried within its 30s deadline, which can write a dead letter twice
-(guarantees 3 and 7). A broker outage does not stop a streaming Run that has
-committed; if it loses its group session, up to `PartitionWindow` records per
-partition run again. `Run` still stops on a dead letter franz-go fails after the 30s deadline (guarantee 3), on your `kgo.RecordRetries` and `kgo.RecordDeliveryTimeout`
+(guarantees 3 and 7). A pending dead letter is not covered: one still pending at the 30s deadline can stop `Run`, on either path. A committed streaming Run that loses its group session runs up to `PartitionWindow` records per partition again, with an intact checkpoint and a retained log. `Run` still stops on a dead letter franz-go fails after the 30s deadline (guarantee 3), on your `kgo.RecordRetries` and `kgo.RecordDeliveryTimeout`
 limits on a DLQ produce (`ErrRecordRetries` and `ErrRecordTimeout` are not
-retried, Not promised), on a first-read EOF from a broker that never answered —
-a TLS or SASL misconfiguration; franz-go retries it once the broker has answered, and `kgo.AlwaysRetryEOF` retries it always — and when a commit meets a dial the system forbids or, before the first confirmed commit, a broker name that does not resolve (guarantee 17). The 30s deadline cancels the produce context, and franz-go can continue retrying while it cannot safely fail the record, for example while the broker cannot be reached or resolved: `Run` can then wait well past 30s with the record unsettled, without stopping (Not promised). The batch fallback still stops on a commit failure.
+retried, Not promised), on a first-read EOF franz-go does not retry — from a client where no broker ever answered, usually a TLS or SASL misconfiguration, or once a broker's immediate EOFs last more than a minute; franz-go retries it itself once any broker of this client has answered and for at most a minute per broker, and `kgo.AlwaysRetryEOF` retries it always — and when a commit meets a dial the system forbids or, before the first confirmed commit, a broker name that does not resolve (guarantee 17). The 30s deadline cancels the produce context, and franz-go can continue retrying while it cannot safely fail the record, for example while the broker cannot be reached or resolved: `Run` can then wait well past 30s with the record unsettled, without stopping (Not promised). The batch fallback still stops on a commit failure.
 In that batch fallback, if you
 set no `OnPartitionsAssigned`, newly assigned partitions wait for the current
 batch. A custom balancer is trusted to report whether it is cooperative.
@@ -500,11 +498,12 @@ batch Run's released Progress and fill it. Proof:
     connection or one that dropped, or when the response omits a partition
     (logged once per topic). Any other error (for example authorization, or a
     protocol or configuration error) stops `Run`. As franz-go treats them, that
-    includes an EOF on a connection's first read from a broker that never
-    answered — often a TLS or SASL misconfiguration; `kgo.AlwaysRetryEOF` in
-    `ClientOpts` retries it in every case. franz-go retries a first-read EOF
-    itself once the broker has answered at least once, an EOF from a broker that
-    answered being a broker that died mid-connection rather than a
+    includes an EOF on a connection's first read from a client where no broker
+    ever answered — often a TLS or SASL misconfiguration; `kgo.AlwaysRetryEOF`
+    in `ClientOpts` retries it in every case. franz-go retries a first-read EOF
+    itself once any broker of this client has answered and for at most a minute
+    per broker from that broker's first immediate EOF, an EOF from an answered
+    client being a broker that died mid-connection rather than a
     misconfiguration, so it does not stop `Run` whether or not this `Run` has
     confirmed a commit, and the records stay uncommitted meanwhile. A broker
     name that does not resolve stops `Run` only before the first confirmed

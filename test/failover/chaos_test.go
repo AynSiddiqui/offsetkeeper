@@ -171,7 +171,9 @@ func (v *variant) member(ctx context.Context, n int) {
 		if v.stream {
 			// A streaming Run ends only on a cancellation: a broker fault must
 			// not stop it, so a return of its own is a failure, recorded here
-			// and failed at the end (the restart would hide it).
+			// and failed at the end (the restart would hide it). A fault over
+			// 30s with a dead letter still pending in the DLQ would fail this
+			// check correctly: the pending dead letter can stop Run.
 			v.unplanned = append(v.unplanned, fmt.Sprintf("%.1fs %s", time.Since(t0).Seconds(), short(err)))
 		}
 		v.mu.Unlock()

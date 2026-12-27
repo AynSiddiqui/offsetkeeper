@@ -291,9 +291,9 @@ func transient(err error, proven bool) bool {
 		return ke.Retriable || ownershipMoved(err)
 	}
 	// A first-read EOF first: it may wrap a dial error, and before a commit is
-	// proven kgo's policy for it decides — it retries an EOF once the broker has
-	// answered, which kgo.AlwaysRetryEOF extends to every case — not the dial
-	// rule below.
+	// proven kgo's policy for it decides — it retries an EOF once any broker of
+	// this client has answered and for at most a minute per broker, which
+	// kgo.AlwaysRetryEOF extends to every case — not the dial rule below.
 	var first *kgo.ErrFirstReadEOF
 	if errors.As(err, &first) {
 		if proven {
