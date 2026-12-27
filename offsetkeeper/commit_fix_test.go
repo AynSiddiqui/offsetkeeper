@@ -569,28 +569,35 @@ func TestRecreatedPartitionsStayPaused(t *testing.T) {
 }
 
 // kgo's permanent dial errors are terminal; any other failed dial is retried.
-// A proven commit does not change either: a dial that cannot succeed is a
-// configuration problem, not a broker that died mid-connection.
+// A proven commit changes one: "no such host" is fatal only before the first
+// confirmed commit, the rule a first-read EOF has, because a name that stopped
+// resolving after a commit worked is an outage of the resolver, not a
+// misconfiguration. Permission denied stays fatal either way: it is a local
+// configuration problem.
 func TestPermanentDialClassification(t *testing.T) {
 	dial := func(err error) error { return &net.OpError{Op: "dial", Err: err} }
 	for name, tc := range map[string]struct {
-		err  error
-		want bool
+		err              error
+		unproven, proven bool
 	}{
-		"no such host":     {dial(&net.DNSError{Err: "no such host", Name: "broker", IsNotFound: true}), false},
-		"EACCES":           {dial(syscall.EACCES), false},
-		"EPERM":            {dial(os.NewSyscallError("connect", syscall.EPERM)), false},
-		"refused":          {dial(os.NewSyscallError("connect", syscall.ECONNREFUSED)), true},
-		"unreachable":      {dial(syscall.ENETUNREACH), true},
-		"temporary DNS":    {dial(&net.DNSError{Err: "server misbehaving", Name: "broker", IsTemporary: true}), true},
-		"dial timeout":     {dial(os.ErrDeadlineExceeded), true},
-		"connection reset": {&net.OpError{Op: "read", Err: os.NewSyscallError("read", syscall.ECONNRESET)}, true},
-		"read timeout":     {&net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}, true},
-		"closed":           {net.ErrClosed, true},
+		"no such host":     {dial(&net.DNSError{Err: "no such host", Name: "broker", IsNotFound: true}), false, true},
+		"EACCES":           {dial(syscall.EACCES), false, false},
+		"EPERM":            {dial(os.NewSyscallError("connect", syscall.EPERM)), false, false},
+		"refused":          {dial(os.NewSyscallError("connect", syscall.ECONNREFUSED)), true, true},
+		"unreachable":      {dial(syscall.ENETUNREACH), true, true},
+		"temporary DNS":    {dial(&net.DNSError{Err: "server misbehaving", Name: "broker", IsTemporary: true}), true, true},
+		"dial timeout":     {dial(os.ErrDeadlineExceeded), true, true},
+		"connection reset": {&net.OpError{Op: "read", Err: os.NewSyscallError("read", syscall.ECONNRESET)}, true, true},
+		"read timeout":     {&net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}, true, true},
+		"closed":           {net.ErrClosed, true, true},
 	} {
 		for _, proven := range []bool{false, true} {
-			if got := transient(tc.err, proven); got != tc.want {
-				t.Errorf("%s: transient(%v, proven %v) = %v, want %v", name, tc.err, proven, got, tc.want)
+			want := tc.unproven
+			if proven {
+				want = tc.proven
+			}
+			if got := transient(tc.err, proven); got != want {
+				t.Errorf("%s: transient(%v, proven %v) = %v, want %v", name, tc.err, proven, got, want)
 			}
 		}
 	}

@@ -1078,23 +1078,14 @@ func killBroker(t *testing.T, c *kfake.Cluster) (restore func()) {
 	return sync.OnceFunc(func() { armed.Store(false) })
 }
 
-// firstReadEOF reports whether any commit event so far died on a connection's
-// first read.
-func firstReadEOF(events []CommitEvent) bool {
-	for _, e := range events {
-		var first *kgo.ErrFirstReadEOF
-		if errors.As(e.Err, &first) {
-			return true
-		}
-	}
-	return false
-}
-
 // A broker killed mid-connection: once this Run has confirmed a commit, its
 // configuration is proven, so the EOF on a new connection's first read is
 // retried like any other transient failure and the record stays uncommitted
-// until the broker answers again.
+// until the broker answers again. franz-go v1.22.5 retries the request itself
+// while the broker is down (before it failed with a first-read EOF), so the
+// attempt runs out its deadline instead: either way Run must not stop.
 func TestFirstReadEOFRetriedAfterProvenCommit(t *testing.T) {
+	shortCommits(t, 2*time.Second)
 	c, brokers, topic := faults(t, 1)
 	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{opts: []kgo.Opt{kgo.HeartbeatInterval(10 * time.Second)}})
 	l.assigned(1)
@@ -1108,15 +1099,15 @@ func TestFirstReadEOFRetriedAfterProvenCommit(t *testing.T) {
 	restore := killBroker(t, c)
 	defer restore()
 
-	// An attempt that reuses the live connection fails as a dropped one; the
-	// next dials fresh and dies on api versions. Either way the EOF must not
-	// stop Run, and the record must stay uncommitted.
-	eventually(t, "the commit to die on a first read", func() bool {
-		l.w.commitBackground()
-		return firstReadEOF(l.commits())
-	})
+	// The attempt is retried inside franz-go while the broker is dead, so it
+	// runs out its deadline; the EOF must not stop Run, and the record must
+	// stay uncommitted.
+	l.w.commitBackground()
 	if err := l.w.failure(); err != nil {
 		t.Fatalf("Run stopped on a first-read EOF after a proven commit: %v", err)
+	}
+	if evs := l.commits(); len(evs) < 2 || evs[len(evs)-1].Err == nil {
+		t.Errorf("events %+v, want the killed attempt to fail", evs)
 	}
 	if _, n := l.state(0); n != 1 {
 		t.Errorf("window %d, want the record kept uncommitted", n)
@@ -1134,10 +1125,13 @@ func TestFirstReadEOFRetriedAfterProvenCommit(t *testing.T) {
 	}
 }
 
-// Before any commit has succeeded, the same EOF still stops Run: the
-// configuration is unproven, so a first-read EOF is the TLS or SASL
-// misconfiguration it usually is.
-func TestFirstReadEOFBeforeCommitStopsRun(t *testing.T) {
+// Before any commit has succeeded, a first-read EOF no longer stops Run
+// either: franz-go v1.22.5 retries it while the broker has answered at least
+// once, so only a broker that never answered — a TLS or SASL
+// misconfiguration, pinned by TestFirstReadEOFClassification — fails it. The
+// record stays uncommitted until the broker answers again.
+func TestFirstReadEOFBeforeCommitKeepsRun(t *testing.T) {
+	shortCommits(t, 2*time.Second)
 	c, brokers, topic := faults(t, 1)
 	l := consume(t, brokers, topic, testenv.Group(t), liveOpts{opts: []kgo.Opt{kgo.HeartbeatInterval(10 * time.Second)}})
 	l.assigned(1)
@@ -1145,14 +1139,23 @@ func TestFirstReadEOFBeforeCommitStopsRun(t *testing.T) {
 	l.settled(0, 1, 1)
 	restore := killBroker(t, c)
 	defer restore()
-	eventually(t, "Run to stop on the first-read EOF", func() bool {
+	l.w.commitBackground()
+	if err := l.w.failure(); err != nil {
+		t.Fatalf("Run stopped on an unproven first-read EOF: %v", err)
+	}
+	if l.w.proven.Load() {
+		t.Error("proven set without a confirmed commit")
+	}
+	if _, n := l.state(0); n != 1 {
+		t.Errorf("window %d, want the record kept uncommitted", n)
+	}
+	restore()
+	eventually(t, "the commit to go through", func() bool {
 		l.w.commitBackground()
-		return l.w.failure() != nil
+		return l.committed(0) == 1
 	})
-	err := l.w.failure()
-	var first *kgo.ErrFirstReadEOF
-	if !errors.As(err, &first) || l.w.ctx.Err() == nil {
-		t.Fatalf("failure %v (ctx %v), want a first-read EOF and a cancelled ctx", err, l.w.ctx.Err())
+	if err := l.w.failure(); err != nil {
+		t.Errorf("Run stopped after the broker recovered: %v", err)
 	}
 }
 

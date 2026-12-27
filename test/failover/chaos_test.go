@@ -48,6 +48,8 @@ type variant struct {
 	opts                    []kgo.Opt
 
 	mu              sync.Mutex
+	stream          bool             // a streaming Run: it must never return by itself
+	unplanned       []string         // streaming Runs that returned without a cancellation
 	acked           map[rec]int64    // source coordinate -> the record id acked there
 	produceErr      int              // produce callbacks that failed
 	started         map[rec]bool     // the handler was entered for the coordinate, at any attempt
@@ -166,6 +168,12 @@ func (v *variant) member(ctx context.Context, n int) {
 		logf("%s member %d: Run RETURNED: %v", v.name, n, err)
 		v.mu.Lock()
 		v.restarts = append(v.restarts, fmt.Sprintf("%.1fs %s", time.Since(t0).Seconds(), short(err)))
+		if v.stream {
+			// A streaming Run ends only on a cancellation: a broker fault must
+			// not stop it, so a return of its own is a failure, recorded here
+			// and failed at the end (the restart would hide it).
+			v.unplanned = append(v.unplanned, fmt.Sprintf("%.1fs %s", time.Since(t0).Seconds(), short(err)))
+		}
 		v.mu.Unlock()
 		time.Sleep(time.Second)
 	}
@@ -477,10 +485,11 @@ func verifyProtocol(t *testing.T, adm *kadm.Client, v *variant, want848 bool) {
 // reconciles every acked record. It fails on any lost record, any commit that
 // covers a record no handler was entered for (from the hooks or from the
 // broker-commit observer), any partition-order break, any partition committed
-// past the log end, any variant that does not drain to final lag 0 (re-read
-// after every member has exited), or any variant whose run was vacuous: no
-// acked records, no successful observer sample, or no dead-lettered poison
-// record. The entry check is a sampled first-entry check: it samples commits
+// past the log end, any streaming Run that returned by itself (only a
+// cancellation ends one), any variant that does not drain to final lag 0
+// (re-read after every member has exited), or any variant whose run was
+// vacuous: no acked records, no successful observer sample, or no
+// dead-lettered poison record. The entry check is a sampled first-entry check: it samples commits
 // at the hooks and every 500ms, so a commit applied and superseded between
 // samples can be missed, and it establishes neither settlement (the loss and
 // DLQ reconciliation does that) nor the order of redeliveries.
@@ -503,8 +512,8 @@ func TestChaosFailover(t *testing.T) {
 	// path the rebalance-loop bug lived on, which the weekly run must keep
 	// covering next to the streaming variants.
 	vs := []*variant{
-		{name: "ByPartition-stream", ordering: offsetkeeper.ByPartition, window: 1000},
-		{name: "ByKey-stream", ordering: offsetkeeper.ByKey},
+		{name: "ByPartition-stream", ordering: offsetkeeper.ByPartition, window: 1000, stream: true},
+		{name: "ByKey-stream", ordering: offsetkeeper.ByKey, stream: true},
 		{name: "ByPartition-848", ordering: offsetkeeper.ByPartition, opts: []kgo.Opt{kgo.ServerSideBalancer()}},
 		{name: "ByPartition-batch", ordering: offsetkeeper.ByPartition, opts: []kgo.Opt{kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) {})}},
 	}
@@ -701,6 +710,9 @@ func TestChaosFailover(t *testing.T) {
 		}
 		if len(v.violations) > 0 {
 			t.Errorf("%s: %d commit or order violations (first: %s)", v.name, len(v.violations), v.violations[0])
+		}
+		if len(v.unplanned) > 0 {
+			t.Errorf("%s: a streaming Run returned by itself %d time(s) (first: %s): an outage must not stop it; only a cancellation ends a streaming Run", v.name, len(v.unplanned), v.unplanned[0])
 		}
 		if v.finalLag != 0 {
 			t.Errorf("%s: final lag = %d, want 0", v.name, v.finalLag)
