@@ -95,7 +95,10 @@ type PartitionProgress struct {
 	// FirstUnsettledAge is how long the first unsettled record has been held
 	// back, since its poll was admitted, held time included; 0 when nothing is
 	// unsettled. Alert on a stall rather than on this age alone (guarantee 21):
-	// a held record flips between unavailable and handling on each try, and the
+	// WindowRecords above 0 with ConfirmedNextOffset unchanged for minutes.
+	// Then diagnose: SettledPrefixRecords above 0 points to commits, and an age
+	// growing on the same FirstUnsettledOffset points to a hold or slow handler.
+	// A held record flips between unavailable and handling on each try, and the
 	// age stayed near 0 through a short commit outage with the fetch paused.
 	FirstUnsettledAge time.Duration
 	// WindowRecords is the records admitted into the window, OverflowRecords
@@ -110,8 +113,11 @@ type PartitionProgress struct {
 	// recreated topic reports true from its reassignment on, until Run restarts.
 	Paused bool
 	// State is one of the Progress* constants: idle, queued, handling, backoff,
-	// unavailable, dead-letter, stopped or waiting-for-commit. Later versions
-	// may add values, so a switch on it needs a default.
+	// unavailable, dead-letter, stopped or waiting-for-commit. It describes the
+	// first unsettled record, so it cannot explain why a settled prefix has not
+	// committed: a whole window settled and not yet confirmed reads
+	// waiting-for-commit. Later versions may add values, so a switch on it needs
+	// a default.
 	State string
 }
 
