@@ -398,10 +398,25 @@ func TestStreamingConfigValidation(t *testing.T) {
 				t.Fatalf("%s path = %+v, want the batch path and no error", orderingName(o), w.path)
 			}
 			w.logPath()
-			got := buf.lines("level=INFO", "batch path", "range", "Config.PartitionWindow", "Config.DrainTimeout")
+			got := buf.lines("level=WARN", "batch path", "range", "Config.PartitionWindow", "Config.DrainTimeout")
 			if len(got) != 1 || strings.Count(buf.String(), "\n") != 1 || !strings.Contains(got[0], orderingName(o)) {
-				t.Errorf("%s log = %q, want one Info naming the ordering, the reason and both ignored fields", orderingName(o), buf.String())
+				t.Errorf("%s log = %q, want one Warn naming the ordering, the reason and both ignored fields", orderingName(o), buf.String())
 			}
+		}
+	})
+	t.Run("batch path with nothing set logs Info", func(t *testing.T) {
+		var buf syncBuf
+		w := selected(t, cfg(func(c *Config) {
+			c.Ordering, c.PartitionWindow = ByPartition, 0 // the plain batch path: nothing set to ignore
+			c.Logger = slog.New(slog.NewTextHandler(&buf, nil))
+		}))
+		if w.path.on {
+			t.Fatalf("path = %+v, want the batch path", w.path)
+		}
+		w.logPath()
+		got := buf.lines("level=INFO", "batch path")
+		if len(got) != 1 || strings.Count(buf.String(), "\n") != 1 {
+			t.Errorf("log = %q, want one Info naming the batch path with nothing ignored", buf.String())
 		}
 	})
 }
@@ -829,7 +844,7 @@ func TestIneligibleKeepsBatch(t *testing.T) {
 			if n := handled.Load(); n != 5 {
 				t.Errorf("handled %d records, want 5", n)
 			}
-			if got := buf.lines("level=INFO", "batch path"); len(got) != 1 {
+			if got := buf.lines("level=WARN", "batch path"); len(got) != 1 {
 				t.Errorf("%d batch path logs, want 1: %s", len(got), buf.String())
 			}
 		})

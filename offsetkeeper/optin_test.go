@@ -9,23 +9,27 @@ import (
 )
 
 // ByPartition streams only when Config.PartitionWindow is set. With it 0 the
-// Run keeps the 4771058 batch behaviour: no handler cap, and MaxConcurrency
-// and DrainTimeout are rejected, because the batch path has neither. ByKey is
-// unchanged: it streams by default and keeps the default cap of 64.
+// Run keeps the 4771058 batch behaviour: no handler cap, and MaxConcurrency,
+// DrainTimeout and Progress are rejected, because the batch path has none of
+// them. ByKey is unchanged: it streams by default and keeps the default cap of
+// 64.
 func TestByPartitionOptInValidation(t *testing.T) {
 	for name, tc := range map[string]struct {
 		order      Ordering
 		window     int
 		maxConc    int
 		drain      time.Duration
+		progress   bool
 		wantErr    string // substring of the expected error; "" means it must pass
 		wantMaxCon int    // the MaxConcurrency withDefaults leaves
 	}{
 		"batch by default":              {order: ByPartition, wantMaxCon: 0},
 		"batch rejects a handler cap":   {order: ByPartition, maxConc: 1, wantErr: "MaxConcurrency"},
 		"batch rejects a drain timeout": {order: ByPartition, drain: time.Second, wantErr: "DrainTimeout"},
+		"batch rejects Progress":        {order: ByPartition, progress: true, wantErr: "Progress"},
 		"streaming needs no cap":        {order: ByPartition, window: 1000, wantMaxCon: 0},
 		"streaming honors a cap":        {order: ByPartition, window: 1000, maxConc: 8, drain: time.Second, wantMaxCon: 8},
+		"streaming keeps Progress":      {order: ByPartition, window: 1000, progress: true},
 		"ByKey keeps the default cap":   {order: ByKey, wantMaxCon: 64},
 		"ByKey keeps its fields":        {order: ByKey, maxConc: 8, drain: time.Second, wantMaxCon: 8},
 		"ByKey batch keeps its fields":  {order: ByKey, window: 0, maxConc: 8, wantMaxCon: 8},
@@ -33,6 +37,9 @@ func TestByPartitionOptInValidation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c := validConfig()
 			c.Ordering, c.PartitionWindow, c.MaxConcurrency, c.DrainTimeout = tc.order, tc.window, tc.maxConc, tc.drain
+			if tc.progress {
+				c.Progress = &Progress{}
+			}
 			got, err := c.withDefaults()
 			if tc.wantErr == "" {
 				if err != nil {

@@ -121,7 +121,7 @@ func TestProgressRecreatedPaused(t *testing.T) {
 		if !pp.Paused {
 			t.Errorf("%s/%d Paused = false, want true: a recreated topic is not fetched until Run restarts", pp.Topic, pp.Partition)
 		}
-		if pp.State != StateIdle {
+		if pp.State != ProgressIdle {
 			t.Errorf("%s/%d State = %q, want idle", pp.Topic, pp.Partition, pp.State)
 		}
 		if !fetchPaused(w, pp.Partition) {
@@ -191,23 +191,45 @@ func TestProgressSealedResetStopsPhase(t *testing.T) {
 	if len(snap) != 1 {
 		t.Fatalf("Snapshot = %+v, want the sealed era still shown", snap)
 	}
-	if pp := snap[0]; pp.State != StateStopped || pp.FirstUnsettledOffset != 0 {
+	if pp := snap[0]; pp.State != ProgressStopped || pp.FirstUnsettledOffset != 0 {
 		t.Errorf("partition = %+v, want stopped at offset 0", pp)
 	}
 }
 
-// TestBatchPathLogsIgnoredProgress proves the batch path's ignored-settings
-// log names Config.Progress: an always-empty snapshot is otherwise unexplained.
+// levelSink records the level of the one log line a test cares about while a
+// slog handler writes it elsewhere.
+type levelSink struct {
+	slog.Handler
+	level *slog.Level
+}
+
+func (h levelSink) Handle(ctx context.Context, r slog.Record) error {
+	*h.level = r.Level
+	return h.Handler.Handle(ctx, r)
+}
+
+// TestBatchPathLogsIgnoredProgress proves the batch fallback's ignored-settings
+// log names Config.Progress at Warn: a caller who set it and gets an
+// always-empty snapshot needs the log to explain, and a setting being ignored
+// is a Warn, not an Info.
 func TestBatchPathLogsIgnoredProgress(t *testing.T) {
+	// Streaming-eligible (ByKey), with a callback of the caller's that keeps
+	// the batch path: the fallback log must name the ignored Config.Progress.
+	var level slog.Level
 	var buf syncBuf
 	var p Progress
-	cfg := validConfig() // ByPartition with no window: the batch path
+	cfg := validConfig()
+	cfg.Ordering = ByKey
+	cfg.ClientOpts = append(cfg.ClientOpts, kgo.OnPartitionsRevoked(func(context.Context, *kgo.Client, map[string][]int32) {}))
 	cfg.Progress = &p
-	cfg.Logger = slog.New(slog.NewTextHandler(&buf, nil))
+	cfg.Logger = slog.New(levelSink{slog.NewTextHandler(&buf, nil), &level})
 	w := selected(t, cfg)
 	w.logPath()
 	if !strings.Contains(buf.String(), "Config.Progress") {
 		t.Errorf("batch path log = %q, want it to name Config.Progress among the ignored settings", buf.String())
+	}
+	if level != slog.LevelWarn {
+		t.Errorf("batch fallback log level = %v, want Warn: it ignores a setting the caller set", level)
 	}
 }
 
@@ -305,7 +327,7 @@ func TestProgressStoppedStates(t *testing.T) {
 			}
 			pp := snap[0]
 			close(released)
-			if pp.State != StateStopped || pp.FirstUnsettledOffset != 0 {
+			if pp.State != ProgressStopped || pp.FirstUnsettledOffset != 0 {
 				t.Errorf("partition = %+v, want stopped at offset 0", pp)
 			}
 		})

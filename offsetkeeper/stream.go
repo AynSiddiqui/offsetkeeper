@@ -171,7 +171,12 @@ func (w *worker) logPath() {
 		if w.cfg.Progress != nil {
 			ignored = append(ignored, "Config.Progress")
 		}
-		w.cfg.Logger.Info("offsetkeeper: "+orderingName(w.cfg.Ordering)+" keeps the batch path", "reason", p.why, "ignored", ignored)
+		if len(ignored) > 0 {
+			// A setting the caller set is being ignored: Warn, not Info.
+			w.cfg.Logger.Warn("offsetkeeper: "+orderingName(w.cfg.Ordering)+" keeps the batch path", "reason", p.why, "ignored", ignored)
+		} else {
+			w.cfg.Logger.Info("offsetkeeper: "+orderingName(w.cfg.Ordering)+" keeps the batch path", "reason", p.why, "ignored", ignored)
+		}
 	case p.drain >= p.rebalance-commitTimeout:
 		w.cfg.Logger.Warn("offsetkeeper: DrainTimeout plus a commit reaches kgo.RebalanceTimeout; the group may evict this member during a revoke",
 			"drain_timeout", p.drain, "commit_timeout", commitTimeout, "rebalance_timeout", p.rebalance)
