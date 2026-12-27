@@ -13,6 +13,7 @@
 - **No commit past a failed record.** The committed offset only covers a contiguous run of records that succeeded or reached the DLQ.
 - **Built-in retries and DLQ.** Set `MaxAttempts` and `DLQTopic`; with default producer settings the source offset waits for the broker's ack of the dead letter.
 - **Outage hold.** Wrap a handler error in `Unavailable` to mark a downstream outage, not a bad record: where the consumer streams, the record is repeated while it returns `Unavailable`, until it works or its era ends — those tries are uncounted in `MaxAttempts` and never dead-letter it (a later ordinary error uses the remaining retry budget and can dead-letter it); on the batch paths it counts as an attempt and `Run` returns it.
+- **Checkpoint progress.** `Config.Progress` reports what blocks each owned partition's commit while records are handled: the confirmed offset, the first unsettled record and its age, the window and overflow counts, the fetch pause and the blocking record's state.
 - **Key-ordered concurrency, opt in.** With `Ordering: ByKey`, distinct keys of a partition run concurrently and each key stays in order. See [Key-ordered concurrency](#key-ordered-concurrency).
 - **Redrive from the command line.** `offsetkeeper dlq list` and `dlq replay`. Apache-2.0, built on [franz-go](https://github.com/twmb/franz-go).
 
@@ -126,7 +127,7 @@ Both are Java; notes checked 2026-12-02.
 
 [docs/CONTRACT.md](docs/CONTRACT.md) is the full contract; each guarantee there names the test that proves it.
 
-- **At-least-once delivery.** Handlers may see a record more than once and must be idempotent.
+- **At-least-once delivery.** Handlers may see a record more than once and must be idempotent. Redelivery needs a recoverable source and a start/reset policy that resumes at or before the unsettled record (the default does): a hold lives in memory, and a clean stop can leave no checkpoint, so a latest-offset policy or retention can then skip records, with no error ([the rule](docs/CONTRACT.md#not-promised)).
 - **Per-partition order.** With the default `Ordering: ByPartition`, records are handled sequentially in offset order within a partition; with `ByKey`, order is per key instead. There is no order across partitions. A streaming Run (`ByKey`, or `ByPartition` with `Config.PartitionWindow`) lets a held record block only its own partition while a handler slot is free (`MaxConcurrency`); the batch path finishes one poll before the next.
 - **Confirmed DLQ before commit.** A record that still fails after its retries goes to the DLQ, and its source offset is committed only after the broker acks the DLQ write. `ClientOpts` that weaken acks or disable idempotence void this.
 - **Outage hold.** An error wrapped in `Unavailable` is an outage, not a bad record: where the consumer streams it is repeated while it returns `Unavailable`, and those tries never dead-letter it (a later ordinary error uses the remaining retry budget and can dead-letter it); on the batch paths it counts as an attempt and `Run` returns it.
@@ -273,7 +274,7 @@ Return an error from the handler. `MaxAttempts` is the total number of attempts 
 
 ### Can this stop my Kafka consumer from losing messages?
 
-It never commits past a record that has not succeeded or reached the DLQ, so a crash redelivers instead of skipping. It cannot protect against topic retention expiring records before they are read, a broker or topic configured to lose acknowledged writes, `ClientOpts` that weaken DLQ acks, or a handler that returns nil before its work is durable.
+It never commits past a record that has not succeeded or reached the DLQ, so a crash redelivers instead of skipping — if the restart resumes at or before the unsettled record (the default does): a hold lives in memory, and an `AtEnd` policy or retention can then skip records, with no error ([the rule](docs/CONTRACT.md#not-promised)). It cannot protect against topic retention expiring records before they are read, a broker or topic configured to lose acknowledged writes, `ClientOpts` that weaken DLQ acks, or a handler that returns nil before its work is durable.
 
 ### Can I handle different keys of one partition concurrently?
 

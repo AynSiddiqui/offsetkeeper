@@ -39,8 +39,12 @@ func (e *unavailableError) Unwrap() error { return e.err }
 // held tries do not count in MaxAttempts. An ordinary error uses the remaining
 // retry budget and can dead-letter the record, and attempts add up over a whole
 // hold: three unwrapped timeouts spread over hours of outage dead-letter a good
-// record. On the batch paths it counts as an ordinary failed attempt, and once
-// they run out Run stops with it: the batch path does not hold.
+// record. The hold lives in memory: a hold longer than the topic's retention
+// loses the unread records, and a clean stop can leave no checkpoint, so a
+// restart with an AtEnd policy, or retention, can skip the held records, with
+// no error (Not promised). On the batch paths it counts as an ordinary failed
+// attempt, and once they run out Run stops with it: the batch path does not
+// hold.
 func Unavailable(err error) error {
 	if err == nil {
 		return nil

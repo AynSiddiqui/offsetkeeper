@@ -152,6 +152,11 @@ type Config struct {
 	// outage, so the commit is retried like the other transient connection
 	// errors and the records stay uncommitted meanwhile. A fatal code the broker
 	// reports (authorization, for example) still stops Run either way.
+	// A start/reset policy that does not resume at or before the unsettled
+	// record — kgo.ConsumeStartOffset or kgo.ConsumeResetOffset with AtEnd — can
+	// make the next owner skip records a hold left uncommitted after a clean
+	// stop, with no error (Not promised); the default policy resumes at or
+	// before them.
 	// Producer options are not protected: kgo.RequiredAcks(kgo.LeaderAck()) or
 	// kgo.NoAck(), and kgo.DisableIdempotentWrite, weaken the DLQ produce and void
 	// the guarantee that a dead letter is durable before its source is committed.

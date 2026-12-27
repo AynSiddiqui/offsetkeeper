@@ -9,7 +9,12 @@ cluster, Apache Kafka and Redpanda.
 1. **At-least-once.** A handler may see a record more than once (crash,
    rebalance, failed commit). A record whose handler returned nil is never
    lost. [IDEMPOTENCY.md](IDEMPOTENCY.md) shows how to live with that.
-   Proof: `TestCrashBeforeCommitRedelivers`, `TestKafkaKeyIsNotMessageID`.
+   Redelivery needs a recoverable source and a start/reset policy that resumes
+   at or before the unsettled record (the default does): a hold lives in
+   memory, and a clean stop can leave no checkpoint, so a latest-offset policy
+   or retention can then skip records, with no error (Not promised).
+   Proof: `TestCrashBeforeCommitRedelivers`, `TestKafkaKeyIsNotMessageID`,
+   `TestHoldRestartPolicy`, `TestHoldRestartBelowLogStart` (kfake only).
 2. **Order within a partition.** With `Ordering: ByPartition` (the default),
    records of one partition are handled one at a
    time in offset order; the next starts only after the previous is settled,
@@ -97,7 +102,8 @@ cluster, Apache Kafka and Redpanda.
 6. **Shutdown.** On context cancel, cancellation is observed between records:
    no new records or retries are started. Records whose handler already returned
    nil or settled via DLQ are committed, then `Run` returns nil (or any commit
-   error if committing fails). Unsettled records are redelivered later. A
+   error if committing fails). Unsettled records are redelivered later, if the
+   restart resumes at or before them and retention kept them (Not promised). A
    handler that fails only because of the cancel is not dead-lettered.
    If the broker is unreachable, `Run` still returns: the final commit is
    bounded at 10s and the group leave at 5s (a static member skips it), then
@@ -272,7 +278,8 @@ cluster, Apache Kafka and Redpanda.
     consumer streams the other lanes are cancelled, and every partition's
     settled prefix is committed first, best effort under the ownership and
     deadline rules of guarantee 18 — a final commit the broker refuses because
-    ownership moved is logged and its records are handled again, and a handler
+    ownership moved is logged and its records may be handled again or skipped
+    (Not promised), and a handler
     still running when `DrainTimeout` ends is abandoned and its record
     redelivered — then `Run` returns the error naming topic, partition and
     offset. On the batch paths the current batch finishes first and the
@@ -552,7 +559,8 @@ is guarantee 21.
     guarantee 6, and as there the bound assumes caller code outside handlers
     returns. A final commit refused because ownership moved (illegal
     generation, unknown member, fenced instance, rebalance in progress, or
-    membership already gone) is logged only; the records are handled again. Any
+    membership already gone) is logged only; the records may be handled again
+    or skipped (Not promised). Any
     other final commit failure is returned as `commit: …`, joined after the first
     processing error.
     Proof: `TestStreamingPrefixProgress`, `TestShutdownDrainsLanes`,
@@ -692,12 +700,14 @@ is guarantee 21.
     Progress is in use returns an error without creating one, and the claim is
     dropped on every way out of Run. The per-record cost is one small allocation
     and a few atomic stores (`BenchmarkProgressRecord`).
-    Alert on a stall, not on age alone: `WindowRecords` above 0 with
-    `ConfirmedNextOffset` unchanged for minutes, or partitions a Run should own
-    missing from the snapshot (a lost group session empties it until the member
-    rejoins). A held record flips between unavailable and handling on each try,
-    and the blocking record's age stayed near 0 through a short commit outage
-    with the fetch paused.
+    Alert on a stall, not on age alone: a growing `FirstUnsettledAge`, or
+    settled work (`WindowRecords` above 0) with `ConfirmedNextOffset` unchanged
+    for minutes, or partitions a Run should own missing from the snapshot (a
+    lost group session empties it until the member rejoins); age alone misses
+    commit outages. `State` describes the first unsettled record, so it cannot
+    explain why a settled prefix has not committed. A held record flips
+    between unavailable and handling on each try, and the blocking record's age
+    stayed near 0 through a short commit outage with the fetch paused.
     Proof: `TestProgressNilAndUnbound`, `TestProgressUnavailableHold`,
     `TestProgressStates`, `TestProgressWaitingForCommit`,
     `TestProgressRevokeAndLoss`, `TestProgressAfterRun`,
@@ -716,12 +726,22 @@ is guarantee 21.
 - **Order across partitions.**
 - **Skipping records settled beyond an unsettled one after a crash.** The commit
   is the contiguous prefix, so a restart handles those records again.
-- **A next owner re-handling a partition whose final commit failed.** The
-  failure is logged at `Warn` and the records are left to the next owner, but
-  that owner may skip them: with a non-default start (for example
-  `kgo.ConsumeResetOffset` with `AtEnd`) and nothing committed yet, it starts at
-  the log end and handles none of them. Committing the first received offset of
-  a partition with no checkpoint would close this; it needs an issue.
+- **Redelivery of records an outage hold left unsettled.** At-least-once needs
+  a recoverable source and a start/reset policy that resumes at or before the
+  unsettled record (the default does: franz-go starts a group with no
+  checkpoint at the beginning of the log). A hold
+  lives in memory: a clean stop leaves the held record uncommitted, and can
+  leave the partition with no checkpoint at all. A latest-offset policy
+  (`kgo.ConsumeStartOffset` or `ConsumeResetOffset` with `AtEnd`), or retention
+  deleting the unsettled records below the checkpoint, then lets the next owner
+  skip them, with no error and no dead letter; the resume warning, when there
+  is a checkpoint to compare, cannot say how many surviving records were
+  skipped. A final commit the broker refuses because ownership moved is logged
+  at `Warn` and the records are left to the next owner, which may skip them the
+  same way. Use the default policy for recovery. Committing the first received
+  offset of a partition with no checkpoint would close the no-checkpoint case;
+  it needs an issue.
+  Proof: `TestHoldRestartPolicy`, `TestHoldRestartBelowLogStart` (kfake only).
 - **Protection when `ClientOpts` weaken acks** (for example `kgo.RequiredAcks`
   below all, or disabling idempotence). Such options void guarantees 3, 7 and 8.
 - **Handler batches longer than the rebalance timeout** (batch paths only). A poll batch, retries

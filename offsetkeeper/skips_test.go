@@ -88,6 +88,13 @@ func (h *skipHandler) saw(offsets ...int64) bool {
 
 func (h *skipHandler) unblock() { close(h.release) }
 
+// offsets copies the handled offsets so a failure message can show them.
+func (h *skipHandler) offsets() []int64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.seen)
+}
+
 // clientCapture grabs the worker's kgo client so a test can pause and resume
 // its partitions. The worker adds its own hooks first (newClient), so a hook
 // supplied through ClientOpts runs after the worker's and still sees the same
