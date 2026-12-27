@@ -12,6 +12,7 @@ jobs:
     # offsetkeeper package takes ~315s per count, so 4 jobs with count=5 keeps
     # each job at ~26m for that package plus overhead.
     strategy:
+      fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest

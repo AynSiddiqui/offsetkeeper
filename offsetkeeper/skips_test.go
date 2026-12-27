@@ -234,9 +234,11 @@ func TestSkipWhileRunningWarns(t *testing.T) {
 			}
 			stop := run(t, skipCfg(brokers, topic, group, tc.ordering, h.handle, &log, mut, opts...))
 			<-h.blocked // offset 0 fetched and held; kgo's position is 10, the end
-			// Pause the partition so no fetch can buffer a pre-deletion response,
-			// then produce and delete. Unblock the handler so the member processes
-			// 0-9 and commits 10, then resume so the next fetch sees the new log start.
+			// Pause the partition: only a poll made while it is paused fetches
+			// nothing, a fetch already in flight can still buffer, so the wait
+			// below drains the buffer before the resume. Then produce and delete.
+			// Unblock the handler so the member processes 0-9 and commits 10,
+			// then resume so the next fetch sees the new log start.
 			if tc.batch {
 				cl := cap.client()
 				if cl != nil {
@@ -252,6 +254,11 @@ func TestSkipWhileRunningWarns(t *testing.T) {
 					return testenv.Committed(t, brokers, group, topic)[0] == 10
 				}, "member to commit offset 10")
 				if cl := cap.client(); cl != nil {
+					// Pausing does not drop a fetch already in flight, so wait
+					// for the buffer to drain: no stale response survives the resume.
+					testenv.Eventually(t, 30*time.Second, func() bool {
+						return cl.BufferedFetchRecords() == 0
+					}, "buffered fetch records to drain")
 					cl.ResumeFetchPartitions(map[string][]int32{topic: {0}})
 				}
 			}
