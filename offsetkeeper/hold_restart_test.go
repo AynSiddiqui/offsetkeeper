@@ -2,6 +2,7 @@ package offsetkeeper
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -39,6 +40,25 @@ func (f *fetchTracker) atLeast(offset int64) func() bool {
 // reset forgets the offsets seen so far, for a restart's first fetch.
 func (f *fetchTracker) reset() { f.last.Store(-1) }
 
+// assertOffsets compares the complete handled slice. skipHandler.saw checks
+// membership only, so it cannot reject a partial skip or an extra offset.
+func assertOffsets(t *testing.T, h *skipHandler, want []int64, why string) {
+	t.Helper()
+	if got := h.offsets(); !slices.Equal(got, want) {
+		t.Errorf("successor handled %v, want %v: %s", got, want, why)
+	}
+}
+
+// progressState returns one partition's progress state, or "" when it is absent.
+func progressState(p *Progress, partition int32) string {
+	for _, pp := range p.Snapshot() {
+		if pp.Partition == partition {
+			return pp.State
+		}
+	}
+	return ""
+}
+
 // holdCfg is the streaming ByPartition config both tests run with: one
 // partition, a byte bound that pauses the fetch behind the held record, and a
 // backoff so long the held record is tried about once.
@@ -70,6 +90,8 @@ func TestHoldRestartPolicy(t *testing.T) {
 			case "reset-at-end":
 				cfg.ClientOpts = append(cfg.ClientOpts, kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
 			}
+			progress := &Progress{}
+			cfg.Progress = progress
 			logTo(&log)(&cfg)
 			held := make(chan struct{}, 1)
 			var signaled sync.Once
@@ -84,6 +106,9 @@ func TestHoldRestartPolicy(t *testing.T) {
 			eventually(t, "the first fetch", fetch.atLeast(0))
 			testenv.Produce(t, brokers, &kgo.Record{Topic: topic, Value: []byte("v")}) // 0, held
 			<-held
+			eventually(t, "the hold to enter", func() bool {
+				return progressState(progress, 0) == ProgressUnavailable
+			})
 			testenv.Produce(t, brokers,
 				&kgo.Record{Topic: topic, Value: []byte("v")}, // 1
 				&kgo.Record{Topic: topic, Value: []byte("v")}) // 2
@@ -108,32 +133,27 @@ func TestHoldRestartPolicy(t *testing.T) {
 			}
 			switch mode {
 			case "default":
-				if !h2.saw(0, 1, 2, 3) {
-					t.Errorf("successor handled %v, want 0 1 2 3: the default policy redelivers the held records", h2.offsets())
-				}
+				assertOffsets(t, h2, []int64{0, 1, 2, 3}, "the default policy redelivers the held records")
 				assertNoSkipWarn(t, &log)
 			default:
-				if !h2.saw(3) {
-					t.Errorf("successor handled %v, want 3", h2.offsets())
-				}
-				if h2.saw(0, 1, 2) {
-					t.Errorf("successor handled %v, want only 3: an AtEnd policy with no checkpoint skips the held records", h2.offsets())
-				}
+				assertOffsets(t, h2, []int64{3}, "an AtEnd policy with no checkpoint skips the held records")
 				assertNoSkipWarn(t, &log) // the skip is silent: no error, no warning
 			}
 		})
 	}
 }
 
-// A checkpoint below the log start and ConsumeResetOffset(AtEnd): retention
-// deleted the checkpointed and the held records, and the reset starts the
-// successor at the log end, skipping the surviving records below it. The
-// default policy resumes at the log start and handles them. Both warn about
-// the resume above the checkpoint, but the warning cannot say how many
-// surviving records were skipped (docs/CONTRACT.md, Not promised). These pin
-// the current behaviour.
+// A checkpoint below the log start: retention moved the log start past the
+// checkpoint, deleting the checkpointed and held records. ConsumeResetOffset(
+// AtEnd) starts the successor at the log end and skips the surviving records
+// below it. ConsumeStartOffset(AtEnd) is a control: with a checkpoint it does
+// not decide, so kgo resumes at the log start, as the default does. All modes
+// warn about the resume above the checkpoint, but the warning compares that
+// checkpoint with the log start, not the final resume position, and cannot say
+// how many surviving records were skipped (docs/CONTRACT.md, Not promised).
+// These pin the current behaviour.
 func TestHoldRestartBelowLogStart(t *testing.T) {
-	for _, mode := range []string{"reset-at-end", "default"} {
+	for _, mode := range []string{"start-at-end", "reset-at-end", "default"} {
 		t.Run(mode, func(t *testing.T) {
 			c, brokers, topic := faults(t, 1)
 			group := testenv.Group(t)
@@ -141,9 +161,14 @@ func TestHoldRestartBelowLogStart(t *testing.T) {
 			var fetch fetchTracker
 			fetch.install(c)
 			cfg := holdCfg(brokers, topic, group)
-			if mode == "reset-at-end" {
+			switch mode {
+			case "start-at-end":
+				cfg.ClientOpts = append(cfg.ClientOpts, kgo.ConsumeStartOffset(kgo.NewOffset().AtEnd()))
+			case "reset-at-end":
 				cfg.ClientOpts = append(cfg.ClientOpts, kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
 			}
+			progress := &Progress{}
+			cfg.Progress = progress
 			logTo(&log)(&cfg)
 			held := make(chan struct{}, 1)
 			var signaled sync.Once
@@ -162,6 +187,9 @@ func TestHoldRestartBelowLogStart(t *testing.T) {
 			})
 			testenv.Produce(t, brokers, &kgo.Record{Topic: topic, Value: []byte("v")}) // 1, held
 			<-held
+			eventually(t, "the hold to enter", func() bool {
+				return progressState(progress, 0) == ProgressUnavailable
+			})
 			testenv.Produce(t, brokers,
 				&kgo.Record{Topic: topic, Value: []byte("v")}, // 2
 				&kgo.Record{Topic: topic, Value: []byte("v")}) // 3
@@ -178,8 +206,9 @@ func TestHoldRestartBelowLogStart(t *testing.T) {
 			cfg.Handler = h2.handle
 			stop2 := run(t, cfg)
 			// Wait for a fetch at or above the log start: the successor
-			// resolves the checkpoint against the log before its first fetch
-			// completes, so record 4 is appended only after that.
+			// first fetches at checkpoint 1, gets OFFSET_OUT_OF_RANGE, lists
+			// offsets, then fetches at the log start. Record 4 is appended only
+			// after that second fetch, so an AtEnd position cannot race it.
 			eventually(t, "the successor's first fetch at the log start", fetch.atLeast(2))
 			testenv.Produce(t, brokers, &kgo.Record{Topic: topic, Value: []byte("v")}) // 4
 			eventually(t, "the successor's commit", func() bool {
@@ -189,17 +218,12 @@ func TestHoldRestartBelowLogStart(t *testing.T) {
 				t.Fatalf("Run two: %v", err)
 			}
 			switch mode {
+			case "start-at-end":
+				assertOffsets(t, h2, []int64{2, 3, 4}, "start-only AtEnd is a control: with a checkpoint below the log start, kgo resumes at the log start")
 			case "reset-at-end":
-				if !h2.saw(4) {
-					t.Errorf("successor handled %v, want 4", h2.offsets())
-				}
-				if h2.saw(2, 3) {
-					t.Errorf("successor handled %v, want only 4: an AtEnd reset with a checkpoint below the log start skips the surviving records", h2.offsets())
-				}
+				assertOffsets(t, h2, []int64{4}, "an AtEnd reset with a checkpoint below the log start skips the surviving records")
 			case "default":
-				if !h2.saw(2, 3, 4) {
-					t.Errorf("successor handled %v, want 2 3 4: the default policy resumes at the log start", h2.offsets())
-				}
+				assertOffsets(t, h2, []int64{2, 3, 4}, "the default policy resumes at the log start")
 			}
 			assertSkipWarned(t, &log, topic, 0, 1, 2)
 		})

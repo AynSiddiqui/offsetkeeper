@@ -36,11 +36,12 @@ func (e *unavailableError) Unwrap() error { return e.err }
 // to undo than a hold. Where the consumer streams, an Unavailable error holds:
 // the record is repeated with doubling backoff (cap 30s) until it works, returns
 // an ordinary error, the run is cancelled, or its partition's era ends, and the
-// held tries do not count in MaxAttempts. An ordinary error uses the remaining
-// retry budget and can dead-letter the record, and attempts add up over a whole
-// hold: three unwrapped timeouts spread over hours of outage dead-letter a good
-// record. The hold lives in memory: a hold longer than the topic's retention
-// loses the unread records, and a clean stop can leave no checkpoint, so a
+// held tries do not count in MaxAttempts; their backoff count is for the current
+// in-memory hold. An ordinary error uses the remaining MaxAttempts budget and can
+// dead-letter the record, so three unwrapped timeouts spread over hours of outage
+// can dead-letter a good record even with holds between them. The hold lives in
+// memory: a hold longer than the topic's retention
+// can lose the unread records, and a clean stop can leave no checkpoint, so a
 // restart with an AtEnd policy, or retention, can skip the held records, with
 // no error (Not promised). On the batch paths it counts as an ordinary failed
 // attempt, and once they run out Run stops with it: the batch path does not

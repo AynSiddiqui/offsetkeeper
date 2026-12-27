@@ -700,14 +700,17 @@ is guarantee 21.
     Progress is in use returns an error without creating one, and the claim is
     dropped on every way out of Run. The per-record cost is one small allocation
     and a few atomic stores (`BenchmarkProgressRecord`).
-    Alert on a stall, not on age alone: a growing `FirstUnsettledAge`, or
-    settled work (`WindowRecords` above 0) with `ConfirmedNextOffset` unchanged
-    for minutes, or partitions a Run should own missing from the snapshot (a
-    lost group session empties it until the member rejoins); age alone misses
-    commit outages. `State` describes the first unsettled record, so it cannot
-    explain why a settled prefix has not committed. A held record flips
-    between unavailable and handling on each try, and the blocking record's age
-    stayed near 0 through a short commit outage with the fetch paused.
+    Alert on a stall, not on age alone: `WindowRecords` above 0 with
+    `ConfirmedNextOffset` unchanged for minutes. Then diagnose: `SettledPrefixRecords`
+    above 0 points to commits; an age growing on the same `FirstUnsettledOffset`
+    points to a hold or slow handler. Partitions a Run should own missing from
+    the snapshot also need attention (a lost group session empties it until the
+    member rejoins). `WindowRecords` counts unsettled records too, so above 0
+    alone does not establish settlement, and age alone misses commit outages.
+    `State` describes the first unsettled record, so it cannot explain why a
+    settled prefix has not committed. A held record flips between unavailable
+    and handling on each try, and the blocking record's age stayed near 0
+    through a short commit outage with the fetch paused.
     Proof: `TestProgressNilAndUnbound`, `TestProgressUnavailableHold`,
     `TestProgressStates`, `TestProgressWaitingForCommit`,
     `TestProgressRevokeAndLoss`, `TestProgressAfterRun`,
@@ -726,21 +729,37 @@ is guarantee 21.
 - **Order across partitions.**
 - **Skipping records settled beyond an unsettled one after a crash.** The commit
   is the contiguous prefix, so a restart handles those records again.
+- **Redelivery after a failed final commit.** A final commit that fails
+  transiently — a timeout, a retriable code, or a dropped connection — leaves
+  its records settled but uncommitted: a revoke logs the failure and keeps
+  `Run` going (guarantee 16), while a shutdown returns it (guarantee 18). A
+  refusal because ownership moved is logged too. The next owner may handle
+  those records again, or skip them with a latest-offset policy or retention.
+  Proof: `TestRevokeCommitOutageKeepsRun`,
+  `TestRevokeCommitOutageWhileClosing`, `TestFinalCommitFencingLoggedOnly`
+  (kfake only).
 - **Redelivery of records an outage hold left unsettled.** At-least-once needs
   a recoverable source and a start/reset policy that resumes at or before the
   unsettled record (the default does: franz-go starts a group with no
-  checkpoint at the beginning of the log). A hold
-  lives in memory: a clean stop leaves the held record uncommitted, and can
-  leave the partition with no checkpoint at all. A latest-offset policy
-  (`kgo.ConsumeStartOffset` or `ConsumeResetOffset` with `AtEnd`), or retention
-  deleting the unsettled records below the checkpoint, then lets the next owner
-  skip them, with no error and no dead letter; the resume warning, when there
-  is a checkpoint to compare, cannot say how many surviving records were
-  skipped. A final commit the broker refuses because ownership moved is logged
-  at `Warn` and the records are left to the next owner, which may skip them the
-  same way. Use the default policy for recovery. Committing the first received
-  offset of a partition with no checkpoint would close the no-checkpoint case;
-  it needs an issue.
+  checkpoint at the beginning of the log). A hold lives in memory: a clean stop
+  leaves the held record uncommitted, and can leave the partition with no
+  checkpoint at all. A latest-offset policy (`kgo.ConsumeStartOffset` or
+  `ConsumeResetOffset` with `AtEnd`), or retention moving the log start past
+  the checkpoint and deleting unsettled records at or above it, can then let
+  the next owner skip them, with no error and no dead letter. The resume
+  warning, when there is a checkpoint to compare, compares that checkpoint with
+  the log start, not the position the client finally resumes from, so it cannot
+  say how many surviving records were skipped.
+
+  Safe recovery for a group with no checkpoint: before the stop, note
+  `FirstUnsettledOffset` from a `Progress` snapshot (the snapshot is empty after
+  `Run` returns), commit that offset while the group is empty, then restart.
+  The default policy suits a group that already has a checkpoint, or that wants
+  the full log. `ConsumeStartOffset(AtEnd)` matters only with no checkpoint;
+  `ConsumeResetOffset(AtEnd)` decides an out-of-range first fetch and also sets
+  the start unless a start is set, while an explicit `AtStart` start resumes at
+  the log start. Committing the first received offset of a partition with no
+  checkpoint would close the no-checkpoint case; it needs an issue.
   Proof: `TestHoldRestartPolicy`, `TestHoldRestartBelowLogStart` (kfake only).
 - **Protection when `ClientOpts` weaken acks** (for example `kgo.RequiredAcks`
   below all, or disabling idempotence). Such options void guarantees 3, 7 and 8.
