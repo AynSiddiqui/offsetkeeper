@@ -58,6 +58,9 @@ func (h *captureHandler) contains(sub string) bool {
 // the value it held at the truncation (150): the check claims no more than
 // its samples, and samples that cannot answer are reported as inconclusive.
 func TestTruncation(t *testing.T) {
+	if err := ensureCluster(); err != nil {
+		t.Fatalf("the chaos cluster did not start: %v", err)
+	}
 	t0 = time.Now()
 	topic := fmt.Sprintf("trunc-%d", time.Now().Unix())
 	// Replicas on nodes 1 and 2 only, min ISR 1, unclean election on: killing

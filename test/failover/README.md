@@ -6,11 +6,11 @@ build tag, so a normal `go test ./...` never sees them; they need Docker and a
 few minutes.
 
 One command runs everything (chaos failover over four consumer variants, then
-an unclean-election truncation over three consumer groups), starting and
-stopping its own cluster:
+an unclean-election truncation over three consumer groups, then a single-node
+broker restart under a streaming Run), starting and stopping its own cluster:
 
 ```sh
-go test -tags failover -count=1 -timeout 25m -v ./test/failover/
+go test -tags failover -count=1 -timeout 27m -v ./test/failover/
 ```
 
 The run exits non-zero if any of these happens:
@@ -47,6 +47,22 @@ may see a record twice.
 
 The weekly job in `.github/workflows/failover.yml` runs the same command and can
 also be triggered manually with **Run workflow**.
+
+## Broker restart under a streaming Run
+
+`TestBrokerRestartStreaming` is the real-broker proof of the fix in
+`offsetkeeper/commit.go` (PR #67): a name that stops resolving after a
+confirmed commit is an outage, not a configuration problem. It brings up its
+own single-node compose project (`okw-restart`, removed by `t.Cleanup` and by
+the workflow's `always` step), produces 1000 records, and streams them with a
+probe container that dials the broker's network alias from inside the Docker
+network. After the first confirmed commit it stops the broker — the alias
+leaves the resolver and answers a real NXDOMAIN — and cuts the client's
+connections, so the commit loop meets the vanished name instead of hanging on
+a zombie connection. The test fails if the streaming Run returns by itself, if
+a produced record is never settled, or if a commit covers an offset no handler
+settled. It passes with the fix and fails with it reverted (the review saw
+Runs stop 2 of 5 times before the fix became deterministic).
 
 ## Cleanup
 

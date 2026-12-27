@@ -8,16 +8,22 @@
 // run's id in its name, and the teardown removes only those names):
 //
 //	go test -tags failover -count=1 -timeout 20m -v ./test/failover/
+//
+// The chaos cluster starts on first use (ensureCluster), so a run selected
+// with -run that needs no faulted cluster — the restart test brings its own
+// compose project — never pays for the three brokers.
 package failover
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,40 +44,59 @@ var brokers = []string{"localhost:29091", "localhost:29092", "localhost:29093"}
 // sets it; the tests never run in parallel.
 var t0 time.Time
 
+// clusterOnce guards the lazy cluster start; clusterErr is the start's result
+// and clusterUp reports whether cluster.sh up succeeded, so TestMain knows
+// whether a teardown is owed.
+var (
+	clusterOnce sync.Once
+	clusterErr  error
+	clusterUp   bool
+)
+
+// ensureCluster starts this run's chaos cluster once and waits until it
+// answers. The tests that fault its brokers call it; a test that brings its
+// own cluster (the restart test's compose project) does not. A failed up has
+// already removed its own partial names; a failed start fails the run only
+// through the test that needed it.
+func ensureCluster() error {
+	clusterOnce.Do(func() {
+		run := func(args ...string) error {
+			cmd := exec.Command("./cluster.sh", args...)
+			cmd.Env = append(os.Environ(), "OKW_FO_RUN="+runID)
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			return cmd.Run()
+		}
+		if err := run("up"); err != nil {
+			clusterErr = fmt.Errorf("cluster.sh up: %w", err)
+			return
+		}
+		clusterUp = true
+		if !waitBrokers() {
+			clusterErr = errors.New("the cluster did not answer metadata within 3m")
+		}
+	})
+	return clusterErr
+}
+
 func TestMain(m *testing.M) {
 	// Every object carries the run id, so the teardown removes exactly this
 	// run's names and nothing another run can have. The workflow passes the
 	// same id to its always step; a run without one gets a random id. A failed
-	// up (the fixed host ports may belong to another run) has already removed
-	// its own partial names. A failed down fails the run too: the cluster may
-	// outlive the process, so the failure must not pass as a green run.
+	// down fails the run too: the cluster may outlive the process, so the
+	// failure must not pass as a green run.
 	runID = os.Getenv("OKW_FO_RUN")
 	if runID == "" {
 		runID = randomRunID()
 	}
-	run := func(args ...string) error {
-		cmd := exec.Command("./cluster.sh", args...)
+	code := m.Run()
+	if clusterUp {
+		cmd := exec.Command("./cluster.sh", "down")
 		cmd.Env = append(os.Environ(), "OKW_FO_RUN="+runID)
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-		return cmd.Run()
-	}
-	down := func() error { return run("down") }
-	err := run("up")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "cluster.sh up: %v\n", err)
-		os.Exit(1)
-	}
-	if !waitBrokers() {
-		fmt.Fprintln(os.Stderr, "the cluster did not answer metadata within 3m")
-		if derr := down(); derr != nil {
-			fmt.Fprintf(os.Stderr, "cluster.sh down: %v\n", derr)
+		if err := cmd.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "cluster.sh down: %v\n", err)
+			code = 1
 		}
-		os.Exit(1)
-	}
-	code := m.Run()
-	if derr := down(); derr != nil {
-		fmt.Fprintf(os.Stderr, "cluster.sh down: %v\n", derr)
-		code = 1
 	}
 	os.Exit(code)
 }
