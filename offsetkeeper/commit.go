@@ -279,18 +279,21 @@ func ownershipMoved(err error) bool {
 // is a broker that died mid-connection rather than a misconfiguration, and is
 // retried like the other transient connection errors; before any commit, kgo's
 // own verdict decides (kgo.IsRetryableBrokerErr, which kgo.AlwaysRetryEOF
-// changes) and an EOF usually stops Run, as documented. A dial that cannot
-// succeed (no such host, permission denied) and a fatal code the broker
-// reports stay fatal either way: they are configuration problems no amount of
-// retrying mends, unlike a broker killed mid-connection.
+// changes) and an EOF usually stops Run, as documented. A name that does not
+// resolve is fatal under the same rule: before a commit it is a configuration
+// problem, but once one worked the resolver failing is an outage, so it is
+// retried. Permission denied and a fatal code the broker reports stay fatal
+// either way: they are configuration problems no amount of retrying mends,
+// unlike a broker killed mid-connection.
 func transient(err error, proven bool) bool {
 	var ke *kerr.Error
 	if errors.As(err, &ke) {
 		return ke.Retriable || ownershipMoved(err)
 	}
 	// A first-read EOF first: it may wrap a dial error, and before a commit is
-	// proven kgo's policy for it (kgo.AlwaysRetryEOF) decides, not the dial
-	// rule below.
+	// proven kgo's policy for it decides — it retries an EOF once any broker of
+	// this client has answered and for at most a minute per broker, which
+	// kgo.AlwaysRetryEOF extends to every case — not the dial rule below.
 	var first *kgo.ErrFirstReadEOF
 	if errors.As(err, &first) {
 		if proven {
@@ -304,7 +307,7 @@ func transient(err error, proven bool) bool {
 		// isPermanentDialErr calls permanent. IsRetryableBrokerErr is no guide:
 		// it leaves most dial errors to its callers.
 		var dns *net.DNSError
-		permanent := errors.As(err, &dns) && dns.IsNotFound || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM)
+		permanent := !proven && errors.As(err, &dns) && dns.IsNotFound || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM)
 		return !permanent
 	}
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
