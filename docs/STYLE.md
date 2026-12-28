@@ -41,7 +41,7 @@ Source: [Code Review Comments: contexts](https://go.dev/wiki/CodeReviewComments#
 
 ## Concurrency and goroutine ownership
 - Prefer synchronous functions; the caller adds concurrency.
-- Every `go` statement has one owner that waits for it (`sync.WaitGroup` or `errgroup`) and a documented stop condition (ctx cancellation or channel close). The exception: the dead-letter hold's produce goroutine is not waited for; it ends at the DLQ's answer, when franz-go fails the record on its cancelled context, or at the client's close, and `kgo.MaxBufferedRecords` bounds how many outlive their hold.
+- Every `go` statement has one owner that waits for it (`sync.WaitGroup` or `errgroup`) and a documented stop condition (ctx cancellation or channel close). The exception: the dead-letter hold's and the batch dead letter's produce goroutines are not waited for; the batch one calls only `ProduceSync`, so the caller's kgo produce hooks are all that can outlive `Run` on it. Each ends at the DLQ's answer, when franz-go fails the record on its cancelled context, or at the client's close, and `kgo.MaxBufferedRecords` bounds how many outlive the wait that abandoned them.
 - No goroutines in `init` or package-level vars.
 - Data crosses goroutines by channel or by a result slot written by one goroutine and read after `Wait` (see `laneResult`). A mutex is fine for a small guarded value; document what it guards.
 - Document concurrency safety on every exported type: safe for concurrent use or not.
