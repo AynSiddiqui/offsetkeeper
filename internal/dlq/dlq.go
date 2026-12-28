@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -163,7 +165,10 @@ func fetchErr(fs kgo.Fetches, topic string, want map[int32]kgo.Offset) error {
 // arrives. If the tail of the range is a transaction marker or compacted away
 // and nothing follows, read waits until ctx ends. DLQ topics are plain
 // append-only topics, so upgrade only if that stops being true.
-func read(ctx context.Context, cl *kgo.Client, topic string, from, to map[int32]int64, fn func(*kgo.Record) error) error {
+// lost, when set, is called before the first record past a gap the log start
+// has passed: the [next, logStart) offsets are gone. A compaction or
+// transaction-marker gap sits at or above the log start and is not one.
+func read(ctx context.Context, cl *kgo.Client, topic string, from, to map[int32]int64, lost func(partition int32, next, logStart int64), fn func(*kgo.Record) error) error {
 	offsets := map[int32]kgo.Offset{}
 	var added []int32
 	for p, f := range from {
@@ -178,6 +183,7 @@ func read(ctx context.Context, cl *kgo.Client, topic string, from, to map[int32]
 	cl.AddConsumePartitions(map[string]map[int32]kgo.Offset{topic: offsets})
 	defer cl.RemoveConsumePartitions(map[string][]int32{topic: added})
 
+	next := maps.Clone(from)
 	done := map[int32]bool{}
 	for len(done) < len(offsets) {
 		fs := cl.PollFetches(ctx)
@@ -187,18 +193,26 @@ func read(ctx context.Context, cl *kgo.Client, topic string, from, to map[int32]
 		if err := fetchErr(fs, topic, offsets); err != nil {
 			return err
 		}
-		for _, r := range fs.Records() {
-			if _, want := offsets[r.Partition]; !want || done[r.Partition] {
-				continue
-			}
-			if r.Offset < to[r.Partition] {
-				if err := fn(r); err != nil {
-					return err
+		var err error
+		fs.EachPartition(func(fp kgo.FetchTopicPartition) {
+			for _, r := range fp.Records {
+				if _, want := offsets[r.Partition]; !want || done[r.Partition] || err != nil {
+					return
+				}
+				if n := next[r.Partition]; lost != nil && r.Offset > n && fp.LogStartOffset > n {
+					lost(r.Partition, n, fp.LogStartOffset)
+				}
+				next[r.Partition] = r.Offset + 1
+				if r.Offset < to[r.Partition] {
+					err = fn(r)
+				}
+				if r.Offset+1 >= to[r.Partition] {
+					done[r.Partition] = true
 				}
 			}
-			if r.Offset+1 >= to[r.Partition] {
-				done[r.Partition] = true
-			}
+		})
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -213,7 +227,7 @@ func List(ctx context.Context, cl *kgo.Client, topic string, fn func(Entry) erro
 	if err != nil {
 		return err
 	}
-	return read(ctx, cl, topic, start, end, func(r *kgo.Record) error { return fn(decode(r)) })
+	return read(ctx, cl, topic, start, end, nil, func(r *kgo.Record) error { return fn(decode(r)) })
 }
 
 // replay re-produces e's record to its source topic with the original key,
@@ -247,7 +261,7 @@ func ReplayOne(ctx context.Context, cl *kgo.Client, topic string, partition int3
 		return fmt.Errorf("dlq: %s/%d has no record at offset %d (available: [%d, %d))", topic, partition, offset, start[partition], end[partition])
 	}
 	found := false
-	err = read(ctx, cl, topic, map[int32]int64{partition: offset}, map[int32]int64{partition: offset + 1}, func(r *kgo.Record) error {
+	err = read(ctx, cl, topic, map[int32]int64{partition: offset}, map[int32]int64{partition: offset + 1}, nil, func(r *kgo.Record) error {
 		found = true
 		return replay(ctx, cl, decode(r))
 	})
@@ -314,6 +328,40 @@ type ReplayOpts struct {
 	// interval still delays the next record.
 	// 0 publishes as fast as the broker allows.
 	Rate int
+	// WarnCheckpoint, when set, is called before the run, once per affected
+	// partition in partition order, whose saved checkpoint is below the
+	// partition's retained log start: the [checkpoint, start) offsets the
+	// replay would have resumed at are gone. checkpoint is the replay group's
+	// committed next offset and start the retained log start, so the caller
+	// reports start-checkpoint as how many offsets are below the log start.
+	// A first replay (no checkpoint) is never reported here.
+	WarnCheckpoint func(partition int32, checkpoint, start int64)
+	// WarnLost, when set, is called while reading, before the first record
+	// past a gap the log start has passed: the [next, start) offsets are
+	// gone. next is the read's next expected offset and start the log start
+	// at the fetch that proved the gap, so the caller reports start-next as
+	// how many offsets are below the log start. A compaction or
+	// transaction-marker gap sits at or above the log start and is not one.
+	WarnLost func(partition int32, next, start int64)
+}
+
+// warnRetentionLost calls fn once per partition, in partition order, whose
+// checkpoint is below the retained log start: the [checkpoint, start) offsets
+// the replay would have resumed at are gone. An unset checkpoint (-1) is a
+// first replay and warns nothing, and a checkpoint at or above start lost
+// nothing; a partition the start offsets do not know reads as start 0 and
+// warns nothing either.
+func warnRetentionLost(rr replayRanges, fn func(partition int32, checkpoint, start int64)) {
+	parts := make([]int32, 0, len(rr.saved))
+	for p, saved := range rr.saved {
+		if saved >= 0 && saved < rr.start[p] {
+			parts = append(parts, p)
+		}
+	}
+	slices.Sort(parts)
+	for _, p := range parts {
+		fn(p, rr.saved[p], rr.start[p])
+	}
 }
 
 // errReplayLimit stops the read at the limit; ReplayAllOpts turns it into a
@@ -338,6 +386,9 @@ func ReplayAllOpts(ctx context.Context, cl *kgo.Client, topic string, opts Repla
 	if err != nil {
 		return 0, err
 	}
+	if opts.WarnCheckpoint != nil {
+		warnRetentionLost(rr, opts.WarnCheckpoint)
+	}
 	group := "offsetkeeper-replay." + topic
 	adm := kadm.NewClient(cl)
 	var interval time.Duration
@@ -346,7 +397,7 @@ func ReplayAllOpts(ctx context.Context, cl *kgo.Client, topic string, opts Repla
 	}
 	var last time.Time // when the previous publish started; the zero value paces nothing
 	n := 0
-	err = read(ctx, cl, topic, rr.from, rr.end, func(r *kgo.Record) error {
+	err = read(ctx, cl, topic, rr.from, rr.end, opts.WarnLost, func(r *kgo.Record) error {
 		// Pace from just before the previous publish, so the produce and
 		// commit round trips do not stretch the interval. The first record
 		// publishes at once and nothing waits after the last.

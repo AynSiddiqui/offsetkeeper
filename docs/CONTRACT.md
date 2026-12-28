@@ -178,7 +178,26 @@ cluster, Apache Kafka and Redpanda.
    reserved and stripped before replaying. Replay is subject to topic retention
    (expired records cannot be replayed) and consumer group offset expiry (an
    expired `offsetkeeper-replay.<topic>` group offset may duplicate a retained
-   queue). `ReplayOne` is independent of `ReplayAll`'s tracking (group
+   queue). `offsetkeeper dlq replay`
+   without `-partition`/`-offset` (the CLI only; `ReplayAll` reports nothing)
+   warns on stderr for each partition whose saved replay checkpoint is below
+   the retained log start, naming the topic, the partition, the checkpoint,
+   the log start and the number of offsets below it, before it replays
+   anything; the replay starts no earlier than the log start. While the run
+   is in progress it warns again, naming the next offset instead of the
+   checkpoint, before a record that follows a gap the log start has passed;
+   compaction and transaction-marker gaps at or above the log start warn
+   nothing. Retention and `DeleteRecords` are examples of causes, not
+   verified ones, and the exit code is unchanged. A first replay (no
+   checkpoint) and a checkpoint at the log start warn nothing before the
+   run. The start-of-run line repeats on each run while the saved checkpoint stays below the log start; each run judges the checkpoint and log start it finds. The count can include records replayed singly and transaction
+   markers. If nothing is left above a deletion made mid-run, the run waits
+   until cancelled and prints no line for it. Proof:
+   `TestReplayRetentionWarning`, `TestReplayMidRunWarning`,
+   `TestReplayMarkerGapNoWarn`, `TestReplayEmptiedPartitionWarns`,
+   `TestReplayLimitWarning`, `TestReplayTrimmedNoCheckpointNoWarn`,
+   `TestReplayCheckpointAtLogStartNoWarn`.
+   `ReplayOne` is independent of `ReplayAll`'s tracking (group
    `offsetkeeper-replay.<topic>`): it does not move that group's offset, so a
    later `ReplayAll` replays the same record again if it is still uncheckpointed
    and retained. If a DLQ topic contains an invisible terminal marker (e.g. from
@@ -199,7 +218,7 @@ cluster, Apache Kafka and Redpanda.
    (at-least-once). A run that fails after replay has started, or is
    cancelled, with either flag set leads its stderr line with how many
    records it had replayed; a failed initial connection replays nothing and
-   prints no count; without them the output is unchanged. Proof:
+   prints no count; without them the error line carries no count. Proof:
    `TestPaceLimitResume`, `TestPaceLimitAboveQueue`, `TestPaceRateSpacing`,
    `TestPaceRateCancelDuringWait`, `TestPaceSlowCommit`, `TestPaceFailCounts`,
    `TestPaceFlagRejections`.

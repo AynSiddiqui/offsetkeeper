@@ -194,7 +194,7 @@ func Preview(ctx context.Context, cl *kgo.Client, topic string, fnRanges func([]
 	if err := fnRanges(previewRanges(rr)); err != nil {
 		return err
 	}
-	return read(ctx, cl, topic, rr.from, rr.end, func(r *kgo.Record) error {
+	return read(ctx, cl, topic, rr.from, rr.end, nil, func(r *kgo.Record) error {
 		return fnRow(previewRow(r))
 	})
 }
