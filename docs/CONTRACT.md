@@ -20,6 +20,10 @@ cluster, Apache Kafka and Redpanda.
    refused pin is retried and gates its partition's handlers until confirmed, a
    fatal code stops `Run`, and a reply for an old era starts nothing; on the
    batch paths a pin that fails stops `Run` before any handler of that poll.
+   A poll that returns a partition in several chunks counts once for the pin,
+   and gap detection judges the gap before each chunk, warning once per
+   partition with the earliest expected offset
+   (`TestSplitPollOncePerPoll`, `TestSplitPollGapWarned`).
    Only records at or after a *confirmed* pin are protected, per partition.
    Until then — nothing received yet, or the partition lost, revoked or stopped
    before the confirmation, its final commit refused, `Run` cancelled, or a
@@ -115,8 +119,16 @@ cluster, Apache Kafka and Redpanda.
    their record. Under a latest-offset start policy the pin (guarantee 1) is the
    one commit that is not a settled prefix: on the batch paths it is committed
    before the batch's handlers, and a pin that fails stops `Run` before any
-   handler of that poll.
-   Proof: `TestNoCommitPastFailedRecord`, `TestHandlerReturnOwnsSettlement`,
+   handler of that poll. A `kgo.PreCommitFnContext` function on `Run`'s ctx runs
+   on every batch-path commit (the pin, after a batch, on an error exit and on
+   shutdown) with a copy of the request: it may veto the commit or edit its
+   metadata, taken as it is when the function returns, and any other change
+   visible then — group, member or generation, instance id, topic, partition,
+   offset, leader epoch, retention time or their order among them — fails the
+   commit unsent. A failed commit stops `Run`.
+   Proof: `TestPreCommitAlteredRejected`, `TestPreCommitMetadataKept`,
+   `TestPreCommitRetainedRequest`, `TestPreCommitInstanceIDCopied`,
+   `TestPreCommitVeto`, `TestNoCommitPastFailedRecord`, `TestHandlerReturnOwnsSettlement`,
    `TestErrorExitCommitsOtherPartitions`, `TestBatchErrorCommitsOtherPartitions` (internal),
    `TestCommitErrorStopsRun`, `TestCommitMustConfirmEveryPartition` (kfake only),
    `TestHandlerCannotMoveCommit`, `TestPinBatchRefused` (kfake only).

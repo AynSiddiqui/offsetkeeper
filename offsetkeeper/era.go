@@ -342,6 +342,7 @@ func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mi
 			seal(p, resetError(tp.topic, tp.partition, dl))
 		}
 	}
+	polled := map[*part]bool{} // a poll may return a partition in several chunks
 	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
 		tp := topicPart{fp.Topic, fp.Partition}
 		p := w.parts[tp]
@@ -352,7 +353,8 @@ func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mi
 		if mixed[tp] || p.topicID != noID && ids[tp] != noID && ids[tp] != p.topicID {
 			return
 		}
-		if len(fp.Records) > 0 {
+		if len(fp.Records) > 0 && !polled[p] {
+			polled[p] = true
 			p.prev = p.next // warnSkips compares with the offsets already received
 		}
 		for _, r := range fp.Records {
