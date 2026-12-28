@@ -156,7 +156,10 @@ type Config struct {
 	// nothing. A lost or revoked era's held dead letters can stay in franz-go's
 	// buffer until the DLQ answers and land later as duplicates. Requires
 	// DLQTopic: Run rejects it without one, and when the Run takes a batch path.
-	// false (the default) keeps the 30s deadline and stops Run as before.
+	// false (the default) keeps the 30s deadline and stops Run as before; on the
+	// batch paths the wait for one dead letter is bounded: one timer ends the
+	// wait 10s after the deadline at the latest, whatever ended the produce
+	// first, a shutdown included, with the source offset not committed.
 	HoldDLQ bool
 	Logger  *slog.Logger // nil means slog.Default()
 	// ClientOpts are extra kgo options (TLS, SASL, tuning). offsetkeeper appends
@@ -192,8 +195,10 @@ type Config struct {
 	// 30s deadline, so kgo.RecordRetries and kgo.RecordDeliveryTimeout limit one
 	// produce, not the dead letter; a dead letter still pending at the deadline
 	// can stop Run, on either path, unless Config.HoldDLQ holds it where the
-	// consumer streams. Franz-go enforces them, and the deadline, only
-	// when it can safely fail the record.
+	// consumer streams; on the batch paths the wait for one dead letter is
+	// bounded 10s past the deadline, whatever ended the produce first, a
+	// shutdown included. Franz-go
+	// enforces them, and the deadline, only when it can safely fail the record.
 	// Records above ~1 MB need kgo.ProducerBatchMaxBytes in ClientOpts for the
 	// DLQ write, as franz-go defaults to ~1 MB producer batches.
 	ClientOpts []kgo.Opt
@@ -549,7 +554,13 @@ type partBatch struct {
 // together through ClientOpts. A join followed by an unanswered sync takes up to
 // about 130s with the defaults (derived from kgo's source, not tested), and no
 // upper bound is promised then. On the batch paths an already sent, unanswered
-// DLQ produce is waited for too (docs/CONTRACT.md guarantee 6).
+// DLQ produce ends the wait with an error at the latest 10s after its 30s
+// deadline, whatever ended the produce first, a shutdown included; the shutdown
+// then returns nil with the record unsettled if the rest of the cleanup
+// succeeds (docs/CONTRACT.md guarantee 6).
+// Its produce runs on a goroutine of its own that no one waits for and that
+// calls only ProduceSync, so a caller's kgo produce hook may run shortly after
+// Run returns.
 func Run(ctx context.Context, cfg Config) error {
 	cfg, err := cfg.withDefaults()
 	if err != nil {
