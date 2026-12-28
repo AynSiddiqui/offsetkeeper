@@ -468,7 +468,23 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return printReplayed(stdout, stderr, 1, 0)
 	}
 
-	n, err := dlq.ReplayAllOpts(ctx, cl, *topic, dlq.ReplayOpts{Limit: limit.value, Rate: rate.value})
+	n, err := dlq.ReplayAllOpts(ctx, cl, *topic, dlq.ReplayOpts{
+		Limit: limit.value,
+		Rate:  rate.value,
+		// Offsets the replay had not reached are gone once the log start has
+		// passed them: name them before the run resumes, and again while it
+		// runs if the log start moves past the read. Retention and
+		// DeleteRecords are examples of causes, not verified ones. The exit
+		// code is unchanged.
+		WarnCheckpoint: func(partition int32, checkpoint, start int64) {
+			fmt.Fprintf(stderr, "warning: %s partition %d: replay checkpoint %d is below log start %d; %d offset(s) below log start; replay starts no earlier than offset %d\n",
+				*topic, partition, checkpoint, start, start-checkpoint, start)
+		},
+		WarnLost: func(partition int32, next, start int64) {
+			fmt.Fprintf(stderr, "warning: %s partition %d: replay next offset %d is below log start %d; %d offset(s) below log start; replay starts no earlier than offset %d\n",
+				*topic, partition, next, start, start-next, start)
+		},
+	})
 	if err != nil {
 		if limitSet || rateSet {
 			// A bounded or paced run can be long and is often
