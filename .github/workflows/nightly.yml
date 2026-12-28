@@ -34,3 +34,30 @@ jobs:
           n=$(awk '$1 == "===" && $2 == "RUN" && $3 !~ "/" {seen[$3] = 1} END {for (t in seen) n++; print n + 0}' lanes.log)
           echo "$n distinct tests ran"
           [ "$n" -ge 19 ]
+  soak:
+    # Randomized soak (TestSoak): 60s of faults per mode, then up to minutes to
+    # drain the backlog, so each mode has its own job. The seed comes from the
+    # run id, so "Re-run failed jobs" repeats it. The log prints it for a replay:
+    #   SOAK_SEED=<seed> SOAK_MODE=<mode> SOAK_FOR=60s go test -race -run TestSoak -timeout=25m ./offsetkeeper/
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [stream-key, stream-part, batch-part, batch-848]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version: "1.27.x"}
+      - name: randomized soak
+        env:
+          SOAK_MODE: ${{ matrix.mode }}
+          SOAK_FOR: 60s
+        run: |
+          set -euo pipefail
+          export SOAK_SEED=$((GITHUB_RUN_ID % 100000))
+          echo "soak seed $SOAK_SEED mode $SOAK_MODE"
+          go test -race -count=1 -v -run 'TestSoak$' -timeout=25m ./offsetkeeper/ | tee soak.log
+          # A skip, or -run matching nothing, still exits 0.
+          grep -q '^--- PASS: TestSoak ' soak.log
