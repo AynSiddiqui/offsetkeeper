@@ -2,7 +2,8 @@
 // Run members join, leave and restart while a producer fills the topic and a
 // kfake broker faults commits and DLQ produces. An oracle checks, on the wire
 // and at every handler start, that no commit passes an unsettled record and no
-// record starts below the checkpoint with a predecessor unsettled.
+// record starts below the checkpoint with a predecessor unsettled. An
+// unreadable checkpoint at a handler start is itself a failure.
 //
 // It is skipped unless SOAK_SEED is set, so ordinary test runs never see it.
 // To run one scenario, and to replay a failure (the test prints its seed):
@@ -46,6 +47,7 @@ type soakPart struct {
 	settled map[int64]string // how
 	tries   map[int64]int
 	comm    int64 // last committed seen on the broker
+	sent    int64 // highest commit seen on the wire, pins included; -1 none
 }
 
 type soak struct {
@@ -73,7 +75,7 @@ func (s *soak) fail(f string, a ...any) { // mu held
 func (s *soak) part(p int32) *soakPart {
 	x := s.ps[p]
 	if x == nil {
-		x = &soakPart{base: -1, keys: map[int64]string{}, settled: map[int64]string{}, tries: map[int64]int{}, comm: -1}
+		x = &soakPart{base: -1, keys: map[int64]string{}, settled: map[int64]string{}, tries: map[int64]int{}, comm: -1, sent: -1}
 		if s.atStart {
 			x.base = 0
 		}
@@ -90,8 +92,11 @@ func (s *soak) committed(p int32) (int64, bool) {
 		return 0, false
 	}
 	o, ok := r.Lookup(s.topic, p)
-	if !ok || o.Err != nil {
+	if !ok {
 		return -1, true
+	}
+	if o.Err != nil {
+		return 0, false
 	}
 	return o.At, true
 }
@@ -110,7 +115,14 @@ func (s *soak) start(r *kgo.Record, who string) int {
 	if k, ok := x.keys[r.Offset]; !ok || k != string(r.Key) {
 		s.fail("%s: %d/%d has key %q, produced with %q", who, r.Partition, r.Offset, r.Key, k)
 	}
-	if ok {
+	// Independent of the read below: a pin or commit sent before any baseline was
+	// known must not pass a record delivered afterwards.
+	if x.sent > r.Offset && x.settled[r.Offset] == "" {
+		s.fail("%s: %d/%d delivered unsettled below a commit sent at %d", who, r.Partition, r.Offset, x.sent)
+	}
+	if !ok {
+		s.fail("%s: cannot read the checkpoint at the start of %d/%d", who, r.Partition, r.Offset)
+	} else {
 		if !s.atStart && at < 0 {
 			s.fail("%s: handler of %d/%d started with no checkpoint on the broker", who, r.Partition, r.Offset)
 		}
@@ -156,8 +168,9 @@ func (s *soak) commitSent(p int32, at int64) {
 	defer s.mu.Unlock()
 	s.commits++
 	x := s.part(p)
+	x.sent = max(x.sent, at)
 	if x.base < 0 {
-		return // a pin
+		return // a pin: start checks it against what is delivered
 	}
 	for o := x.base; o < at; o++ {
 		if x.settled[o] == "" {
@@ -174,17 +187,21 @@ func (h ackHook) OnProduceRecordUnbuffered(r *kgo.Record, err error) {
 		return
 	}
 	var p, o int64 = -1, -1
+	var perr, oerr error
 	for _, hd := range r.Headers {
 		switch hd.Key {
 		case "offsetkeeper.source.partition":
-			// offsetkeeper writes these headers, so parsing cannot fail; an error
-			// would leave 0, which settles no real record here.
-			p, _ = strconv.ParseInt(string(hd.Value), 10, 32)
+			p, perr = strconv.ParseInt(string(hd.Value), 10, 32)
 		case "offsetkeeper.source.offset":
-			o, _ = strconv.ParseInt(string(hd.Value), 10, 64)
+			o, oerr = strconv.ParseInt(string(hd.Value), 10, 64)
 		}
 	}
 	h.s.mu.Lock()
+	if perr != nil || oerr != nil || p < 0 || o < 0 { // a failed parse reads as 0, a real offset
+		h.s.fail("dead letter with bad source headers %v", r.Headers)
+		h.s.mu.Unlock()
+		return
+	}
 	h.s.acked++
 	h.s.mu.Unlock()
 	h.s.settle(int32(p), o, "dlq")
@@ -215,6 +232,9 @@ func TestSoak(t *testing.T) {
 		}
 	}
 
+	oldCommit, oldDLQ := commitTimeout, dlqTimeout
+	// Registered first, so it runs last: after every member has returned.
+	t.Cleanup(func() { commitTimeout, dlqTimeout = oldCommit, oldDLQ })
 	commitTimeout = time.Duration(500+rng.IntN(1000)) * time.Millisecond
 	dlqTimeout = time.Duration(100+rng.IntN(600)) * time.Millisecond
 
@@ -421,10 +441,13 @@ func TestSoak(t *testing.T) {
 		pr := &Progress{}
 		go func() {
 			defer close(m.done)
+			stop, snapped := make(chan struct{}), make(chan struct{})
+			defer func() { close(stop); <-snapped }()
 			go func() {
+				defer close(snapped)
 				for {
 					select {
-					case <-m.done:
+					case <-stop:
 						return
 					case <-time.After(3 * time.Millisecond):
 						_ = pr.Snapshot()
@@ -467,27 +490,57 @@ func TestSoak(t *testing.T) {
 	t.Cleanup(pcl.Close)
 	prodDone := make(chan struct{})
 	total := atomic.Int64{}
+	next := map[int32]int64{} // one producer at a time, so it knows the offsets
+	prodCtx, stopProd := context.WithCancel(context.Background())
+	// produce records each key with the oracle before sending, and is bounded.
+	produce := func(rs ...*kgo.Record) error {
+		s.mu.Lock()
+		for _, r := range rs {
+			s.part(r.Partition).keys[next[r.Partition]] = string(r.Key)
+			next[r.Partition]++
+		}
+		s.mu.Unlock()
+		ctx, cancel := context.WithTimeout(prodCtx, 30*time.Second)
+		defer cancel()
+		if err := pcl.ProduceSync(ctx, rs...).FirstErr(); err != nil {
+			return err
+		}
+		total.Add(int64(len(rs)))
+		return nil
+	}
+	// On a fatal exit too: stop the producer and every member before the clients
+	// close and the timeouts are restored.
+	t.Cleanup(func() {
+		stopProd()
+		<-prodDone
+		mm.Lock()
+		defer mm.Unlock()
+		for _, m := range members {
+			m.cancel()
+		}
+		wait := time.After(40 * time.Second)
+		for slot, m := range members {
+			select {
+			case <-m.done:
+			case <-wait:
+				t.Errorf("member %d still running at cleanup", slot)
+				return
+			}
+		}
+	})
 	go func() {
 		defer close(prodDone)
 		prng := rand.New(rand.NewPCG(seed, 13))
-		next := map[int32]int64{} // the only producer, so it knows the offsets
 		for end := time.Now().Add(secs); time.Now().Before(end); {
 			n := 1 + prng.IntN(6)
 			var rs []*kgo.Record
 			for range n {
 				rs = append(rs, &kgo.Record{Topic: topic, Partition: prng.Int32N(nParts), Key: fmt.Appendf(nil, "k%d", prng.IntN(5)), Value: make([]byte, prng.IntN(60))})
 			}
-			s.mu.Lock()
-			for _, r := range rs {
-				s.part(r.Partition).keys[next[r.Partition]] = string(r.Key)
-				next[r.Partition]++
-			}
-			s.mu.Unlock()
-			if err := pcl.ProduceSync(context.Background(), rs...).FirstErr(); err != nil {
+			if err := produce(rs...); err != nil {
 				t.Errorf("produce: %v", err)
 				return
 			}
-			total.Add(int64(n))
 			time.Sleep(time.Duration(prng.IntN(40)) * time.Millisecond)
 		}
 	}()
@@ -523,8 +576,32 @@ func TestSoak(t *testing.T) {
 	// progress. Commits end at endOffsets, so a stuck partition still fails.
 	const stall = 40 * time.Second
 	best, deadline := int64(-1), time.Now().Add(stall)
+	var tailed time.Time
 	for {
 		startOne(0) // restarted when it stopped
+		// A member that joins at the log end after the last record has nothing to
+		// handle, ever. So once it runs, give every partition not yet handled one
+		// more known record, and again until a handler starts: only that proves
+		// the partition was assigned and fetching when the record arrived.
+		if time.Since(tailed) > time.Second {
+			var rs []*kgo.Record
+			s.mu.Lock()
+			for p := range nParts {
+				if tailed.IsZero() || len(s.part(p).tries) == 0 {
+					rs = append(rs, &kgo.Record{Topic: topic, Partition: p, Key: []byte("tail")})
+				}
+			}
+			s.mu.Unlock()
+			if len(rs) > 0 {
+				if err := produce(rs...); err != nil {
+					t.Fatalf("produce tail: %v", err)
+				}
+				for _, r := range rs {
+					endOffsets[r.Partition] = next[r.Partition]
+				}
+			}
+			tailed = time.Now()
+		}
 		missing, sum := "", int64(0)
 		for p, e := range endOffsets {
 			at, _ := s.committed(p) // a failed read is no progress
