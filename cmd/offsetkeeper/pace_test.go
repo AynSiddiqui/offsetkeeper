@@ -245,8 +245,7 @@ func TestPaceRateSpacing(t *testing.T) {
 	}
 	// Nothing waits after the last record: the run's last wire request,
 	// the last checkpoint commit or the teardown metadata, follows the
-	// last publish by less than the interval. The client close follows the
-	// run's return and does not count.
+	// last publish by less than the interval.
 	last := snap[len(snap)-1]
 	if gap := last.at.Sub(ts[len(ts)-1]); gap >= 500*time.Millisecond {
 		t.Errorf("the run's last request came %v after the last publish; nothing may wait after the last record", gap)
