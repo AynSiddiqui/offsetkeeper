@@ -60,8 +60,20 @@ func (w *worker) deadLetter(ctx context.Context, it *item, attempts int, herr er
 }
 
 // deadLetterDeadline is the streaming dead letter: deadLetterLoop with no
-// bound of its own, producing directly on the caller's goroutine as before.
+// bound of its own, producing directly on the caller's goroutine as before. A
+// timer logs one Warn if it is still unanswered at the deadline: log only.
 func (w *worker) deadLetterDeadline(ctx context.Context, src *kgo.Record, attempts int, herr error) error {
+	logged := make(chan struct{})
+	warn := time.AfterFunc(dlqTimeout, func() {
+		defer close(logged)
+		w.cfg.Logger.Warn("offsetkeeper: dead letter unanswered at its deadline, no acknowledgement has arrived and the dead letter may still be written",
+			"topic", src.Topic, "partition", src.Partition, "offset", src.Offset, "dlq_topic", w.cfg.DLQTopic)
+	})
+	defer func() {
+		if !warn.Stop() {
+			<-logged // the line is written before the record's outcome is
+		}
+	}()
 	return w.deadLetterLoop(ctx, src, attempts, herr, nil)
 }
 
@@ -280,7 +292,7 @@ func (w *worker) deadLetterHold(ctx context.Context, it *item, attempts int, her
 				if last != nil {
 					attrs = append(attrs, "err", last)
 				}
-				w.cfg.Logger.Warn("offsetkeeper: dead letter held, the DLQ has not accepted it", attrs...)
+				w.cfg.Logger.Warn("offsetkeeper: dead letter held, no acknowledgement has arrived and the dead letter may still be written", attrs...)
 			}
 		case <-ended:
 			return w.endOfHeldEra(acked)

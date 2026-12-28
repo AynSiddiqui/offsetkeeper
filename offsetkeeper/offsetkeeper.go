@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"runtime/debug"
 	"slices"
 	"sync"
@@ -137,8 +138,7 @@ type Config struct {
 	// pattern exclude it, since that cannot be checked here.
 	DLQTopic string
 	// HoldDLQ holds a dead letter the DLQ has not acknowledged, where the
-	// consumer streams, instead of stopping Run when the DLQ produce passes its
-	// 30s deadline: the produce stays outstanding, one record at a time, retried
+	// consumer streams, with no 30s produce deadline: the produce stays outstanding, one record at a time, retried
 	// with a fresh record on a transient answer and a capped, cancellable
 	// backoff, while Run goes on. A full kgo buffer blocks the produce's
 	// goroutine, not the hold, and producing resumes when space opens; a caller's
@@ -156,10 +156,13 @@ type Config struct {
 	// nothing. A lost or revoked era's held dead letters can stay in franz-go's
 	// buffer until the DLQ answers and land later as duplicates. Requires
 	// DLQTopic: Run rejects it without one, and when the Run takes a batch path.
-	// false (the default) keeps the 30s deadline and stops Run as before; on the
-	// batch paths the wait for one dead letter is bounded: one timer ends the
-	// wait 10s after the deadline at the latest, whatever ended the produce
-	// first, a shutdown included, with the source offset not committed.
+	// false (the default) keeps the 30s deadline: on the batch paths the wait
+	// for one dead letter is bounded — one timer ends it with an error when
+	// the dead letter is still unanswered 10s after the deadline at the
+	// latest, whatever ended the produce first, a shutdown included, with the
+	// source offset not committed — and where the consumer streams Run waits
+	// until the DLQ answers, franz-go fails the record or the drain abandons
+	// it, one Warn naming a dead letter still unanswered at the deadline.
 	HoldDLQ bool
 	Logger  *slog.Logger // nil means slog.Default()
 	// ClientOpts are extra kgo options (TLS, SASL, tuning). offsetkeeper appends
@@ -188,16 +191,24 @@ type Config struct {
 	// past the checkpoint can still skip. An AdjustFetchOffsetsFn decides the
 	// start itself and sends no pin. The default policy resumes at or before
 	// the unsettled record and sends no pin.
+	// A [kgo.PreCommitFnContext] function on Run's ctx runs on the batch paths'
+	// commits, the pin included; the streaming commits bypass it. It gets a copy
+	// of the request and may veto the commit or edit its metadata, which is read
+	// when it returns. A change to anything else visible then — group, member or
+	// generation, topic, partition, offset or the order of them among them —
+	// fails the commit unsent, and a failed commit stops Run.
 	// Producer options are not protected: kgo.RequiredAcks(kgo.LeaderAck()) or
 	// kgo.NoAck(), and kgo.DisableIdempotentWrite, weaken the DLQ produce and void
 	// the guarantee that a dead letter is durable before its source is committed.
 	// The DLQ produce retries a transient failure with a fresh record within its
 	// 30s deadline, so kgo.RecordRetries and kgo.RecordDeliveryTimeout limit one
 	// produce, not the dead letter; a dead letter still pending at the deadline
-	// can stop Run, on either path, unless Config.HoldDLQ holds it where the
-	// consumer streams; on the batch paths the wait for one dead letter is
-	// bounded 10s past the deadline, whatever ended the produce first, a
-	// shutdown included. Franz-go
+	// ends the batch wait with an error when the dead letter is still
+	// unanswered 10s after the deadline at the latest, whatever ended the
+	// produce first, a shutdown included, and where the consumer streams the
+	// wait runs until the DLQ answers, franz-go fails the record or the drain
+	// abandons it — one Warn names a dead letter still unanswered at the
+	// deadline — unless Config.HoldDLQ holds it. Franz-go
 	// enforces them, and the deadline, only when it can safely fail the record.
 	// Records above ~1 MB need kgo.ProducerBatchMaxBytes in ClientOpts for the
 	// DLQ write, as franz-go defaults to ~1 MB producer batches.
@@ -737,51 +748,77 @@ func (w *worker) warnSkips(fetches kgo.Fetches, mixed map[topicPart]bool) {
 	type gap struct {
 		tp        topicPart
 		start     int64
+		first     int64 // the chunk's first record: nothing at or past it was skipped
 		committed int64 // what this Run's era committed; 0 for a fresh era or the batch path
 		p         *part // the era; nil on the batch path, which has no eras
 	}
 	var fresh, received []gap
+	next := map[topicPart]int64{} // past the chunk before, when a poll returns a partition in several
+	// The highest log start among a partition's chunks judges all of them: a
+	// later one can tell of a deletion that the gap before an earlier one shows.
+	starts := map[topicPart]int64{}
+	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
+		tp := topicPart{fp.Topic, fp.Partition}
+		starts[tp] = max(starts[tp], fp.LogStartOffset)
+	})
 	w.mu.Lock()
 	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
 		tp := topicPart{fp.Topic, fp.Partition}
-		if len(fp.Records) == 0 || fp.LogStartOffset <= 0 || mixed[tp] || w.recreated[fp.Topic] {
+		if len(fp.Records) == 0 || mixed[tp] || w.recreated[fp.Topic] {
 			return
 		}
-		p := w.parts[tp]
-		if p != nil && p.prev > 0 {
+		p, prev := w.parts[tp], next[tp]
+		next[tp] = fp.Records[len(fp.Records)-1].Offset + 1
+		if prev == 0 && p != nil {
+			prev = p.prev
+		}
+		start, first := starts[tp], fp.Records[0].Offset
+		if start <= 0 {
+			return
+		}
+		if prev > 0 {
 			// Records this member already received are handled from memory: only
 			// a gap above the last offset received could have deleted them.
-			if p.prev < fp.LogStartOffset && fp.LogStartOffset > p.warnedSkip {
-				p.warnedSkip = fp.LogStartOffset
-				received = append(received, gap{tp, fp.LogStartOffset, p.prev, p})
+			if prev < min(start, first) && (p == nil || start > p.warnedSkip) {
+				if p != nil {
+					p.warnedSkip = start
+				}
+				received = append(received, gap{tp, start, first, prev, p})
 			}
 			return
 		}
-		if p != nil && fp.LogStartOffset <= p.warnedSkip {
+		if p != nil && start <= p.warnedSkip {
 			return // this ownership already warned about this log start
 		}
-		fresh = append(fresh, gap{tp, fp.LogStartOffset, committedOf(p), p})
+		fresh = append(fresh, gap{tp, start, first, committedOf(p), p})
 	})
 	w.mu.Unlock()
-	for _, g := range received {
-		w.warnSkip(g.tp, g.start, g.committed)
+	var committed map[string]map[int32]kgo.EpochOffset
+	if len(fresh) > 0 { // no candidate: no committed-offset map to copy
+		committed = w.cl.CommittedOffsets()
 	}
-	if len(fresh) == 0 {
-		return // no candidate: no committed-offset map to copy
-	}
-	committed := w.cl.CommittedOffsets()
+	// One warning per partition: a fresh candidate is its earliest chunk, so it
+	// goes first, then the received gaps in chunk order.
+	warned := map[topicPart]bool{}
 	for _, g := range fresh {
 		want, has := g.committed, g.committed > 0
 		if eo, ok := committed[g.tp.topic][g.tp.partition]; ok {
 			has, want = true, max(want, eo.Offset)
 		}
-		if !has || want >= g.start {
+		if !has || want >= min(g.start, g.first) {
 			continue
 		}
 		if g.p != nil {
 			g.p.warnedSkip = g.start
 		}
+		warned[g.tp] = true
 		w.warnSkip(g.tp, g.start, want)
+	}
+	for _, g := range received {
+		if !warned[g.tp] {
+			warned[g.tp] = true
+			w.warnSkip(g.tp, g.start, g.committed)
+		}
 	}
 }
 
@@ -1004,7 +1041,8 @@ func (w *worker) commitBatch(ctx context.Context, records []*kgo.Record, stoppin
 // out, and that partition is then not confirmed. Here every requested
 // partition must come back with code 0 — a response that repeats it and
 // carries any other code fails on that code — or the error names the first
-// left out.
+// left out. A [kgo.PreCommitFnContext] function on ctx may veto the commit or
+// edit its metadata, on a copy of the request (see guardPreCommit).
 func commitConfirmed(ctx context.Context, cl *kgo.Client, records []*kgo.Record) error {
 	offsets := map[string]map[int32]kgo.EpochOffset{}
 	for _, r := range records {
@@ -1019,6 +1057,7 @@ func commitConfirmed(ctx context.Context, cl *kgo.Client, records []*kgo.Record)
 		ps[r.Partition] = kgo.EpochOffset{Epoch: r.LeaderEpoch, Offset: r.Offset + 1}
 	}
 	var rerr error
+	ctx = commitGuardContext{ctx, kgo.PreCommitFnContext(context.Background(), nil)}
 	cl.CommitOffsetsSync(ctx, offsets, func(_ *kgo.Client, req *kmsg.OffsetCommitRequest, resp *kmsg.OffsetCommitResponse, err error) {
 		if err != nil {
 			rerr = err
@@ -1063,6 +1102,73 @@ func confirmed(resp *kmsg.OffsetCommitResponse, reqTopic kmsg.OffsetCommitReques
 		return errNoResult
 	}
 	return nil
+}
+
+var errCommitAltered = errors.New("a kgo.PreCommitFnContext function changed more than the commit's metadata, so the commit was not sent")
+
+// commitGuardContext wraps the pre-commit function of its context, identified
+// by kgo's own key as in commitClockContext, with guardPreCommit.
+type commitGuardContext struct {
+	context.Context
+	probe context.Context
+}
+
+func (c commitGuardContext) Value(key any) any {
+	v := c.Context.Value(key)
+	if fn, ok := v.(func(*kmsg.OffsetCommitRequest) error); ok && c.probe.Value(key) != nil {
+		return guardPreCommit(fn)
+	}
+	return v
+}
+
+// guardPreCommit runs fn and fails the commit if fn changed what is committed,
+// or under whose membership: we would report the records we meant as committed.
+func guardPreCommit(fn func(*kmsg.OffsetCommitRequest) error) func(*kmsg.OffsetCommitRequest) error {
+	return func(req *kmsg.OffsetCommitRequest) error {
+		// fn gets a copy, never the request kgo sends and re-sends: only its
+		// metadata comes back, so nothing it keeps can reach a commit.
+		want, theirs := withoutMetadata(req), withoutMetadata(req)
+		copyMetadata(&theirs, req)
+		if err := fn(&theirs); err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(withoutMetadata(&theirs), want) {
+			return errCommitAltered
+		}
+		copyMetadata(req, &theirs)
+		return nil
+	}
+}
+
+// copyMetadata copies the metadata of from's partitions to to's, which has the
+// same partitions in the same order.
+func copyMetadata(to, from *kmsg.OffsetCommitRequest) {
+	for i, t := range from.Topics {
+		for j, p := range t.Partitions {
+			if p.Metadata != nil {
+				p.Metadata = kmsg.StringPtr(*p.Metadata)
+			}
+			to.Topics[i].Partitions[j].Metadata = p.Metadata
+		}
+	}
+}
+
+// withoutMetadata is a copy of req that shares nothing fn could write to,
+// UnknownTags aside, with every partition's metadata dropped.
+func withoutMetadata(req *kmsg.OffsetCommitRequest) kmsg.OffsetCommitRequest {
+	r := *req
+	if r.InstanceID != nil {
+		id := *r.InstanceID
+		r.InstanceID = &id
+	}
+	r.Topics = slices.Clone(r.Topics)
+	for i := range r.Topics {
+		r.Topics[i].Partitions = slices.Clone(r.Topics[i].Partitions)
+		for j := range r.Topics[i].Partitions {
+			r.Topics[i].Partitions[j].Metadata = nil
+		}
+	}
+	return r
 }
 
 // commitClockContext composes kgo's pre-commit context callback with one the

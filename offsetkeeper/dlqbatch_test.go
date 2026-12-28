@@ -643,3 +643,119 @@ func TestDLQStreamingUnansweredStillWaits(t *testing.T) {
 		t.Errorf("committed %d past the unanswered dead letter", got)
 	}
 }
+
+// A streaming dead letter the DLQ never answers logs one Warn naming the
+// source record and the DLQ, and only at the deadline: the timer starts with
+// the produce, right after the handler signalled, so no line appears before
+// the handler's signal plus dlqTimeout. Run keeps waiting as before: the Warn
+// is log only, and Run stops only at the drain.
+func TestDLQStreamingUnansweredLogsWarn(t *testing.T) {
+	t.Cleanup(SetDLQTimeout(300 * time.Millisecond))
+	shortCommits(t, 500*time.Millisecond)
+	c, brokers, topic := faults(t, 1)
+	dlq, group := testenv.Topic(t, brokers, 1), testenv.Group(t)
+	testenv.Produce(t, brokers, keyed(topic, 0, "x0")...)
+	_, hits := parkDLQ(t, c)
+	var buf syncBuf
+	var signalled atomic.Int64 // the handler's signal, Unix nanoseconds
+	cfg := Config{Brokers: brokers, Topics: []string{topic}, Group: group, Ordering: ByKey,
+		MaxAttempts: 1, DLQTopic: dlq, DrainTimeout: 200 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(&buf, nil)),
+		Handler: func(context.Context, *kgo.Record) error {
+			signalled.Store(time.Now().UnixNano())
+			return errors.New("boom")
+		}}
+	r := launch(t, cfg, nil)
+	waitHits(t, hits, 1)
+	eventually(t, "the Warn naming the unanswered dead letter", func() bool {
+		return len(buf.lines("dead letter unanswered")) >= 1
+	})
+	// The timer starts when the produce starts, just after the handler's
+	// signal; 100ms of the 300ms dlqTimeout is their slack.
+	bound := time.Unix(0, signalled.Load()).Add(dlqTimeout - 100*time.Millisecond)
+	for _, l := range buf.lines("dead letter unanswered") {
+		for _, sub := range []string{"level=WARN", topic, "partition=0", "offset=0", dlq} {
+			if !strings.Contains(l, sub) {
+				t.Errorf("the Warn %q lacks %q", l, sub)
+			}
+		}
+		_, rest, _ := strings.Cut(l, "time=")
+		val, _, _ := strings.Cut(rest, " ")
+		at, err := time.Parse(time.RFC3339Nano, val)
+		if err != nil {
+			t.Errorf("the Warn %q has no parseable time: %v", l, err)
+			continue
+		}
+		if at.Before(bound) {
+			t.Errorf("the Warn at %s precedes the deadline bound %s measured from the handler's signal", at.Format(time.RFC3339Nano), bound.Format(time.RFC3339Nano))
+		}
+	}
+	// Log only: Run keeps waiting, well past the batch bound of 800ms, and
+	// stops only at the drain.
+	select {
+	case <-r.done:
+		t.Fatalf("Run = %v before the drain, want it to wait for the dead letter", r.err)
+	case <-time.After(1500 * time.Millisecond):
+	}
+	if _, err := r.stop(t); err != nil {
+		t.Errorf("Run = %v, want nil with the dead letter abandoned at the drain", err)
+	}
+	if got := committedAt(t, brokers, group, topic, 0); got != -1 {
+		t.Errorf("committed %d past the unanswered dead letter", got)
+	}
+	if n := buf.lines("dead letter unanswered"); len(n) != 1 {
+		t.Errorf("log has %d lines naming the unanswered dead letter, want 1:\n%s", len(n), buf.String())
+	}
+}
+
+// A late answer ends the streaming wait too: released after the Warn, the
+// parked reply settles the dead letter and the source offset commits.
+func TestDLQStreamingLateAckAfterWarnSettles(t *testing.T) {
+	t.Cleanup(SetDLQTimeout(300 * time.Millisecond))
+	c, brokers, topic := faults(t, 1)
+	dlq, group := testenv.Topic(t, brokers, 1), testenv.Group(t)
+	testenv.Produce(t, brokers, keyed(topic, 0, "x0")...)
+	release, hits := parkDLQ(t, c)
+	var buf syncBuf
+	cfg := streamConfig(brokers, topic, group)
+	logTo(&buf)(&cfg)
+	cfg.DLQTopic, cfg.MaxAttempts = dlq, 1
+	cfg.Handler = func(context.Context, *kgo.Record) error { return errors.New("boom") }
+	r := launch(t, cfg, nil)
+	waitHits(t, hits, 1)
+	eventually(t, "the Warn naming the unanswered dead letter", func() bool {
+		return len(buf.lines("dead letter unanswered")) >= 1
+	})
+	release()
+	eventually(t, "the source commit", func() bool { return committedAt(t, brokers, group, topic, 0) == 1 })
+	if _, err := r.stop(t); err != nil {
+		t.Errorf("Run = %v", err)
+	}
+	if n := len(testenv.Records(t, brokers, dlq)); n != 1 {
+		t.Errorf("DLQ has %d records, want 1", n)
+	}
+}
+
+// A dead letter acked before its deadline logs no unanswered Warn. dlqTimeout
+// stays 30s, so nothing here depends on timing.
+func TestDLQStreamingAckedLogsNoUnansweredWarn(t *testing.T) {
+	c, brokers, topic := faults(t, 1)
+	dlq, group := testenv.Topic(t, brokers, 1), testenv.Group(t)
+	testenv.Produce(t, brokers, keyed(topic, 0, "x0")...)
+	release, hits := parkDLQ(t, c)
+	var buf syncBuf
+	cfg := streamConfig(brokers, topic, group)
+	logTo(&buf)(&cfg)
+	cfg.DLQTopic, cfg.MaxAttempts = dlq, 1
+	cfg.Handler = func(context.Context, *kgo.Record) error { return errors.New("boom") }
+	r := launch(t, cfg, nil)
+	waitHits(t, hits, 1)
+	release()
+	eventually(t, "the source commit", func() bool { return committedAt(t, brokers, group, topic, 0) == 1 })
+	if _, err := r.stop(t); err != nil {
+		t.Errorf("Run = %v", err)
+	}
+	if l := buf.lines("dead letter unanswered"); len(l) != 0 {
+		t.Errorf("an acked dead letter logged %v", l)
+	}
+}
