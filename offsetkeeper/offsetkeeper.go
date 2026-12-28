@@ -879,7 +879,8 @@ func (w *worker) newClient() (*kgo.Client, error) {
 		// AtStart().Relative(positive) pinning.
 		w.pins = start != kgo.NewOffset().AtStart() && start != kgo.NoResetOffset().AtStart() && adjust == nil
 		reset, _ := cl.OptValue(kgo.ConsumeResetOffset).(kgo.Offset)
-		w.pinsStale = reset == kgo.NewOffset().AtEnd() && adjust == nil
+		rewind := reset.EpochOffset().Offset == kgo.RewindOffset(0).EpochOffset().Offset
+		w.pinsStale = reset != kgo.NewOffset().AtStart() && !rewind && adjust == nil
 	}
 	return cl, err
 }
