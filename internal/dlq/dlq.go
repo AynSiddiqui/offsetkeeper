@@ -13,7 +13,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
 // Header names added to every dead-lettered record. Values are decimal strings
@@ -167,7 +169,15 @@ func fetchErr(fs kgo.Fetches, topic string, want map[int32]kgo.Offset) error {
 // append-only topics, so upgrade only if that stops being true.
 // lost, when set, is called before the first record past a gap the log start
 // has passed: the [next, logStart) offsets are gone. A compaction or
-// transaction-marker gap sits at or above the log start and is not one.
+// transaction-marker gap sits at or above the log start and is not one. A read
+// with lost set (a bulk replay) also ends a partition whose log start reaches
+// to[p] while nothing arrives: everything left above the read is deleted, so
+// waiting for a record that never comes would outlast the run. Such a read
+// also removes a finished partition from the consumer, so records still
+// arriving on it cannot keep the run from noticing a deleted tail; a read
+// without lost (list, single replay, preview) keeps the finished partition
+// and keeps waiting. A log-start lookup that fails or times out for a partition
+// ends nothing for it: the next idle poll asks again.
 func read(ctx context.Context, cl *kgo.Client, topic string, from, to map[int32]int64, lost func(partition int32, next, logStart int64), fn func(*kgo.Record) error) error {
 	offsets := map[int32]kgo.Offset{}
 	var added []int32
@@ -185,10 +195,54 @@ func read(ctx context.Context, cl *kgo.Client, topic string, from, to map[int32]
 
 	next := maps.Clone(from)
 	done := map[int32]bool{}
+	// finish marks a partition done. Both paths that end a partition go
+	// through it: the record path below and the idle check's lookup. Only a
+	// read with lost removes the finished partition from the consumer: its
+	// idle wait is the one records still arriving on it can keep from
+	// noticing a deleted tail, and for the other readers the removal would
+	// only discard buffered fetches and restart the session.
+	finish := func(p int32) {
+		done[p] = true
+		if lost != nil {
+			cl.RemoveConsumePartitions(map[string][]int32{topic: {p}})
+		}
+	}
 	for len(done) < len(offsets) {
-		fs := cl.PollFetches(ctx)
+		var fs kgo.Fetches
+		if lost != nil {
+			// A bounded poll lets the idle check below notice a deleted tail.
+			pctx, cancel := context.WithTimeout(ctx, idleCheck)
+			fs = cl.PollFetches(pctx)
+			cancel()
+		} else {
+			fs = cl.PollFetches(ctx)
+		}
 		if fs.IsClientClosed() {
 			return kgo.ErrClientClosed
+		}
+		if lost != nil && ctx.Err() == nil && errors.Is(fs.Err0(), context.DeadlineExceeded) {
+			// Nothing arrived within idleCheck: a partition whose log start has
+			// reached the end of its range has nothing left to read, so every
+			// remaining offset is gone. Report the gap and finish the partition
+			// instead of waiting for a record that never comes.
+			lctx, cancel := context.WithTimeout(ctx, startLookupTimeout)
+			// The error is not judged as a whole: one unreachable leader sets it
+			// while the other partitions' offsets are still returned.
+			ss, _ := kadm.NewClient(cl).ListStartOffsets(lctx, topic)
+			cancel()
+			for p := range offsets {
+				// A partition missing from the reply or in error is skipped and
+				// asked again at the next idle poll.
+				l, ok := ss[topic][p]
+				if done[p] || !ok || l.Err != nil {
+					continue
+				}
+				if l.Offset >= to[p] {
+					lost(p, next[p], l.Offset)
+					finish(p)
+				}
+			}
+			continue
 		}
 		if err := fetchErr(fs, topic, offsets); err != nil {
 			return err
@@ -207,7 +261,7 @@ func read(ctx context.Context, cl *kgo.Client, topic string, from, to map[int32]
 					err = fn(r)
 				}
 				if r.Offset+1 >= to[r.Partition] {
-					done[r.Partition] = true
+					finish(r.Partition)
 				}
 			}
 		})
@@ -217,6 +271,15 @@ func read(ctx context.Context, cl *kgo.Client, topic string, from, to map[int32]
 	}
 	return nil
 }
+
+// idleCheck is how long a bulk replay's read waits for records before it looks
+// for a log start past the end of what it has left.
+const idleCheck = 2 * time.Second
+
+// startLookupTimeout bounds the log-start lookup an idle check triggers: a
+// broker that never answers it must not stall the read, so the lookup fails
+// into the next idle poll's retry.
+const startLookupTimeout = 5 * time.Second
 
 // List calls fn with every DLQ record from the start to the end offsets at call
 // time, as each arrives, so a large DLQ is never held in memory. Order is by
@@ -342,6 +405,10 @@ type ReplayOpts struct {
 	// at the fetch that proved the gap, so the caller reports start-next as
 	// how many offsets are below the log start. A compaction or
 	// transaction-marker gap sits at or above the log start and is not one.
+	// A read with WarnLost set also calls it, once per partition, and finishes
+	// that partition when nothing arrives for idleCheck and its log start has
+	// reached the end of the range: everything left above the read was
+	// deleted mid-run.
 	WarnLost func(partition int32, next, start int64)
 }
 
@@ -419,13 +486,7 @@ func ReplayAllOpts(ctx context.Context, cl *kgo.Client, topic string, opts Repla
 		n++
 		// Per record, not per batch: a crash replays at most the one record
 		// that was acked but not yet committed.
-		cm := kadm.Offsets{}
-		cm.AddOffset(topic, r.Partition, r.Offset+1, -1)
-		resp, err := adm.CommitOffsets(ctx, group, cm)
-		if err == nil {
-			err = resp.Error()
-		}
-		if err != nil {
+		if err := commitCheckpoint(ctx, cl, adm, group, topic, r.Partition, r.Offset+1); err != nil {
 			return fmt.Errorf("dlq: commit %s for %s/%d offset %d: %w", group, topic, r.Partition, r.Offset, err)
 		}
 		if opts.Limit > 0 && n >= opts.Limit {
@@ -437,4 +498,58 @@ func ReplayAllOpts(ctx context.Context, cl *kgo.Client, topic string, opts Repla
 		return n, nil
 	}
 	return n, err
+}
+
+// commitCheckpoint commits the replay group's checkpoint for one partition of
+// topic and returns nil only when every result for that partition is a code 0.
+// A reply may repeat a partition, so an error among its results is the verdict
+// even when a success follows it, in either order; kadm's reply map keeps only
+// the last result per partition and would miss an error before a success. A
+// reply without the partition is an error too. The reply judged is the one the
+// commit finally returns: the client retries a coordinator migration
+// internally, and only the reply that ends those retries reaches here.
+func commitCheckpoint(ctx context.Context, cl *kgo.Client, adm *kadm.Client, group, topic string, partition int32, at int64) error {
+	md, err := adm.Metadata(ctx, topic)
+	if err != nil {
+		return fmt.Errorf("metadata for %s: %w", topic, err)
+	}
+	d, ok := md.Topics[topic]
+	if !ok {
+		return fmt.Errorf("%s: no metadata", topic)
+	}
+	if d.Err != nil {
+		return d.Err
+	}
+	req := kmsg.NewPtrOffsetCommitRequest()
+	req.Group = group
+	t := kmsg.NewOffsetCommitRequestTopic()
+	t.Topic, t.TopicID = topic, [16]byte(d.ID)
+	p := kmsg.NewOffsetCommitRequestTopicPartition()
+	p.Partition, p.Offset, p.LeaderEpoch = partition, at, -1
+	t.Partitions = append(t.Partitions, p)
+	req.Topics = append(req.Topics, t)
+	resp, err := req.RequestWith(ctx, cl)
+	if err != nil {
+		return err
+	}
+	var found bool
+	var verdict error
+	for _, rt := range resp.Topics {
+		if rt.Topic != "" && rt.Topic != topic || rt.Topic == "" && rt.TopicID != [16]byte(d.ID) {
+			continue
+		}
+		for _, rp := range rt.Partitions {
+			if rp.Partition != partition {
+				continue
+			}
+			found = true
+			if e := kerr.ErrorForCode(rp.ErrorCode); e != nil && verdict == nil {
+				verdict = e
+			}
+		}
+	}
+	if !found {
+		return errors.New("partition missing in commit response")
+	}
+	return verdict
 }

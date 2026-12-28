@@ -191,12 +191,32 @@ cluster, Apache Kafka and Redpanda.
    verified ones, and the exit code is unchanged. A first replay (no
    checkpoint) and a checkpoint at the log start warn nothing before the
    run. The start-of-run line repeats on each run while the saved checkpoint stays below the log start; each run judges the checkpoint and log start it finds. The count can include records replayed singly and transaction
-   markers. If nothing is left above a deletion made mid-run, the run waits
-   until cancelled and prints no line for it. Proof:
+   markers. If everything left above a deletion made mid-run is gone, a bulk
+   replay ends with the warning for that partition: after a brief wait without
+   a record it reads the log start and finishes a partition whose start has
+   reached the end of its range, naming the next offset and the offsets below
+   it, and exits 0; `dlq list`, `-dry-run` and a single replay keep waiting
+   until cancelled. In a bulk replay a finished partition leaves the consumer, so records that
+   keep arriving on it cannot keep the run from noticing the deleted tail, and
+   a log-start lookup that fails or times out for a partition ends nothing for it: the next idle wait
+   asks again. A bulk replay also stops with an error when the reply one
+   record's checkpoint commit finally returns carries conflicting results for
+   its partition — an error and a success in either order; a coordinator
+   migration the client retries internally never reaches the replay, and only
+   the reply that ends the retries is judged: the record is published before
+   the replay stops, and whether the next run repeats it depends on the offset
+   the broker saved.
+   Proof:
    `TestReplayRetentionWarning`, `TestReplayMidRunWarning`,
    `TestReplayMarkerGapNoWarn`, `TestReplayEmptiedPartitionWarns`,
    `TestReplayLimitWarning`, `TestReplayTrimmedNoCheckpointNoWarn`,
-   `TestReplayCheckpointAtLogStartNoWarn`.
+   `TestReplayCheckpointAtLogStartNoWarn`, `TestReplayAllDeletedMidRunEnds`,
+   `TestReplayEndsWhileOtherPartitionWritten`,
+   `TestReplayStaggeredDeletionWhileFinishedPartitionWritten`,
+   `TestReplayEndsWhileOtherLookupFails`, `TestReplaySurvivesListOffsetsFault`,
+   `TestReplayPartialDeletionReplaysRest`,
+   `TestListDryRunSingleReplayKeepWaiting`,
+   `TestReplayAllConflictingCheckpointReply`.
    `ReplayOne` is independent of `ReplayAll`'s tracking (group
    `offsetkeeper-replay.<topic>`): it does not move that group's offset, so a
    later `ReplayAll` replays the same record again if it is still uncheckpointed
@@ -217,11 +237,13 @@ cluster, Apache Kafka and Redpanda.
    one record in flight when a cancel lands can be replayed again
    (at-least-once). A run that fails after replay has started, or is
    cancelled, with either flag set leads its stderr line with how many
-   records it had replayed; a failed initial connection replays nothing and
-   prints no count; without them the error line carries no count. Proof:
+   records it had replayed, including when writing the summary returns an
+   error (a closed pipe ends the process first); a failed initial connection
+   replays nothing and prints no count; without them the error line carries no
+   count. Proof:
    `TestPaceLimitResume`, `TestPaceLimitAboveQueue`, `TestPaceRateSpacing`,
    `TestPaceRateCancelDuringWait`, `TestPaceSlowCommit`, `TestPaceFailCounts`,
-   `TestPaceFlagRejections`.
+   `TestPaceFlagRejections`, `TestPaceSummaryWriteFailureCounts`.
 
    `offsetkeeper dlq replay -dry-run` previews that bulk replay without
    changing anything: it sends no Produce, OffsetCommit, CreateTopics, group

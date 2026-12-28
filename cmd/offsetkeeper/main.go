@@ -465,7 +465,7 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		if err := dlq.ReplayOne(ctx, cl, *topic, int32(*partition), *offset); err != nil {
 			return fail(stderr, err, withSASL)
 		}
-		return printReplayed(stdout, stderr, 1, 0)
+		return printReplayed(stdout, stderr, 1, 0, false)
 	}
 
 	n, err := dlq.ReplayAllOpts(ctx, cl, *topic, dlq.ReplayOpts{
@@ -496,7 +496,7 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		}
 		return fail(stderr, err, withSASL)
 	}
-	return printReplayed(stdout, stderr, n, limit.value)
+	return printReplayed(stdout, stderr, n, limit.value, limitSet || rateSet)
 }
 
 // errPreviewCap stops the scan when the row cap is reached; the result is
@@ -736,14 +736,21 @@ func fail(stderr io.Writer, err error, withSASL bool) int {
 
 // printReplayed prints the replay summary. A limit above 0 that the count
 // reached adds the note that the replay stopped at the limit, not at the end
-// of the queue: more records may remain.
-func printReplayed(stdout, stderr io.Writer, n, limit int) int {
+// of the queue: more records may remain. paced reports that -limit or -rate
+// was set: a summary write that returns an error then leads its stderr line
+// with the count, like a failed or cancelled run does, so the count survives
+// the lost summary (a closed pipe ends the process before the write returns).
+func printReplayed(stdout, stderr io.Writer, n, limit int, paced bool) int {
 	msg := fmt.Sprintf("replayed %d record(s)", n)
 	if limit > 0 && n >= limit {
 		msg += fmt.Sprintf("; stopped at -limit %d, more records may remain", limit)
 	}
 	if _, err := fmt.Fprintln(stdout, msg); err != nil {
-		fmt.Fprintf(stderr, "offsetkeeper: %v\n", err)
+		if paced {
+			fmt.Fprintf(stderr, "offsetkeeper: replayed %d record(s), then: %v\n", n, err)
+		} else {
+			fmt.Fprintf(stderr, "offsetkeeper: %v\n", err)
+		}
 		return 1
 	}
 	return 0
