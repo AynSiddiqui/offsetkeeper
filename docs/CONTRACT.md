@@ -28,15 +28,18 @@ cluster, Apache Kafka and Redpanda.
    Until then — nothing received yet, or the partition lost, revoked or stopped
    before the confirmation, its final commit refused, `Run` cancelled, or a
    crash — a latest-offset policy can still skip, with no error (Not promised).
-   With a checkpoint (0 included), with an `AdjustFetchOffsetsFn`, or on the
-   default policy, no pin is sent. Retention can still skip records, with no
-   error (Not promised).
+   A checkpoint below the log start counts as none when `ConsumeResetOffset`
+   is `AtEnd`: Run pins the first record it receives. The surviving records
+   below that reset are still skipped. With a checkpoint at or above the log
+   start, with an `AdjustFetchOffsetsFn`, or on the default policy, no pin is
+   sent. Retention can still skip records, with no error (Not promised).
    Proof: `TestCrashBeforeCommitRedelivers`, `TestKafkaKeyIsNotMessageID`,
    `TestHoldRestartPolicy`, `TestHoldRestartBelowLogStart` (kfake only),
-   `TestPinGatesDispatch`, `TestPinRefusedIsRetried`, `TestPinIsolation`,
-   `TestPinRevokeCarriesPin`, `TestPinPendingShutdown`, `TestPinPendingRevoke`,
-   `TestPinNotSent`, `TestPinStartPolicy`, `TestPinBatch`, `TestPinBatchRefused`
-   (kfake only).
+   `TestStaleCheckpointRedelivers`, `TestStaleCheckpointRedeliversAtStart`
+   (kfake only), `TestPinGatesDispatch`, `TestPinRefusedIsRetried`,
+   `TestPinIsolation`, `TestPinRevokeCarriesPin`, `TestPinPendingShutdown`,
+   `TestPinPendingRevoke`, `TestPinNotSent`, `TestPinStartPolicy`,
+   `TestPinBatch`, `TestPinBatchRefused` (kfake only).
 2. **Order within a partition.** With `Ordering: ByPartition` (the default),
    records of one partition are handled one at a
    time in offset order; the next starts only after the previous is settled,

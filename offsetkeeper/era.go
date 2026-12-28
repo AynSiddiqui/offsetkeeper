@@ -205,7 +205,7 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	}
 	now := time.Now()
 	byPart := byPartition(fetches)
-	unpinned := w.unpinned(byPart) // before the lock: it reads the client
+	unpinned := w.unpinned(byPart, logStarts(fetches)) // before the lock: it reads the client
 	var changed []topicPart
 	defer func() { // after the unlock below
 		if w.sem != nil && len(byPart) > w.cfg.MaxConcurrency && !w.warned {
