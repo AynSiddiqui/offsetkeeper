@@ -232,3 +232,51 @@ func TestReplayCheckpointAtLogStartNoWarn(t *testing.T) {
 		t.Errorf("dest tokens = %v, want exactly 0/2 and 0/3 once each", got)
 	}
 }
+
+// TestReplayAllDeletedMidRunEnds proves a bulk replay ends with the warning
+// and the lost count when everything left above the read is deleted mid-run:
+// the log start reaches the run's end, so no record follows the gap and the
+// run must not wait for a record that never comes. The other readers keep
+// their behaviour: List, -dry-run and single replay pass no lost callback and
+// still wait for a visible record or cancellation.
+func TestReplayAllDeletedMidRunEnds(t *testing.T) {
+	brokers := testenv.Brokers(t)
+	dlqTopic := testenv.Topic(t, brokers, 1)
+	dest := testenv.Topic(t, brokers, 1)
+	// 80 records of 900 KiB (72 MiB) exceed the client's fetch buffer, so the
+	// reader cannot hold the whole queue: the delete below empties records it
+	// has not fetched yet, which is the mid-run case this test proves.
+	const n = 80
+	for i := range n {
+		// Big records, so the client cannot buffer the whole queue.
+		r := replayRecord(dlqTopic, dest, 0, i)
+		r.Value = bytes.Repeat([]byte("x"), 900<<10)
+		testenv.Produce(t, brokers, r)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	var code int
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		code = run(ctx, []string{"dlq", "replay", "-brokers", strings.Join(brokers, ","), "-topic", dlqTopic, "-rate", "20"}, &stdout, &stderr)
+	}()
+	group := "offsetkeeper-replay." + dlqTopic
+	testenv.Eventually(t, 15*time.Second, func() bool { return testenv.Committed(t, brokers, group, dlqTopic)[0] >= 1 }, "first checkpoint")
+	deleteTo(t, brokers, dlqTopic, 0, n) // everything left is gone: log start == end == n
+	<-done
+
+	if code != 0 {
+		t.Fatalf("run = %d, want 0 (ending at the deleted tail is not an error); stderr: %s", code, stderr.String())
+	}
+	var replayed int
+	if _, err := fmt.Sscanf(stdout.String(), "replayed %d record(s)", &replayed); err != nil || replayed == 0 || replayed >= n {
+		t.Fatalf("stdout = %q, want a partial replay of fewer than %d records", stdout.String(), n)
+	}
+	want := fmt.Sprintf("warning: %s partition 0: replay next offset %d is below log start %d; %d offset(s) below log start; replay starts no earlier than offset %d\n",
+		dlqTopic, replayed, n, n-replayed, n)
+	if stderr.String() != want {
+		t.Errorf("stderr = %q, want %q", stderr.String(), want)
+	}
+}

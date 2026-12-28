@@ -5,13 +5,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 
 	"github.com/AynSiddiqui/offsetkeeper/internal/testenv"
 )
@@ -230,5 +233,81 @@ func TestReplayAllFailedProduceDoesNotCommit(t *testing.T) {
 	}
 	if got := testenv.Committed(t, brokers, "offsetkeeper-replay."+topic, topic); len(got) != 0 {
 		t.Errorf("replay group committed %v though the produce failed", got)
+	}
+}
+
+// TestReplayAllConflictingCheckpointReply proves a checkpoint commit reply
+// that conflicts for one partition — an error and a success in either order —
+// stops the replay with an error: kadm's reply map keeps only the last result
+// per partition, so an error before a success would otherwise pass as the
+// checkpoint. Two records prove the stop: the replay must end at the record
+// whose commit conflicted, not replay the second. The conflict is judged on
+// the reply the commit finally returns; a coordinator migration the client
+// retries internally never reaches replay as one. The record was published
+// before the replay stopped on the conflicting reply, so the count says 1;
+// whether the next run repeats it depends on the offset the broker saved.
+// Needs fault injection, so kfake only.
+func TestReplayAllConflictingCheckpointReply(t *testing.T) {
+	if os.Getenv("OFFSETKEEPER_BROKERS") != "" {
+		t.Skip("injects a conflicting OffsetCommit reply with kfake's ControlKey; a real broker cannot be told to fail")
+	}
+	for _, tc := range []struct {
+		name  string
+		codes []int16
+	}{
+		// GROUP_AUTHORIZATION_FAILED: not a coordinator code the client
+		// retries internally, so the reply reaches the verdict as injected.
+		{"error then success", []int16{kerr.GroupAuthorizationFailed.Code, 0}},
+		{"success then error", []int16{0, kerr.GroupAuthorizationFailed.Code}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := testenv.Kfake(t)
+			brokers := cluster.ListenAddrs()
+			dlqTopic := testenv.Topic(t, brokers, 1)
+			srcTopic := testenv.Topic(t, brokers, 1)
+			// Two records: a conflict that passed unnoticed would replay
+			// both; the run must stop at the first conflicting commit.
+			for i := range 2 {
+				testenv.Produce(t, brokers, &kgo.Record{
+					Topic: dlqTopic, Partition: 0,
+					Headers: Headers(&kgo.Record{Topic: srcTopic, Partition: 0, Offset: int64(i)}, 1, errors.New("kaboom")),
+				})
+			}
+			cluster.ControlKey(int16(kmsg.OffsetCommit), func(req kmsg.Request) (kmsg.Response, error, bool) {
+				cluster.KeepControl()
+				resp := req.ResponseKind().(*kmsg.OffsetCommitResponse)
+				for _, rt := range req.(*kmsg.OffsetCommitRequest).Topics {
+					out := kmsg.NewOffsetCommitResponseTopic()
+					out.Topic, out.TopicID = rt.Topic, rt.TopicID // v10 names a topic by id only
+					for _, code := range tc.codes {
+						op := kmsg.NewOffsetCommitResponseTopicPartition()
+						op.Partition = rt.Partitions[0].Partition
+						op.ErrorCode = code
+						out.Partitions = append(out.Partitions, op)
+					}
+					resp.Topics = append(resp.Topics, out)
+				}
+				return resp, nil, true
+			})
+			// The default partitioner: replay() re-produces without a partition.
+			cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.DisableClientMetrics())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(cl.Close)
+
+			ctx, cancel := testCtx(t)
+			defer cancel()
+			n, err := ReplayAll(ctx, cl, dlqTopic)
+			if err == nil {
+				t.Fatalf("ReplayAll = %d, nil; want an error for a conflicting reply %v", n, tc.codes)
+			}
+			if !errors.Is(err, kerr.GroupAuthorizationFailed) {
+				t.Errorf("ReplayAll err = %v, want it to wrap the injected %v", err, kerr.GroupAuthorizationFailed)
+			}
+			if n != 1 {
+				t.Errorf("ReplayAll = %d record(s), want 1: the replay must stop at the record whose commit conflicted, not replay the second", n)
+			}
+		})
 	}
 }

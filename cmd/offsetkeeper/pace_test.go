@@ -549,3 +549,44 @@ func TestPaceLimitAboveQueue(t *testing.T) {
 		}
 	}
 }
+
+// TestPaceSummaryWriteFailureCounts proves the replayed count survives a
+// summary that cannot be written: with -limit or -rate set, a failed stdout
+// write puts the count on the stderr line, like a failed or cancelled run
+// does. Without the flags the line carries only the write error, as before.
+func TestPaceSummaryWriteFailureCounts(t *testing.T) {
+	// A fresh cluster per case: a run's checkpoint persists in its group, so a
+	// shared cluster would let a later case resume instead of replaying from 0.
+	runCase := func(t *testing.T, extra []string, wantCount string) {
+		t.Helper()
+		cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(2, "dlq", "src"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cluster.Close)
+		brokers := strings.Join(cluster.ListenAddrs(), ",")
+		seedReplayRecords(t, cluster.ListenAddrs(), "dlq", "src", 0, 5)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		var stderr bytes.Buffer
+		args := append([]string{"dlq", "replay", "-brokers", brokers, "-topic", "dlq"}, extra...)
+		// The summary is the run's first and only stdout write: it fails at once.
+		if code := run(ctx, args, &failWriter{}, &stderr); code != 1 {
+			t.Fatalf("run(%v) = %d, want 1; stderr: %s", args, code, stderr.String())
+		}
+		got := stderr.String()
+		if !strings.Contains(got, "disk full") {
+			t.Errorf("stderr = %q, want it to carry the write error", got)
+		}
+		if wantCount != "" {
+			if want := "replayed " + wantCount + " record(s)"; !strings.Contains(got, want) {
+				t.Errorf("stderr = %q, want it to say %q", got, want)
+			}
+		} else if strings.Contains(got, "replayed") {
+			t.Errorf("stderr = %q, want no replay count without the flags", got)
+		}
+	}
+	t.Run("with -limit", func(t *testing.T) { runCase(t, []string{"-limit", "2"}, "2") })
+	t.Run("with -rate", func(t *testing.T) { runCase(t, []string{"-rate", "100"}, "5") })
+	t.Run("without the flags is unchanged", func(t *testing.T) { runCase(t, nil, "") })
+}
