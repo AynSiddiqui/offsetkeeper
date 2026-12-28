@@ -178,6 +178,25 @@ cluster, Apache Kafka and Redpanda.
    transactional writers), list or replay waits for a visible record or
    cancellation (Ctrl-C).
 
+   `offsetkeeper dlq replay -limit N` stops a bulk replay after N records the
+   broker acked and the replay checkpoint recorded, printing that more records
+   may remain; the next replay resumes per partition at the record after that
+   partition's checkpoint. `-rate N` spaces the start of the run's record publishes to
+   at most N per second (the client's own retries of a record are not paced): the first record publishes at once, each later one
+   waits on a timer that ends with the run's context, the wait runs from
+   just before the previous publish, and pacing adds no final delay; a
+   publish or commit slower than the interval still delays the next record,
+   so round trips can lower the real rate below N. Neither flag moves the
+   checkpoint past a record it did not publish, while the DLQ retains it; the
+   one record in flight when a cancel lands can be replayed again
+   (at-least-once). A run that fails after replay has started, or is
+   cancelled, with either flag set leads its stderr line with how many
+   records it had replayed; a failed initial connection replays nothing and
+   prints no count; without them the output is unchanged. Proof:
+   `TestPaceLimitResume`, `TestPaceLimitAboveQueue`, `TestPaceRateSpacing`,
+   `TestPaceRateCancelDuringWait`, `TestPaceSlowCommit`, `TestPaceFailCounts`,
+   `TestPaceFlagRejections`.
+
    `offsetkeeper dlq replay -dry-run` previews that bulk replay without
    changing anything: it sends no Produce, OffsetCommit, CreateTopics, group
    membership or telemetry request, and every Metadata request uses v4 or above with
