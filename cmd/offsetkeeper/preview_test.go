@@ -38,14 +38,15 @@ type wireLog struct {
 type wireReq struct {
 	key        int16
 	version    int16
-	autoCreate bool  // Metadata: the allow-auto-topic-creation field
-	maxBytes   int32 // Fetch: the max_bytes field
+	at         time.Time // when the cluster handled the request
+	autoCreate bool      // Metadata: the allow-auto-topic-creation field
+	maxBytes   int32     // Fetch: the max_bytes field
 }
 
 func (w *wireLog) observe(req kmsg.Request) (kmsg.Response, error, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	r := wireReq{key: req.Key(), version: req.GetVersion()}
+	r := wireReq{key: req.Key(), version: req.GetVersion(), at: time.Now()}
 	switch v := req.(type) {
 	case *kmsg.MetadataRequest:
 		r.autoCreate = v.AllowAutoTopicCreation

@@ -3,9 +3,11 @@ package dlq
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -297,19 +299,69 @@ func fetchReplayRanges(ctx context.Context, cl *kgo.Client, topic string) (repla
 	return rr, nil
 }
 
+// ReplayOpts bounds a bulk replay; the zero value keeps ReplayAll's
+// unbounded, unpaced behaviour.
+type ReplayOpts struct {
+	// Limit stops the replay after this many acked and checkpointed
+	// records; 0 replays every record not yet replayed. The checkpoint
+	// moves per record, so the next call resumes at the following record.
+	Limit int
+	// Rate spaces the record publishes to at most this many per second. The
+	// wait before each publish but the first runs from just before the
+	// previous publish and ends with ctx: the first record publishes at
+	// once, pacing adds no final delay, and broker round trips do not
+	// stretch the interval, though a publish or commit slower than the
+	// interval still delays the next record.
+	// 0 publishes as fast as the broker allows.
+	Rate int
+}
+
+// errReplayLimit stops the read at the limit; ReplayAllOpts turns it into a
+// clean end with the count replayed so far.
+var errReplayLimit = errors.New("dlq: replay limit reached")
+
 // ReplayAll re-produces every record not yet replayed (tracked by consumer
 // group "offsetkeeper-replay."+topic) and returns how many it replayed. The
 // group's offset moves only after the produce is acked, so a failure leaves the
 // failed record, and everything after it, for the next call.
 func ReplayAll(ctx context.Context, cl *kgo.Client, topic string) (int, error) {
+	return ReplayAllOpts(ctx, cl, topic, ReplayOpts{})
+}
+
+// ReplayAllOpts is ReplayAll bounded by opts: it stops after Limit records
+// when Limit is above 0, and spaces the record publishes to at most Rate
+// per second when Rate is above 0. Stopping at the limit is not an error: the checkpoint of
+// every replayed record has moved, so the next call resumes at the following
+// record.
+func ReplayAllOpts(ctx context.Context, cl *kgo.Client, topic string, opts ReplayOpts) (int, error) {
 	rr, err := fetchReplayRanges(ctx, cl, topic)
 	if err != nil {
 		return 0, err
 	}
 	group := "offsetkeeper-replay." + topic
 	adm := kadm.NewClient(cl)
+	var interval time.Duration
+	if opts.Rate > 0 {
+		interval = time.Second / time.Duration(opts.Rate)
+	}
+	var last time.Time // when the previous publish started; the zero value paces nothing
 	n := 0
 	err = read(ctx, cl, topic, rr.from, rr.end, func(r *kgo.Record) error {
+		// Pace from just before the previous publish, so the produce and
+		// commit round trips do not stretch the interval. The first record
+		// publishes at once and nothing waits after the last.
+		if interval > 0 && n > 0 {
+			if wait := time.Until(last.Add(interval)); wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
+		}
+		last = time.Now()
 		if err := replay(ctx, cl, decode(r)); err != nil {
 			return err
 		}
@@ -325,7 +377,13 @@ func ReplayAll(ctx context.Context, cl *kgo.Client, topic string) (int, error) {
 		if err != nil {
 			return fmt.Errorf("dlq: commit %s for %s/%d offset %d: %w", group, topic, r.Partition, r.Offset, err)
 		}
+		if opts.Limit > 0 && n >= opts.Limit {
+			return errReplayLimit
+		}
 		return nil
 	})
+	if errors.Is(err, errReplayLimit) {
+		return n, nil
+	}
 	return n, err
 }

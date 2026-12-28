@@ -197,7 +197,7 @@ func runDLQList(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	// list has no -dry-run flag: any argument spelling it was taken as
 	// another flag's value. Its own fixed refusal: replay's advice to pass
 	// -dry-run on its own does not apply to a subcommand without the flag.
-	if dryRunSpellings(args) > 0 {
+	if flagSpellings(args, "dry-run") > 0 {
 		fmt.Fprintln(stderr, errSwallowedDryRunList)
 		return 2
 	}
@@ -243,13 +243,13 @@ func runDLQList(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	return 0
 }
 
-// dryRunSpellings counts the raw arguments that spell the preview flag: the
-// exact -dry-run and --dry-run, and the -dry-run=<value> and --dry-run=<value>
-// prefixes. -topic=-dry-run does not match: it names a topic literally.
-func dryRunSpellings(args []string) int {
+// flagSpellings counts the raw arguments that spell the flag name: the exact
+// -name and --name, and the -name=<value> and --name=<value> prefixes.
+// -topic=-dry-run does not match: it names a topic literally.
+func flagSpellings(args []string, name string) int {
 	n := 0
 	for _, a := range args {
-		if a == "-dry-run" || a == "--dry-run" || strings.HasPrefix(a, "-dry-run=") || strings.HasPrefix(a, "--dry-run=") {
+		if a == "-"+name || a == "--"+name || strings.HasPrefix(a, "-"+name+"=") || strings.HasPrefix(a, "--"+name+"=") {
 			n++
 		}
 	}
@@ -265,31 +265,25 @@ const errSwallowedDryRun = "error: -dry-run was taken as another flag's value; p
 // preview only.
 const errSwallowedMaxRows = "error: -max-rows was taken as another flag's value; pass it on its own, as -max-rows N or -max-rows=N, with -dry-run"
 
-// maxRowsSpellings counts the raw arguments that spell the -max-rows flag: the
-// exact -max-rows and --max-rows, and the -max-rows=<value> and --max-rows=<value>
-// prefixes. -topic=-max-rows does not match: it names a topic literally.
-func maxRowsSpellings(args []string) int {
-	n := 0
-	for _, a := range args {
-		if a == "-max-rows" || a == "--max-rows" || strings.HasPrefix(a, "-max-rows=") || strings.HasPrefix(a, "--max-rows=") {
-			n++
-		}
-	}
-	return n
-}
+// errSwallowedLimit is the same refusal for -limit, which bounds a bulk
+// replay.
+const errSwallowedLimit = "error: -limit was taken as another flag's value; pass it on its own, as -limit N or -limit=N, with a bulk replay"
 
-// maxRowsFlag is -max-rows: the row cap of the preview. It counts its own
-// parses, because a spelling the flag package took as another flag's value
-// never reaches Set: runDLQReplay matches the count against the arguments'
-// spellings and refuses a surplus before connecting.
-type maxRowsFlag struct {
+// errSwallowedRate is the same refusal for -rate, which paces a bulk replay.
+const errSwallowedRate = "error: -rate was taken as another flag's value; pass it on its own, as -rate N or -rate=N, with a bulk replay"
+
+// intFlag is an int flag that counts its own parses, because a spelling the
+// flag package took as another flag's value never reaches Set: runDLQReplay
+// matches the count against the arguments' spellings and refuses a surplus
+// before connecting. A flag that must appear at most once refuses seen > 1.
+type intFlag struct {
 	seen  int
 	value int
 }
 
-func (m *maxRowsFlag) String() string { return strconv.Itoa(m.value) }
+func (m *intFlag) String() string { return strconv.Itoa(m.value) }
 
-func (m *maxRowsFlag) Set(v string) error {
+func (m *intFlag) Set(v string) error {
 	n, err := strconv.ParseInt(v, 0, strconv.IntSize)
 	if err != nil {
 		// Worded as the flag package's own int flag words them: the value is
@@ -310,14 +304,19 @@ func (m *maxRowsFlag) Set(v string) error {
 const errSwallowedDryRunList = "error: -dry-run was taken as another flag's value; dlq list has no -dry-run flag; to preview a replay, use dlq replay -dry-run"
 
 func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	fs := initFlagSet("dlq replay", "offsetkeeper dlq replay -brokers <brokers> -topic <topic> [-partition <partition> -offset <offset>] [-dry-run] [-max-rows N] "+connUsage+"\n\n"+
-		"-dry-run previews a bulk replay without publishing, committing or joining anything. It accepts only the bare -dry-run or -dry-run=true, once, and rejects -partition and -offset with it. -max-rows N bounds the rows the preview prints (positive, -dry-run only). It prints the per-partition ranges and the records the replay would publish; a completed scan with no anomaly exits 0, anything else is incomplete and exits 1, and a usage error exits 2.", stderr)
+	fs := initFlagSet("dlq replay", "offsetkeeper dlq replay -brokers <brokers> -topic <topic> [-partition <partition> -offset <offset>] [-limit N] [-rate N] [-dry-run] [-max-rows N] "+connUsage+"\n\n"+
+		"-dry-run previews a bulk replay without publishing, committing or joining anything. It accepts only the bare -dry-run or -dry-run=true, once, and rejects -partition and -offset with it. -max-rows N bounds the rows the preview prints (positive, -dry-run only). It prints the per-partition ranges and the records the replay would publish; a completed scan with no anomaly exits 0, anything else is incomplete and exits 1, and a usage error exits 2.\n"+
+		"-limit N stops a bulk replay after N records; the next replay resumes at the following record. -rate N spaces the record publishes to at most N per second, the first at once. Both are bulk only: they refuse -partition, -offset and -dry-run, and zero, negative, repeated or non-integer values exit 2 before connecting.", stderr)
 	brokers := fs.String("brokers", "", "comma-separated Kafka broker addresses (required)")
 	topic := fs.String("topic", "", "DLQ topic name (required)")
 	conn := addConnFlags(fs)
 	partition := fs.Int("partition", -1, "partition of the DLQ record to replay (must be given with -offset)")
 	offset := fs.Int64("offset", -1, "offset of the DLQ record to replay (must be given with -partition)")
-	maxRows := &maxRowsFlag{value: previewRowCap}
+	limit := &intFlag{}
+	fs.Var(limit, "limit", "records the bulk replay stops after; the next replay resumes at the following record (positive; bulk only)")
+	rate := &intFlag{}
+	fs.Var(rate, "rate", "the bulk replay's record publishes per second at most, the first at once (positive; bulk only)")
+	maxRows := &intFlag{value: previewRowCap}
 	fs.Var(maxRows, "max-rows", "rows -dry-run prints at most (positive; -dry-run only)")
 	var dry dryRun
 	fs.Var(&dry, "dry-run", "preview a bulk replay, read-only: accepts only -dry-run or -dry-run=true, once; bulk only")
@@ -338,19 +337,29 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if dry.seen {
 		parsed = 1
 	}
-	if dryRunSpellings(args) > parsed {
+	if flagSpellings(args, "dry-run") > parsed {
 		fmt.Fprintln(stderr, errSwallowedDryRun)
 		return 2
 	}
 	// The same swallowing hole as -dry-run: -topic -max-rows=1 -topic dlq takes
 	// the cap as a string value and would run a live replay. A repeated genuine
 	// -max-rows parses once per spelling, so only a surplus was swallowed.
-	if n := maxRowsSpellings(args); n > maxRows.seen {
+	if n := flagSpellings(args, "max-rows"); n > maxRows.seen {
 		fmt.Fprintln(stderr, errSwallowedMaxRows)
 		return 2
 	}
+	// -limit and -rate have the same hole: -topic -limit=10 -topic dlq would
+	// run an unpaced replay of the second topic.
+	if n := flagSpellings(args, "limit"); n > limit.seen {
+		fmt.Fprintln(stderr, errSwallowedLimit)
+		return 2
+	}
+	if n := flagSpellings(args, "rate"); n > rate.seen {
+		fmt.Fprintln(stderr, errSwallowedRate)
+		return 2
+	}
 
-	var partitionSet, offsetSet, maxRowsSet bool
+	var partitionSet, offsetSet, maxRowsSet, limitSet, rateSet bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "partition":
@@ -359,6 +368,10 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			offsetSet = true
 		case "max-rows":
 			maxRowsSet = true
+		case "limit":
+			limitSet = true
+		case "rate":
+			rateSet = true
 		}
 	})
 	// -max-rows bounds the preview only: without -dry-run, or with a cap that
@@ -394,6 +407,33 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		fs.Usage()
 		return 2
 	}
+	// -limit and -rate pace the bulk replay only, once each, with a positive
+	// count: a usage error, refused before connecting.
+	if (limitSet || rateSet) && (partitionSet || offsetSet || dry.seen) {
+		fmt.Fprintln(stderr, "error: -limit and -rate pace bulk replay only: drop -partition, -offset and -dry-run")
+		fs.Usage()
+		return 2
+	}
+	if limit.seen > 1 {
+		fmt.Fprintln(stderr, "error: -limit may be given at most once")
+		fs.Usage()
+		return 2
+	}
+	if rate.seen > 1 {
+		fmt.Fprintln(stderr, "error: -rate may be given at most once")
+		fs.Usage()
+		return 2
+	}
+	if limitSet && limit.value <= 0 {
+		fmt.Fprintln(stderr, "error: -limit must be positive")
+		fs.Usage()
+		return 2
+	}
+	if rateSet && rate.value <= 0 {
+		fmt.Fprintln(stderr, "error: -rate must be positive")
+		fs.Usage()
+		return 2
+	}
 
 	connOpts, secret, err := conn.options(fs, stderr)
 	stderr = redact(stderr, secret)
@@ -425,14 +465,22 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		if err := dlq.ReplayOne(ctx, cl, *topic, int32(*partition), *offset); err != nil {
 			return fail(stderr, err, withSASL)
 		}
-		return printReplayed(stdout, stderr, 1)
+		return printReplayed(stdout, stderr, 1, 0)
 	}
 
-	n, err := dlq.ReplayAll(ctx, cl, *topic)
+	n, err := dlq.ReplayAllOpts(ctx, cl, *topic, dlq.ReplayOpts{Limit: limit.value, Rate: rate.value})
 	if err != nil {
+		if limitSet || rateSet {
+			// A bounded or paced run can be long and is often
+			// cancelled: say how far it got. The count leads the
+			// line because under SASL ownText keeps only the text up
+			// to the broker's error. Without the flags the output
+			// is unchanged.
+			err = fmt.Errorf("replayed %d record(s), then: %w", n, err)
+		}
 		return fail(stderr, err, withSASL)
 	}
-	return printReplayed(stdout, stderr, n)
+	return printReplayed(stdout, stderr, n, limit.value)
 }
 
 // errPreviewCap stops the scan when the row cap is reached; the result is
@@ -670,8 +718,15 @@ func fail(stderr io.Writer, err error, withSASL bool) int {
 	return 1
 }
 
-func printReplayed(stdout, stderr io.Writer, n int) int {
-	if _, err := fmt.Fprintf(stdout, "replayed %d record(s)\n", n); err != nil {
+// printReplayed prints the replay summary. A limit above 0 that the count
+// reached adds the note that the replay stopped at the limit, not at the end
+// of the queue: more records may remain.
+func printReplayed(stdout, stderr io.Writer, n, limit int) int {
+	msg := fmt.Sprintf("replayed %d record(s)", n)
+	if limit > 0 && n >= limit {
+		msg += fmt.Sprintf("; stopped at -limit %d, more records may remain", limit)
+	}
+	if _, err := fmt.Fprintln(stdout, msg); err != nil {
 		fmt.Fprintf(stderr, "offsetkeeper: %v\n", err)
 		return 1
 	}
