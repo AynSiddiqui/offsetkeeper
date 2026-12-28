@@ -75,7 +75,7 @@ const (
 	// kgo.ServerSideBalancer, any of kgo.OnPartitionsAssigned,
 	// kgo.OnPartitionsRevoked and kgo.OnPartitionsLost, or options replayed from
 	// another Run's client. Records are then handled and committed one poll
-	// batch at a time, and Run logs why once at Info. A
+	// batch at a time, and Run logs why once, at Info, or at Warn when it ignores a setting. A
 	// custom balancer is trusted to report whether it is cooperative.
 	// kgo.ServerSideBalancer keeps the batch path even on a broker without
 	// KIP-848. A classic member of a group that other members moved to KIP-848
