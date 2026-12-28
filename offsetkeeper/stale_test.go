@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -52,6 +53,19 @@ func TestStaleCheckpointRedeliversAtStart(t *testing.T) {
 	}
 }
 
+// ending runs Run and lets the caller wait for it to end by itself: a cancel
+// could beat the failing handler's return and leave Run with no error.
+func ending(t *testing.T, cfg Config) (wait, stop func() error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg) }()
+	wait = sync.OnceValue(func() error { return <-done })
+	stop = func() error { cancel(); return wait() }
+	t.Cleanup(func() { _ = stop() })
+	return wait, stop
+}
+
 // staleRedelivers runs the scenario for one mode's config: Run one settles
 // record 0 and commits 1; retention removes records 1 and 2 while Run is down;
 // Run two resets to the end, receives record 5 and fails its handler; Run
@@ -87,14 +101,10 @@ func staleRedelivers(t *testing.T, set func(*Config), extra ...kgo.Opt) {
 	bad := newSkipHandler(-1)
 	cfg.MaxAttempts = 1
 	cfg.Handler = func(ctx context.Context, r *kgo.Record) error { _ = bad.handle(ctx, r); return errDown }
-	// Run two ends by itself on the handler error; a cancel could race it.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- Run(ctx, cfg) }()
+	wait, _ := ending(t, cfg)
 	eventually(t, "the fetch after the reset", fetch.atLeast(5))
 	testenv.Produce(t, brokers, records(topic, 1)...) // 5: received, and fails
-	if err := <-done; !errors.Is(err, errDown) {
+	if err := wait(); !errors.Is(err, errDown) {
 		t.Fatalf("Run two: %v, want the handler error", err)
 	}
 	if got := committedAt(t, brokers, group, topic, 0); got != 5 {
@@ -201,7 +211,7 @@ func staleGapOutage(t *testing.T, hold string, set func(*Config)) {
 		}
 		return errDown
 	}
-	stop := run(t, cfg)
+	wait, stop := ending(t, cfg)
 	eventually(t, "the first fetch", fetch.atLeast(0))
 	produceAcks1(t, brokers, topic, 1) // 0, held by the outage
 	<-started
@@ -214,7 +224,7 @@ func staleGapOutage(t *testing.T, hold string, set func(*Config)) {
 	eventually(t, "a record past the gap", func() bool { return h.saw(3) || h.saw(4) })
 	eventually(t, "the record from before the gap to commit", func() bool { return committedAt(t, brokers, group, topic, 0) >= 1 })
 	if hold == "unavailable" {
-		if err := stop(); !errors.Is(err, errDown) {
+		if err := wait(); !errors.Is(err, errDown) {
 			t.Fatalf("Run = %v, want the handler error of the record past the gap", err)
 		}
 	} else {
@@ -392,11 +402,11 @@ func staleOtherReset(t *testing.T, reset func() kgo.Offset, pin []int64, set fun
 	cfg = mk()
 	cfg.MaxAttempts = 1
 	cfg.Handler = func(ctx context.Context, r *kgo.Record) error { _ = bad.handle(ctx, r); return errDown }
-	stop = run(t, cfg)
+	wait, _ := ending(t, cfg)
 	eventually(t, "the fetch after the reset", fetch.atLeast(3))
 	testenv.Produce(t, brokers, records(topic, 1)...) // 5: the reset may have resolved to the end
 	eventually(t, "a record received and failed", func() bool { return len(bad.offsets()) > 0 })
-	if err := stop(); !errors.Is(err, errDown) {
+	if err := wait(); !errors.Is(err, errDown) {
 		t.Fatalf("Run two: %v, want the handler error", err)
 	}
 	pinned := committedAt(t, brokers, group, topic, 0)
@@ -492,9 +502,9 @@ func staleSafeReset(t *testing.T, reset func() kgo.Offset, set func(*Config)) {
 		_ = bad.handle(ctx, r)
 		return errDown
 	}
-	stop = run(t, cfg)
+	wait, _ := ending(t, cfg)
 	eventually(t, "a record received and failed", func() bool { return len(bad.offsets()) > 0 })
-	if err := stop(); !errors.Is(err, errDown) {
+	if err := wait(); !errors.Is(err, errDown) {
 		t.Fatalf("Run two: %v, want the handler error", err)
 	}
 	if got := atHandler.Load(); got != 0 {
