@@ -56,6 +56,13 @@ type part struct {
 	// most one per 10s while a dead letter is held. w.mu guards it.
 	holdLast time.Time
 
+	// probeLast and probeSuppressed rate-limit the held-try outage Warn like
+	// holdLast limits the dead-letter one: at most one per 10s per ownership,
+	// counting the tries suppressed between two lines. The two are kept apart:
+	// neither silences the other. w.mu guards them.
+	probeLast       time.Time
+	probeSuppressed int
+
 	topicID [16]byte // its records' topic id, zero while it commits by name
 
 	// pin is set while the group has no checkpoint for the partition and none of
@@ -98,6 +105,20 @@ func (p *part) holdLogAt(now time.Time) bool {
 		return true
 	}
 	return false
+}
+
+// probeLogAt reports whether p's held-try outage Warn may go now, and how many
+// held tries to count as suppressed with it: at most one per 10s, like
+// holdLogAt for the dead letter but kept apart from it. w.mu is held.
+func (p *part) probeLogAt(now time.Time) (bool, int) {
+	if p.probeLast.IsZero() || now.Sub(p.probeLast) >= 10*time.Second {
+		p.probeLast = now
+		n := p.probeSuppressed
+		p.probeSuppressed = 0
+		return true, n
+	}
+	p.probeSuppressed++
+	return false, 0
 }
 
 // startStream readies the streaming state. It must come before the client is

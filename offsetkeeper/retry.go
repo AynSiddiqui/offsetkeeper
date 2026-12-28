@@ -3,6 +3,7 @@ package offsetkeeper
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"time"
 )
 
@@ -34,10 +35,18 @@ func (e *unavailableError) Unwrap() error { return e.err }
 // errors.Is/As still see the wrapped error. Unavailable(nil) returns nil. It
 // wins over [Permanent] when an error carries both, a dead letter being harder
 // to undo than a hold. Where the consumer streams, an Unavailable error holds:
-// the record is repeated with doubling backoff (cap 30s) until it works, returns
+// the record is repeated with doubling backoff (cap 30s), each held wait a
+// random duration in [d/2, d] so held keys do not probe a down service in
+// lockstep, until it works, returns
 // an ordinary error, the run is cancelled, or its partition's era ends, and the
 // held tries do not count in MaxAttempts; their backoff count is for the current
-// in-memory hold. An ordinary error uses the remaining MaxAttempts budget and can
+// in-memory hold. A resumed held try takes one of max(1, MaxConcurrency/4)
+// probe tokens before its handler slot, so held keys leave about three
+// quarters of the slots to healthy ones from four slots up (two thirds at
+// three, half at two, none at one) — though a recovered key can wait behind
+// the slow probes of others — and its "handler reports an outage" line goes at
+// most once per 10s per partition ownership, naming how many tries it
+// suppressed. An ordinary error uses the remaining MaxAttempts budget and can
 // dead-letter the record, so three unwrapped timeouts spread over hours of outage
 // can dead-letter a good record even with holds between them. The hold lives in
 // memory: a hold longer than the topic's retention
@@ -116,6 +125,14 @@ func retryNotify(ctx context.Context, maxAttempts int, base time.Duration, ended
 			}
 			held++
 			d, cut = backoffDelay(base, held), ended
+			// A held wait spreads the probes of many held keys out: a random
+			// duration in [d/2, d], so they do not retry in lockstep against a
+			// down service. The announced Backoff is this backoff wait, with the
+			// probe-token and slot waits coming on top; a counted retry keeps the
+			// exact backoffDelay.
+			if half := d / 2; half > 0 {
+				d = half + time.Duration(rand.Int64N(int64(half)+1))
+			}
 		}
 		if onFail != nil {
 			onFail(attempt, err, d)

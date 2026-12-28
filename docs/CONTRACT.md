@@ -60,7 +60,8 @@ cluster, Apache Kafka and Redpanda.
    wrapped in `Unavailable` marks an outage of something the handler needs, not
    a fault of the record, and wins over `Permanent` when an error carries both.
    Where the consumer streams, the record is repeated with doubling backoff
-   (cap 30s) until it works, returns an ordinary error, the run is cancelled or
+   (cap 30s), each held wait a random duration in [d/2, d] so held keys do not
+   probe in lockstep, until it works, returns an ordinary error, the run is cancelled or
    the partition's era ends: the held tries are not counted in `MaxAttempts` and
    the record is never dead-lettered for them. An ordinary error uses the
    remaining retry budget and can dead-letter it. On the batch paths an `Unavailable` error counts as
@@ -270,7 +271,18 @@ cluster, Apache Kafka and Redpanda.
     Where the consumer streams, a retrying record
     also holds its lane, so its own partition waits for the retry while other
     partitions go on. A held record gives up its slot wait when its era ends,
-    with or without a semaphore. `Run` logs one `Warn`
+    with or without a semaphore. A resumed held try takes one of
+    max(1, `MaxConcurrency`/4) probe tokens before its handler slot, so held
+    keys with slow probes leave about three quarters of the slots to healthy
+    keys from four slots up (two thirds at three, half at two, none at one);
+    first tries take no token and can still fill every slot. The cap covers
+    live eras only: a probe frees its token when its era ends even though its
+    handler slot stays held, so an abandoned handler that ignores the cancel
+    can overlap a new probe. The token wait ends with the era too, and with no
+    cap there is no token bound. A recovered key can wait behind the slow
+    probes of others, up to about (held keys ahead / tokens) × one probe:
+    100 held keys with 10s timeouts and one token is about 17 minutes.
+    `Run` logs one `Warn`
     when a poll spans more partitions than `MaxConcurrency`.
     Proof: `TestMaxConcurrencyBound`, `TestDLQHoldsNoSlotAndWaitsForAck`,
     `TestBackoffDoesNotHoldSlot`, `TestSlotNotHeldWhileLogging`,
@@ -278,7 +290,15 @@ cluster, Apache Kafka and Redpanda.
     `TestMaxConcurrencyWarn`, `TestNoSlotAfterCancel`,
     `TestStreamRetryBlocksOwnPartitionOnly`,
     `TestHeldRecordEndsWithItsEra`, `TestHeldTryWithoutSlotEndsWithEra`
-    (internal). Where the consumer streams, an abandoned handler keeps its slot until
+    (internal); the probe tokens (internal): `TestHeldProbeCap`,
+    `TestHeldProbesDoNotStarveHealthyKeys`, `TestHeldProbeMaxConcurrencyOne`,
+    `TestHeldProbeWaitEndsOnRevoke`, `TestHeldProbeWaitEndsOnShutdown`,
+    `TestAbandonedHeldProbeFreesToken`, `TestHeldProbeTokenFreedOnSlotWaitEnd`,
+    `TestHeldProbeTokenFreedBeforeOutageLog`,
+    `TestHeldProbeTokenFreedBeforeErrorInspection`,
+    `TestHeldProbeTokenWaitReadsUnavailable`,
+    `TestHeldProbeWaitEndsWithStubbornHolder`.
+    Where the consumer streams, an abandoned handler keeps its slot until
     it returns. Proof: `TestAbandonedHandlerKeepsSlot`,
     `TestStreamingMaxConcurrencyWarn` (internal).
 11. **Failure isolation.** With `ByKey`, a key that is retrying, held against
@@ -288,12 +308,22 @@ cluster, Apache Kafka and Redpanda.
     its window has room and its byte bound has not paused the fetch (guarantee 15) and a handler slot is free (guarantee 10):
     a stalled key holds its window entries and, with a window or `MaxConcurrency`
     of one, can keep another key from starting. With `ByKey` each held key probes
-    on its own, and a handler whose outage timeout is slow uses up
-    `MaxConcurrency` slots, so handlers need short timeouts; a record wrongly
+    behind its share of max(1, `MaxConcurrency`/4) probe tokens, and its waits
+    are randomized in [d/2, d] of the doubling, so many held keys neither take
+    every slot nor probe in lockstep — first tries take no token, and at
+    `MaxConcurrency` 1 the cap gains nothing; a handler whose outage timeout is
+    slow still holds its slot while probing, so handlers need short timeouts,
+    and a recovered key can wait behind the slow probes of others, up to about
+    (held keys ahead / tokens) × one probe. The held-try
+    "handler reports an outage" line goes at most once per 10s per partition
+    ownership, counting the tries it suppressed; a record wrongly
     marked unavailable blocks its lane until someone sees `RetryEvent.Unavailable`
     or the lag.
     Proof: `TestFailingKeyIsolated`, `TestKeyedDLQConfirmedBeforeCommit`,
-    `TestUnavailableHolds`.
+    `TestUnavailableHolds`, and the bounded, jittered probes (internal):
+    `TestHeldProbeCap`, `TestHeldOutageLogRate`, `TestProbeLogRate`,
+    `TestHeldWaitJitter`, `TestHeldWaitVariesAcrossRuns`,
+    `TestProbeLogBesideDeadLetterHold`.
 12. **Prefix commit.** The commit is offset plus one of the last
     record of the contiguous settled prefix of the records received, per
     partition, with either ordering; offset gaps (compaction, transaction
@@ -462,7 +492,8 @@ is guarantee 21.
     cancels handler contexts shortly before that bound, abandons what is left,
     and commits the settled prefix if the member is unchanged. A record already
     started keeps its retries until the cancel. A record held against an outage
-    ends at once with the era instead, in its backoff wait or its slot wait,
+    ends at once with the era instead, in its backoff wait, its probe-token wait
+    or its slot wait,
     with or without a semaphore: it is not counted, retried or dead-lettered, and
     a resumed held try runs on a context cancelled with the era, so a
     cooperative handler stops too. A held try that succeeds during the revoke can still settle while the era accepts results; the final commit includes it only if it is in the contiguous settled prefix. A dead letter held by `Config.HoldDLQ` ends with the era too: an ack already there still settles it, otherwise the record stays unsettled and a late ack of its produce commits nothing for the era that ended. Proof (kfake only): `TestDLQHoldRevokeWhileHeld`, `TestDLQHoldRevokeInFlight`.
