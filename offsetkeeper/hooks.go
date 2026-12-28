@@ -110,7 +110,7 @@ type RetryEvent struct {
 	Offset    int64
 	Attempt   int           // the attempt that failed, from 1
 	Err       error         // its error
-	Backoff   time.Duration // the wait before the next attempt
+	Backoff   time.Duration // the backoff before the next attempt, which then queues for a handler slot (a held try for a probe token first) and that can add much more: the exact doubling for a counted retry, and for a held try a random duration in [d/2, d] of it
 	// Unavailable reports that the handler marked the error with [Unavailable].
 	// Where the consumer streams, the try is not counted and Attempt repeats.
 	Unavailable bool

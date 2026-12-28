@@ -207,7 +207,17 @@ type Config struct {
 	Ordering Ordering
 	// MaxConcurrency bounds how many Handler calls run at once in the whole Run
 	// (only the Handler call holds a slot, not a retry backoff, the
-	// failure log or a DLQ produce). With ByKey, 0 means 64. With
+	// failure log or a DLQ produce). A resumed held try ([Unavailable]) takes
+	// one of max(1, MaxConcurrency/4) probe tokens before its slot, so held
+	// keys with slow probes leave about three quarters of the slots to healthy
+	// keys from four slots up (two thirds at three, half at two, none at one);
+	// first tries take no token and can still fill every slot. The cap covers
+	// live eras only: a probe frees its token when its era ends even though
+	// its handler slot stays held, so an abandoned handler that ignores the
+	// cancel can overlap a new probe. A recovered key can wait behind the slow
+	// probes of others, up to about (held keys ahead / tokens) × one probe:
+	// 100 held keys with 10s timeouts and one token is about 17 minutes. With
+	// ByKey, 0 means 64. With
 	// ByPartition it bounds a streaming Run (see PartitionWindow), and the
 	// batch fallback of such a Run when your ClientOpts make it ineligible for
 	// streaming: 0 means no cap, and a ByPartition Run without a window rejects
@@ -340,10 +350,15 @@ func (c Config) withDefaults() (Config, error) {
 
 // worker is the state shared by the per-partition goroutines of one Run.
 type worker struct {
-	cfg    Config
-	cl     *kgo.Client
-	sem    chan struct{} // MaxConcurrency handler slots; nil means no bound (the ByPartition batch path, which has none, and raw test workers)
-	closed atomic.Bool   // set when Run is returning: no hook starts after it
+	cfg Config
+	cl  *kgo.Client
+	sem chan struct{} // MaxConcurrency handler slots; nil means no bound (the ByPartition batch path, which has none, and raw test workers)
+	// probes are the held-try probe tokens, max(1, MaxConcurrency/4) of them:
+	// a resumed held try takes one before its handler slot, so held keys with
+	// slow probes leave most slots to healthy keys from three slots up (half
+	// at two, none at one). nil with a nil sem: no cap, no probe bound.
+	probes chan struct{}
+	closed atomic.Bool // set when Run is returning: no hook starts after it
 	// proven is set once this Run has confirmed a commit, so its broker
 	// addresses, TLS and SASL worked: a connection error since then is a broker
 	// that died, not a misconfiguration (commit.go, transient).
@@ -439,6 +454,11 @@ func newWorker(cfg Config, cl *kgo.Client) *worker {
 	// leave sem nil for no bound.
 	if cfg.Ordering == ByKey || cfg.MaxConcurrency != 0 {
 		w.sem = make(chan struct{}, cfg.MaxConcurrency)
+		// Held tries probe behind their own, smaller cap, so a partition full
+		// of held keys leaves about three quarters of the slots to healthy
+		// ones from four slots up (two thirds at three, half at two, none at
+		// one). max(1, ...) keeps one probe going even below four slots.
+		w.probes = make(chan struct{}, max(1, cfg.MaxConcurrency/4))
 	}
 	return w
 }
@@ -1094,11 +1114,11 @@ func (w *worker) acquire(ctx context.Context) error {
 	return w.acquireUnless(ctx, nil)
 }
 
-// acquireUnless is acquire that also gives up, with errEraEnded, once ended is
-// closed. A nil ended never is. Without a semaphore the era and the ctx are
-// the only gates a start has, so it judges both itself.
-func (w *worker) acquireUnless(ctx context.Context, ended <-chan struct{}) error {
-	if w.sem == nil {
+// take takes one of the slots — a handler slot or a probe token — or returns
+// ctx.Err() if ctx ends first, or errEraEnded once ended is closed. A nil slots
+// or a nil ended never is a gate.
+func take(ctx context.Context, slots chan struct{}, ended <-chan struct{}) error {
+	if slots == nil {
 		err := ctx.Err()
 		if err == nil && isClosed(ended) {
 			err = errEraEnded
@@ -1106,7 +1126,7 @@ func (w *worker) acquireUnless(ctx context.Context, ended <-chan struct{}) error
 		return err
 	}
 	select {
-	case w.sem <- struct{}{}:
+	case slots <- struct{}{}:
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-ended:
@@ -1119,14 +1139,36 @@ func (w *worker) acquireUnless(ctx context.Context, ended <-chan struct{}) error
 		err = errEraEnded
 	}
 	if err != nil {
-		<-w.sem
+		<-slots
 	}
 	return err
+}
+
+// acquireUnless is acquire that also gives up, with errEraEnded, once ended is
+// closed. A nil ended never is.
+func (w *worker) acquireUnless(ctx context.Context, ended <-chan struct{}) error {
+	return take(ctx, w.sem, ended)
 }
 
 func (w *worker) release() {
 	if w.sem != nil {
 		<-w.sem
+	}
+}
+
+// acquireProbe takes one of the probe tokens bounding how many held tries of
+// one Run probe at once, before the handler slot: the wait ends with the era,
+// like the slot's. Only a resumed held try takes one; a nil probes is no
+// bound.
+func (w *worker) acquireProbe(ctx context.Context, ended <-chan struct{}) error {
+	return take(ctx, w.probes, ended)
+}
+
+// releaseProbe frees the token its holder took, on every exit of the try —
+// return, panic or runtime.Goexit — like the handler slot's release.
+func (w *worker) releaseProbe() {
+	if w.probes != nil {
+		<-w.probes
 	}
 }
 
@@ -1154,14 +1196,28 @@ func (w *worker) settle(ctx context.Context, it *item) (bool, error) {
 func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok bool, err error) {
 	r := it.rec
 	attempts, err = retryNotify(ctx, w.cfg.MaxAttempts, w.cfg.Backoff, it.ended, func(ctx context.Context) error {
-		// Every attempt starts as handling, before the slot wait: a resumed try
-		// never reads as its previous phase (backoff, unavailable, dead-letter).
-		if it.phase != nil {
-			atomic.StoreUint32(it.phase, phaseHandling)
-		}
 		ended := it.ended
 		if !it.started.IsZero() && !isUnavailable(it.lastErr) {
 			ended = nil // a record already started keeps its retries while its era drains; a held one does not
+		}
+		// A resumed held try probes behind a token of its own, taken before
+		// its handler slot, so many held keys with slow probes cannot take
+		// every slot and starve the healthy ones. The token frees on every
+		// exit of the try, like the slot's.
+		resumed := ended != nil && !it.started.IsZero()
+		free := func() {}
+		if resumed {
+			if err := w.acquireProbe(ctx, ended); err != nil {
+				return err
+			}
+			free = sync.OnceFunc(w.releaseProbe)
+			defer free()
+		}
+		// Every attempt reads handling from here, before the slot wait. Set once
+		// any probe token is held, so a held try waiting for one still reads
+		// unavailable.
+		if it.phase != nil {
+			atomic.StoreUint32(it.phase, phaseHandling)
 		}
 		if err := w.acquireUnless(ctx, ended); err != nil {
 			return err
@@ -1170,7 +1226,7 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 		// cooperative handler stops with the partition instead of outlasting a
 		// revoke. First calls and counted retries keep the era's context.
 		hctx := ctx
-		if ended != nil && !it.started.IsZero() {
+		if resumed {
 			var cancel context.CancelFunc
 			hctx, cancel = context.WithCancel(ctx)
 			// ended is a channel, not a context: a watcher of its own, owned by
@@ -1181,6 +1237,7 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 				select {
 				case <-it.ended:
 					cancel()
+					free()
 				case <-bridge:
 				}
 			}()
@@ -1189,6 +1246,7 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 		// handle frees the slot on return, so the logs below run without one: a
 		// slow log sink must not hold up other keys.
 		err := w.handle(hctx, it)
+		free()
 		if err != nil {
 			// A resumed held try whose era ended returns whatever the tear-down
 			// left it, cancel or not: not a verdict on the record. Keep its hold
@@ -1204,10 +1262,26 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 			}
 			if !eraEnded && ctx.Err() == nil {
 				msg := "offsetkeeper: handler failed"
+				attrs := []any{"topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "err", err}
+				log := true
 				if isUnavailable(err) {
 					msg = "offsetkeeper: handler reports an outage"
+					// A held try's outage line: at most one per 10s per partition
+					// ownership, counting the tries it suppressed. A first try's
+					// line and every counted retry's line stay as they were.
+					if resumed && it.part != nil {
+						w.mu.Lock()
+						due, suppressed := it.part.probeLogAt(time.Now())
+						w.mu.Unlock()
+						log = due
+						if due && suppressed > 0 {
+							attrs = append(attrs, "suppressed", suppressed)
+						}
+					}
 				}
-				w.cfg.Logger.Warn(msg, "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "err", err)
+				if log {
+					w.cfg.Logger.Warn(msg, attrs...)
+				}
 			}
 		}
 		return err
@@ -1230,7 +1304,8 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 	}
 	// By identity, never errors.Is: the error may be a handler's own, whose Is
 	// method is caller code and must not impersonate this sentinel. Only
-	// acquireUnless returns it, and retryNotify hands it on unwrapped.
+	// acquireUnless and acquireProbe return it, and retryNotify hands it on
+	// unwrapped.
 	if err == errEraEnded {
 		return 0, false, false, nil
 	}
