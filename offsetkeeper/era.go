@@ -69,6 +69,9 @@ type part struct {
 	// this era is confirmed: commits then carry the first offset received, and no
 	// lane starts until the broker confirms that commit.
 	pin bool
+	// gap is the first offset received after the log start passed everything the
+	// era had received; 0 for none.
+	gap int64
 
 	ready  bool // no older era of the partition still runs: lanes may start
 	dead   bool // torn down: nothing more starts
@@ -205,7 +208,8 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	}
 	now := time.Now()
 	byPart := byPartition(fetches)
-	unpinned := w.unpinned(byPart) // before the lock: it reads the client
+	starts := logStarts(fetches)
+	unpinned := w.unpinned(byPart, starts) // before the lock: it reads the client
 	var changed []topicPart
 	defer func() { // after the unlock below
 		if w.sem != nil && len(byPart) > w.cfg.MaxConcurrency && !w.warned {
@@ -244,6 +248,13 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 		}
 		if p.prev == 0 && unpinned[tp] { // the era's first records
 			p.pin = true
+			w.wake()
+		}
+		if w.pinsStale && p.prev > 0 && p.prev < starts[tp] {
+			// The log start passed all this era received, so no checkpoint its
+			// settled records can reach is in range: see claimsOf.
+			p.gap = recs[0].Offset
+			p.pin = p.pin || len(p.window) == 0
 			w.wake()
 		}
 		for _, r := range recs {

@@ -28,15 +28,32 @@ cluster, Apache Kafka and Redpanda.
    Until then — nothing received yet, or the partition lost, revoked or stopped
    before the confirmation, its final commit refused, `Run` cancelled, or a
    crash — a latest-offset policy can still skip, with no error (Not promised).
-   With a checkpoint (0 included), with an `AdjustFetchOffsetsFn`, or on the
-   default policy, no pin is sent. Retention can still skip records, with no
-   error (Not promised).
+   A checkpoint below the log start counts as none under every reset that can
+   skip — every `ConsumeResetOffset` but `AtStart` and `RewindOffset`, which
+   resume at or before the last record consumed and cannot skip: Run pins the
+   first record it receives, before any handler runs, as it does for a
+   partition with no checkpoint. A checkpoint can also go stale while `Run` is
+   live: when retention moves the log start past records the era received, the
+   era remembers the first offset received after the gap, and once everything
+   received before the gap has settled, the commit carries that offset instead
+   of one past the last settled record — nothing received lies between the two,
+   so no unhandled record is passed, and the restart redelivers from it;
+   `CommitEvent.Offset` is then that offset, not one past the last settled
+   record. A stop while a record received before the gap is still unsettled
+   cannot commit past it, and can still skip it and the records after it (Not
+   promised). The surviving records below a reset are still skipped. With a
+   checkpoint at or above the log start, with an `AdjustFetchOffsetsFn`, or on
+   the default policy, no pin is sent. Retention can still skip records, with
+   no error (Not promised).
    Proof: `TestCrashBeforeCommitRedelivers`, `TestKafkaKeyIsNotMessageID`,
    `TestHoldRestartPolicy`, `TestHoldRestartBelowLogStart` (kfake only),
-   `TestPinGatesDispatch`, `TestPinRefusedIsRetried`, `TestPinIsolation`,
-   `TestPinRevokeCarriesPin`, `TestPinPendingShutdown`, `TestPinPendingRevoke`,
-   `TestPinNotSent`, `TestPinStartPolicy`, `TestPinBatch`, `TestPinBatchRefused`
-   (kfake only).
+   `TestStaleCheckpointRedelivers`, `TestStaleCheckpointRedeliversAtStart`,
+   `TestStaleCheckpointMidRunGap`, `TestStaleCheckpointGapInFlight`, `TestStaleCheckpointGapUnsettled`,
+   `TestStaleCheckpointOtherResets`, `TestStaleCheckpointSafeResets`
+   (kfake only), `TestPinGatesDispatch`, `TestPinRefusedIsRetried`,
+   `TestPinIsolation`, `TestPinRevokeCarriesPin`, `TestPinPendingShutdown`,
+   `TestPinPendingRevoke`, `TestPinNotSent`, `TestPinStartPolicy`,
+   `TestPinBatch`, `TestPinBatchRefused` (kfake only).
 2. **Order within a partition.** With `Ordering: ByPartition` (the default),
    records of one partition are handled one at a
    time in offset order; the next starts only after the previous is settled,
@@ -119,7 +136,8 @@ cluster, Apache Kafka and Redpanda.
    partition is committed first, not only the failing one's. A commit error makes
    `Run` return it. Handlers cannot change the committed offset by modifying
    their record. Under a latest-offset start policy the pin (guarantee 1) is the
-   one commit that is not a settled prefix: on the batch paths it is committed
+   one commit that is not a settled prefix, apart from the commit that crosses a
+   gap retention left (guarantee 1): on the batch paths it is committed
    before the batch's handlers, and a pin that fails stops `Run` before any
    handler of that poll. A `kgo.PreCommitFnContext` function on `Run`'s ctx runs
    on every batch-path commit (the pin, after a batch, on an error exit and on
@@ -413,7 +431,8 @@ cluster, Apache Kafka and Redpanda.
     Proof: `TestKeyCommitContiguousPrefix`, `TestCrashRedeliversBeyondPrefix`,
     `TestPrefixSkipsOffsetGaps` (internal). Where the consumer streams, the records
     received are those of the current ownership of the partition. The pin is the
-    one commit that is not a settled prefix: under a latest-offset start policy,
+    one commit that is not a settled prefix, apart from the commit that crosses a
+    gap retention left (guarantee 1): under a latest-offset start policy,
     the offset of the first record received for a partition with no checkpoint is
     committed before any handler runs, settling no record (guarantee 1). Proof:
     `TestPinGatesDispatch`, `TestPinBatch` (kfake only).
@@ -910,16 +929,20 @@ is guarantee 21.
   unsettled record (the default does: franz-go starts a group with no
   checkpoint at the beginning of the log). A hold lives in memory: a clean stop
   leaves the held record uncommitted, and can leave the partition with no
-  checkpoint at all. Under a latest-offset start policy (`kgo.ConsumeStartOffset`
-  or `ConsumeResetOffset` with `AtEnd`) Run closes that case itself: it pins the
-  first offset it receives for a partition with no checkpoint before handling
-  anything, and a restart redelivers from it (guarantee 1). But only records at
-  or after a *confirmed* pin are protected, per partition: until then — nothing
-  received yet, or the partition lost, revoked, its final commit refused, or
-  `Run` cancelled before the confirmation, or a crash — a latest-offset policy
-  may still skip, with no error and no dead letter. Retention moving the log
-  start past the checkpoint and deleting unsettled records at or above it also
-  still skips. The resume warning, when there is a checkpoint to
+  checkpoint at all. Under a policy that can skip (`kgo.ConsumeStartOffset`
+  past `AtStart`, or a `ConsumeResetOffset` that can skip: every one but
+  `AtStart` and `RewindOffset`) Run closes that case itself: it pins the first
+  offset it receives — for a partition with no checkpoint, or with one the log
+  start has passed below — before handling anything, and a restart redelivers
+  from it (guarantee 1). But only records at or after a *confirmed* pin are
+  protected, per partition: until then — nothing received yet, or the partition
+  lost, revoked, its final commit refused, or `Run` cancelled before the
+  confirmation, or a crash — a latest-offset policy may still skip, with no
+  error and no dead letter. Retention moving the log start past the checkpoint
+  and deleting unsettled records at or above it also still skips — and a stop
+  while a record received before such a gap is unsettled can still skip it and
+  the records after it (guarantee 1). The resume warning, when there is a
+  checkpoint to
   compare, compares that checkpoint with the log start, not the position the
   client finally resumes from, so it cannot say how many surviving records were
   skipped.
