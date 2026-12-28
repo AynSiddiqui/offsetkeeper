@@ -48,7 +48,7 @@ cluster, Apache Kafka and Redpanda.
    Proof: `TestCrashBeforeCommitRedelivers`, `TestKafkaKeyIsNotMessageID`,
    `TestHoldRestartPolicy`, `TestHoldRestartBelowLogStart` (kfake only),
    `TestStaleCheckpointRedelivers`, `TestStaleCheckpointRedeliversAtStart`,
-   `TestStaleCheckpointMidRunGap`, `TestStaleCheckpointGapInFlight`,
+   `TestStaleCheckpointMidRunGap`, `TestStaleCheckpointGapInFlight`, `TestStaleCheckpointGapUnsettled`,
    `TestStaleCheckpointOtherResets`, `TestStaleCheckpointSafeResets`
    (kfake only), `TestPinGatesDispatch`, `TestPinRefusedIsRetried`,
    `TestPinIsolation`, `TestPinRevokeCarriesPin`, `TestPinPendingShutdown`,

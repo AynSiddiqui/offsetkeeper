@@ -188,7 +188,10 @@ type Config struct {
 	// restart redelivers from it (Not promised). Only records at or after a
 	// confirmed pin are protected, per partition, so until the confirmation a
 	// latest-offset policy can still skip, and retention moving the log start
-	// past the checkpoint can still skip. An AdjustFetchOffsetsFn decides the
+	// past the checkpoint can still skip. A checkpoint the log start has passed
+	// counts as none under every reset but AtStart and RewindOffset, at a
+	// restart or mid-run (docs/CONTRACT.md, guarantee 1). An
+	// AdjustFetchOffsetsFn decides the
 	// start itself and sends no pin. The default policy resumes at or before
 	// the unsettled record and sends no pin.
 	// A [kgo.PreCommitFnContext] function on Run's ctx runs on the batch paths'
@@ -381,7 +384,7 @@ type worker struct {
 	proven    atomic.Bool
 	urgent    chan struct{}              // cap 1: a window just reached half full of settled records, half the byte bound, or a commit pop left that much settled, so commit now
 	pins      bool                       // a start policy that can skip uncommitted records: a start offset past AtStart (AtStart itself, and its NoResetOffset form, do not pin), with no AdjustFetchOffsetsFn deciding the start
-	pinsStale bool                       // a kgo.ConsumeResetOffset at the log end, with no AdjustFetchOffsetsFn: a checkpoint below the log start can skip
+	pinsStale bool                       // a kgo.ConsumeResetOffset other than AtStart or RewindOffset, with no AdjustFetchOffsetsFn: a checkpoint below the log start can skip
 	warned    bool                       // MaxConcurrency Warn logged; set on the batch and streaming paths
 	path      path                       // streaming path, selected while the client is created
 	owner     atomic.Pointer[kgo.Client] // the client path was selected on

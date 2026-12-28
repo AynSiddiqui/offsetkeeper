@@ -336,6 +336,60 @@ func staleGapInFlight(t *testing.T, set func(*Config)) {
 	}
 }
 
+// TestStaleCheckpointGapUnsettled is the other half of the gap commit: while a
+// record received before the gap is unsettled, no commit may carry the gap's
+// far side, or a restart would skip that record (CONTRACT.md, guarantee 1).
+// 0..3 fill the window, 0 and 1 settle, 7 past the gap is received, then 2
+// settles and 3 never does: the checkpoint is 3, not 7.
+func TestStaleCheckpointGapUnsettled(t *testing.T) {
+	for _, m := range staleModes {
+		if m.name == "by-partition-batch" {
+			continue // the batch path settles and commits each poll
+		}
+		t.Run(m.name, func(t *testing.T) {
+			t.Parallel()
+			c, brokers, topic := faults(t, 1)
+			group := testenv.Group(t)
+			var fetch fetchTracker
+			fetch.install(c)
+			var full atomic.Int64
+			cfg := streamConfig(brokers, topic, group, kgo.FetchMaxWait(50*time.Millisecond), kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
+			m.set(&cfg)
+			cfg.PartitionWindow = 4
+			cfg.Hooks.OnWindowFull = func(WindowFullEvent) { full.Add(1) }
+			first, second := make(chan struct{}), make(chan struct{})
+			cfg.Handler = func(ctx context.Context, r *kgo.Record) error {
+				switch {
+				case r.Offset < 2:
+					<-first
+				case r.Offset == 2:
+					<-second
+				default: // 3, and what follows the gap: still handling at the stop
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return nil
+			}
+			stop := run(t, cfg)
+			eventually(t, "the first fetch", fetch.atLeast(0))
+			testenv.Produce(t, brokers, records(topic, 4)...) // 0..3
+			eventually(t, "the window to fill", func() bool { return full.Load() == 1 })
+			testenv.Produce(t, brokers, records(topic, 6)...) // 4..9
+			deleteTo(t, brokers, topic, 7)
+			close(first) // 0 and 1 settle; the fetch resumes past the gap
+			eventually(t, "7..9 to fill the window again", func() bool { return full.Load() == 2 })
+			close(second)
+			eventually(t, "the commit that settles 2", func() bool { return committedAt(t, brokers, group, topic, 0) > 2 })
+			if err := stop(); err != nil {
+				t.Fatalf("Run = %v, want nil: 3 was still handling at the cancel", err)
+			}
+			if got := committedAt(t, brokers, group, topic, 0); got != 3 {
+				t.Errorf("committed %d, want 3: 3 was received before the gap and never settled", got)
+			}
+		})
+	}
+}
+
 // TestStaleCheckpointOtherResets covers the reset policies that can skip a
 // received record besides a plain AtEnd: AtEnd().Relative(-1), a far-future
 // AfterMilli (franz-go clamps it to the log end) and LookbackOffset(0). As for
