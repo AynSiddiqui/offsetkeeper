@@ -137,8 +137,7 @@ type Config struct {
 	// pattern exclude it, since that cannot be checked here.
 	DLQTopic string
 	// HoldDLQ holds a dead letter the DLQ has not acknowledged, where the
-	// consumer streams, instead of stopping Run when the DLQ produce passes its
-	// 30s deadline: the produce stays outstanding, one record at a time, retried
+	// consumer streams, with no 30s produce deadline: the produce stays outstanding, one record at a time, retried
 	// with a fresh record on a transient answer and a capped, cancellable
 	// backoff, while Run goes on. A full kgo buffer blocks the produce's
 	// goroutine, not the hold, and producing resumes when space opens; a caller's
@@ -156,10 +155,13 @@ type Config struct {
 	// nothing. A lost or revoked era's held dead letters can stay in franz-go's
 	// buffer until the DLQ answers and land later as duplicates. Requires
 	// DLQTopic: Run rejects it without one, and when the Run takes a batch path.
-	// false (the default) keeps the 30s deadline and stops Run as before; on the
-	// batch paths the wait for one dead letter is bounded: one timer ends the
-	// wait 10s after the deadline at the latest, whatever ended the produce
-	// first, a shutdown included, with the source offset not committed.
+	// false (the default) keeps the 30s deadline: on the batch paths the wait
+	// for one dead letter is bounded — one timer ends it with an error when
+	// the dead letter is still unanswered 10s after the deadline at the
+	// latest, whatever ended the produce first, a shutdown included, with the
+	// source offset not committed — and where the consumer streams Run waits
+	// until the DLQ answers, franz-go fails the record or the drain abandons
+	// it, one Warn naming a dead letter still unanswered at the deadline.
 	HoldDLQ bool
 	Logger  *slog.Logger // nil means slog.Default()
 	// ClientOpts are extra kgo options (TLS, SASL, tuning). offsetkeeper appends
@@ -194,10 +196,12 @@ type Config struct {
 	// The DLQ produce retries a transient failure with a fresh record within its
 	// 30s deadline, so kgo.RecordRetries and kgo.RecordDeliveryTimeout limit one
 	// produce, not the dead letter; a dead letter still pending at the deadline
-	// can stop Run, on either path, unless Config.HoldDLQ holds it where the
-	// consumer streams; on the batch paths the wait for one dead letter is
-	// bounded 10s past the deadline, whatever ended the produce first, a
-	// shutdown included. Franz-go
+	// ends the batch wait with an error when the dead letter is still
+	// unanswered 10s after the deadline at the latest, whatever ended the
+	// produce first, a shutdown included, and where the consumer streams the
+	// wait runs until the DLQ answers, franz-go fails the record or the drain
+	// abandons it — one Warn names a dead letter still unanswered at the
+	// deadline — unless Config.HoldDLQ holds it. Franz-go
 	// enforces them, and the deadline, only when it can safely fail the record.
 	// Records above ~1 MB need kgo.ProducerBatchMaxBytes in ClientOpts for the
 	// DLQ write, as franz-go defaults to ~1 MB producer batches.

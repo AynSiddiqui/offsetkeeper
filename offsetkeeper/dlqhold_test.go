@@ -768,6 +768,11 @@ func TestDLQHoldWarnOmitsNilErr(t *testing.T) {
 		if strings.Contains(l, "err=") {
 			t.Errorf("the held Warn names an err the hold does not have: %s", l)
 		}
+		// A late delivery can still land, so the line says no acknowledgement
+		// has arrived, not that the DLQ has not accepted the dead letter.
+		if !strings.Contains(l, "no acknowledgement has arrived") {
+			t.Errorf("the held Warn does not say no acknowledgement has arrived: %s", l)
+		}
 	}
 	// The letter's produce is parked at the broker; only the DLQ's answer ends the
 	// hold. The engine cleanup waits for the lanes before closing the client, so
