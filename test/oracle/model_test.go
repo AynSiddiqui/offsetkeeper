@@ -23,9 +23,10 @@ import (
 //   - the test's handler: "start", "returned" (Err = what it returned);
 //   - the consumer's wire: "send" (a commit request leaves), "reply" (its
 //     successful response arrives), "ack" (a successful DLQ produce response
-//     arrives);
+//     arrives), "assigned" (an OffsetFetch response names the partitions a
+//     join added);
 //   - offsetkeeper's hooks: "settled", "retry", "commit";
-//   - kgo's callback: "assigned"; the test: "restart", "drained".
+//   - the test: "restart", "drained".
 //
 // Offset is a record's offset, except for "send", "reply", "commit" and "broker",
 // where it is a committed offset (next to read).

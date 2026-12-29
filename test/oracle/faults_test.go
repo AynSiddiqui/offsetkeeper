@@ -34,6 +34,35 @@ func eachOrdering(t *testing.T, f func(*testing.T, offsetkeeper.Ordering)) {
 	}
 }
 
+// pinBatch keeps members on the batch path: offsetkeeper keeps the batch path
+// when ClientOpts sets kgo.OnPartitionsAssigned, and cannot tell that callback
+// from a caller's. The oracle's recorder watches the wire instead, so streaming
+// scenarios take the streaming path unless their own opts pin them to batch.
+var pinBatch = []kgo.Opt{
+	kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) {}),
+}
+
+// engine is the path a scenario's members run on: its name part of each
+// history's name, and the opts pinning them to that path (nil streams).
+type engine struct {
+	name string
+	opts []kgo.Opt
+}
+
+var engines = []engine{{"batch", pinBatch}, {"streaming", nil}}
+
+// eachEngine runs f on both paths. Scenarios whose expectations only hold on
+// one path stay pinned to it instead.
+func eachEngine(t *testing.T, f func(*testing.T, engine)) {
+	for _, e := range engines {
+		e := e
+		t.Run(e.name, func(t *testing.T) {
+			t.Parallel()
+			f(t, e)
+		})
+	}
+}
+
 func ok(context.Context, *kgo.Record) error { return nil }
 
 // poll waits for cond and reports false if ctx ends first. Unlike
@@ -156,13 +185,15 @@ func (c *commits) check(t *testing.T) {
 }
 
 // The broker applies an offset commit and the consumer loses the reply.
+// Pinned to batch: streaming retries these commits (G17) and may take 65s to
+// stop (G18); the harness waits 15s.
 func TestCommitReplyLost(t *testing.T) {
 	t.Parallel()
 	t.Run("once, kgo retries", func(t *testing.T) {
 		eachOrdering(t, func(t *testing.T, o offsetkeeper.Ordering) {
 			e, h := keyed(t, "commit_reply_lost_once", o)
 			var c commits
-			r := harness.Start(t, harness.Ctx(t), h.cfg("A", ok, c.lose(h, 1)))
+			r := harness.Start(t, harness.Ctx(t), h.cfg("A", ok, c.lose(h, 1), pinBatch...))
 			h.drain(r)
 			r.Cancel()
 			if err := r.Wait(t, harness.WaitFor); err != nil {
@@ -177,7 +208,7 @@ func TestCommitReplyLost(t *testing.T) {
 			e, h := keyed(t, "commit_reply_lost", o)
 			ctx := harness.Ctx(t)
 			var c commits
-			a := harness.Start(t, ctx, h.cfg("A", ok, c.lose(h, -1)))
+			a := harness.Start(t, ctx, h.cfg("A", ok, c.lose(h, -1), pinBatch...))
 			err := a.Wait(t, harness.WaitFor)
 			if err == nil || !strings.Contains(err.Error(), "offsetkeeper: commit") {
 				t.Fatalf("Run = %v, want a commit error", err)
@@ -189,20 +220,22 @@ func TestCommitReplyLost(t *testing.T) {
 				t.Fatalf("committed %d at the lost reply, %d after Run", at, got)
 			}
 			h.source(1, func() { e.ProduceKeyed(t, 0, "a") })
-			h.drain(harness.Start(t, ctx, h.cfg("B", ok, nil)))
+			h.drain(harness.Start(t, ctx, h.cfg("B", ok, nil, pinBatch...)))
 			settledOnce(t, h, "B", 0, at, 5) // nothing the broker applied comes back
 		})
 	})
 }
 
-// The commit request never reaches the broker.
+// The commit request never reaches the broker. Pinned to batch: streaming
+// retries the commit (G17) instead of stopping Run on it within the harness's
+// 15s.
 func TestCommitLostBeforeApply(t *testing.T) {
 	t.Parallel()
 	eachOrdering(t, func(t *testing.T, o offsetkeeper.Ordering) {
 		e, h := keyed(t, "commit_lost_before_apply", o)
 		ctx := harness.Ctx(t)
 		lose := func(f frame) bool { return f.key == int16(kmsg.OffsetCommit) && !f.reply }
-		a := harness.Start(t, ctx, h.cfg("A", ok, lose))
+		a := harness.Start(t, ctx, h.cfg("A", ok, lose, pinBatch...))
 		err := a.Wait(t, harness.WaitFor)
 		if err == nil || !strings.Contains(err.Error(), "offsetkeeper: commit") {
 			t.Fatalf("Run = %v, want a commit error", err)
@@ -211,7 +244,7 @@ func TestCommitLostBeforeApply(t *testing.T) {
 		if got, found := e.Committed(t)[0]; found {
 			t.Fatalf("committed %d, want none: no commit reached the broker", got)
 		}
-		h.drain(harness.Start(t, ctx, h.cfg("B", ok, nil)))
+		h.drain(harness.Start(t, ctx, h.cfg("B", ok, nil, pinBatch...)))
 		settledOnce(t, h, "B", 0, 0, 4) // all redelivered
 	})
 }
@@ -239,49 +272,53 @@ func TestSlowDLQAck(t *testing.T) {
 	t.Parallel()
 	t.Run("held", func(t *testing.T) {
 		eachOrdering(t, func(t *testing.T, o offsetkeeper.Ordering) {
-			_, h, _ := keyedDLQ(t, "slow_dlq_ack", o)
-			held, release := make(chan struct{}), make(chan struct{})
-			var holdOnce, freeOnce sync.Once
-			free := func() { freeOnce.Do(func() { close(release) }) }
-			hold := func(f frame) bool {
-				if f.key == int16(kmsg.Produce) && f.reply { // the consumer produces only dead letters
-					holdOnce.Do(func() { close(held); <-release })
+			eachEngine(t, func(t *testing.T, eng engine) {
+				_, h, _ := keyedDLQ(t, "slow_dlq_ack_"+eng.name, o)
+				held, release := make(chan struct{}), make(chan struct{})
+				var holdOnce, freeOnce sync.Once
+				free := func() { freeOnce.Do(func() { close(release) }) }
+				hold := func(f frame) bool {
+					if f.key == int16(kmsg.Produce) && f.reply { // the consumer produces only dead letters
+						holdOnce.Do(func() { close(held); <-release })
+					}
+					return false
 				}
-				return false
-			}
-			r := harness.Start(t, harness.Ctx(t), h.cfg("A", failOne, hold))
-			t.Cleanup(free) // runs before Start's cleanup waits for Run
-			select {
-			case <-held:
-			case <-time.After(harness.WaitFor):
-				t.Fatal("no dead letter produced")
-			}
-			// Room for a library that does not wait for the ack to act. The verdict
-			// is the order of the events, not this wait: a correct one passes
-			// however long it is.
-			select {
-			case <-r.Exited:
-				t.Fatalf("Run = %v with the DLQ ack outstanding", r.Err)
-			case <-time.After(200 * time.Millisecond):
-			}
-			h.observe()
-			free()
-			h.drain(r)
-			ackedFirst(t, h)
+				r := harness.Start(t, harness.Ctx(t), h.cfg("A", failOne, hold, eng.opts...))
+				t.Cleanup(free) // runs before Start's cleanup waits for Run
+				select {
+				case <-held:
+				case <-time.After(harness.WaitFor):
+					t.Fatal("no dead letter produced")
+				}
+				// Room for a library that does not wait for the ack to act. The verdict
+				// is the order of the events, not this wait: a correct one passes
+				// however long it is.
+				select {
+				case <-r.Exited:
+					t.Fatalf("Run = %v with the DLQ ack outstanding", r.Err)
+				case <-time.After(200 * time.Millisecond):
+				}
+				h.observe()
+				free()
+				h.drain(r)
+				ackedFirst(t, h)
+			})
 		})
 	})
 	t.Run("reply lost once", func(t *testing.T) {
 		eachOrdering(t, func(t *testing.T, o offsetkeeper.Ordering) {
-			_, h, _ := keyedDLQ(t, "lost_dlq_ack", o)
-			var dropped atomic.Bool
-			lose := func(f frame) bool {
-				return f.key == int16(kmsg.Produce) && f.reply && dropped.CompareAndSwap(false, true)
-			}
-			h.drain(harness.Start(t, harness.Ctx(t), h.cfg("A", failOne, lose)))
-			if !dropped.Load() {
-				t.Error("no DLQ produce reply was dropped")
-			}
-			ackedFirst(t, h)
+			eachEngine(t, func(t *testing.T, eng engine) {
+				_, h, _ := keyedDLQ(t, "lost_dlq_ack_"+eng.name, o)
+				var dropped atomic.Bool
+				lose := func(f frame) bool {
+					return f.key == int16(kmsg.Produce) && f.reply && dropped.CompareAndSwap(false, true)
+				}
+				h.drain(harness.Start(t, harness.Ctx(t), h.cfg("A", failOne, lose, eng.opts...)))
+				if !dropped.Load() {
+					t.Error("no DLQ produce reply was dropped")
+				}
+				ackedFirst(t, h)
+			})
 		})
 	})
 }
@@ -291,32 +328,34 @@ func TestSlowDLQAck(t *testing.T) {
 func TestHandlerStartOrder(t *testing.T) {
 	t.Parallel()
 	eachOrdering(t, func(t *testing.T, o offsetkeeper.Ordering) {
-		_, h := keyed(t, "start_order", o)
-		r := harness.Start(t, harness.Ctx(t), h.cfg("A", func(ctx context.Context, rec *kgo.Record) error {
-			if rec.Offset != 0 {
-				return nil
-			}
-			if o == offsetkeeper.ByKey { // key b's lane runs while key a's first record is open
-				wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				defer cancel()
-				if !poll(wctx, func() bool { return h.first("start", 1) >= 0 }) {
-					t.Error("offset 1 (another key) never started while offset 0 was running")
+		eachEngine(t, func(t *testing.T, eng engine) {
+			_, h := keyed(t, "start_order_"+eng.name, o)
+			r := harness.Start(t, harness.Ctx(t), h.cfg("A", func(ctx context.Context, rec *kgo.Record) error {
+				if rec.Offset != 0 {
+					return nil
 				}
+				if o == offsetkeeper.ByKey { // key b's lane runs while key a's first record is open
+					wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					defer cancel()
+					if !poll(wctx, func() bool { return h.first("start", 1) >= 0 }) {
+						t.Error("offset 1 (another key) never started while offset 0 was running")
+					}
+				}
+				select { // room for a later record of the same lane to start too early
+				case <-ctx.Done():
+				case <-time.After(100 * time.Millisecond):
+				}
+				return nil
+			}, nil, eng.opts...))
+			h.drain(r)
+			anyOffset := func(int64) bool { return true }
+			before(t, h, "commit reply on the wire, then OnCommit", h.index("reply", anyOffset), h.index("commit", anyOffset))
+			if o == offsetkeeper.ByKey {
+				before(t, h, "offset 0 returned, then offset 2 of its key", h.first("returned", 0), h.first("start", 2))
+			} else {
+				before(t, h, "offset 0 returned, then offset 1", h.first("returned", 0), h.first("start", 1))
 			}
-			select { // room for a later record of the same lane to start too early
-			case <-ctx.Done():
-			case <-time.After(100 * time.Millisecond):
-			}
-			return nil
-		}, nil))
-		h.drain(r)
-		anyOffset := func(int64) bool { return true }
-		before(t, h, "commit reply on the wire, then OnCommit", h.index("reply", anyOffset), h.index("commit", anyOffset))
-		if o == offsetkeeper.ByKey {
-			before(t, h, "offset 0 returned, then offset 2 of its key", h.first("returned", 0), h.first("start", 2))
-		} else {
-			before(t, h, "offset 0 returned, then offset 1", h.first("returned", 0), h.first("start", 1))
-		}
+		})
 	})
 }
 
@@ -432,6 +471,7 @@ type childCfg struct {
 	Env      harness.Env
 	DLQ      string
 	Ordering offsetkeeper.Ordering
+	Engine   string // the parent's engine: "batch" or "streaming"
 }
 
 // crashOpts keep the dead child's session short, so the restart is not slow.
@@ -464,7 +504,11 @@ func TestCrashChild(t *testing.T) {
 		}
 		return false
 	}
-	err := offsetkeeper.Run(ctx, h.cfg("A", failOne, hold, crashOpts...))
+	opts := crashOpts
+	if c.Engine == "batch" {
+		opts = slices.Concat(crashOpts, pinBatch)
+	}
+	err := offsetkeeper.Run(ctx, h.cfg("A", failOne, hold, opts...))
 	t.Fatalf("Run = %v, want to be killed first", err)
 }
 
@@ -472,68 +516,70 @@ func TestCrashChild(t *testing.T) {
 func TestCrashAfterDLQAck(t *testing.T) {
 	t.Parallel()
 	eachOrdering(t, func(t *testing.T, o offsetkeeper.Ordering) {
-		e, h, dlqTopic := keyedDLQ(t, "crash_after_dlq_ack", o)
-		ctx := harness.Ctx(t)
-		env, err := json.Marshal(childCfg{e, dlqTopic, o})
-		if err != nil {
-			t.Fatal(err)
-		}
-		child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCrashChild$")
-		child.Env = append(os.Environ(), "ORACLE_CHILD="+string(env))
-		out, err := child.StdoutPipe()
-		if err == nil {
-			err = child.Start()
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = child.Process.Kill(); _ = child.Wait() }() // errors expected: it is killed
-		var seen []string
-		sc := bufio.NewScanner(out)
-		acked, committing := false, false
-		for !committing && sc.Scan() {
-			seen = append(seen, sc.Text())
-			line, found := strings.CutPrefix(sc.Text(), "oracle:")
-			if !found {
-				continue
-			}
-			var ev Event
-			if err := json.Unmarshal([]byte(line), &ev); err != nil {
+		eachEngine(t, func(t *testing.T, eng engine) {
+			e, h, dlqTopic := keyedDLQ(t, "crash_after_dlq_ack_"+eng.name, o)
+			ctx := harness.Ctx(t)
+			env, err := json.Marshal(childCfg{Env: e, DLQ: dlqTopic, Ordering: o, Engine: eng.name})
+			if err != nil {
 				t.Fatal(err)
 			}
-			h.add(ev)
-			acked = acked || ev.Op == "ack"
-			committing = acked && ev.Op == "send" && ev.Offset > 1
-		}
-		if !committing {
-			t.Fatalf("child exited before committing past its acked dead letter: %q", seen)
-		}
-		if err := child.Process.Kill(); err != nil {
-			t.Fatal(err)
-		}
-		h.restart()
-		from := e.Committed(t)[0]
-		if from > 1 {
-			t.Fatalf("committed %d, want at most 1: the child died before that commit left", from)
-		}
-		if testenv.ConsumerProtocol() {
-			// The dead child keeps the partition for the broker's session
-			// timeout: 45s by default, 60s at most unless the broker raises it.
-			// h.adm, not harness.GroupState: a new client per poll for this long
-			// runs the host out of ports.
-			testenv.Eventually(t, 75*time.Second, func() bool {
-				gs, err := h.adm.DescribeConsumerGroups(t.Context(), e.Group)
-				g := gs[e.Group]
-				return err == nil && g.Err == nil && len(g.Members) == 0
-			}, "the broker to drop the killed child")
-		}
-		// A fresh context: that wait can outlast ctx.
-		h.drain(harness.Start(t, harness.Ctx(t), h.cfg("B", failOne, nil, crashOpts...)))
-		settledOnce(t, h, "B", 0, from, 4)
-		// The documented cost of at-least-once: the dead letter is written twice.
-		if n := len(testenv.Records(t, e.Brokers, h.dlq)); n != 2 {
-			t.Errorf("DLQ has %d records, want 2", n)
-		}
+			child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCrashChild$")
+			child.Env = append(os.Environ(), "ORACLE_CHILD="+string(env))
+			out, err := child.StdoutPipe()
+			if err == nil {
+				err = child.Start()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = child.Process.Kill(); _ = child.Wait() }() // errors expected: it is killed
+			var seen []string
+			sc := bufio.NewScanner(out)
+			acked, committing := false, false
+			for !committing && sc.Scan() {
+				seen = append(seen, sc.Text())
+				line, found := strings.CutPrefix(sc.Text(), "oracle:")
+				if !found {
+					continue
+				}
+				var ev Event
+				if err := json.Unmarshal([]byte(line), &ev); err != nil {
+					t.Fatal(err)
+				}
+				h.add(ev)
+				acked = acked || ev.Op == "ack"
+				committing = acked && ev.Op == "send" && ev.Offset > 1
+			}
+			if !committing {
+				t.Fatalf("child exited before committing past its acked dead letter: %q", seen)
+			}
+			if err := child.Process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			h.restart()
+			from := e.Committed(t)[0]
+			if from > 1 {
+				t.Fatalf("committed %d, want at most 1: the child died before that commit left", from)
+			}
+			if testenv.ConsumerProtocol() {
+				// The dead child keeps the partition for the broker's session
+				// timeout: 45s by default, 60s at most unless the broker raises it.
+				// h.adm, not harness.GroupState: a new client per poll for this long
+				// runs the host out of ports.
+				testenv.Eventually(t, 75*time.Second, func() bool {
+					gs, err := h.adm.DescribeConsumerGroups(t.Context(), e.Group)
+					g := gs[e.Group]
+					return err == nil && g.Err == nil && len(g.Members) == 0
+				}, "the broker to drop the killed child")
+			}
+			// A fresh context: that wait can outlast ctx.
+			h.drain(harness.Start(t, harness.Ctx(t), h.cfg("B", failOne, nil, append(slices.Clone(crashOpts), eng.opts...)...)))
+			settledOnce(t, h, "B", 0, from, 4)
+			// The documented cost of at-least-once: the dead letter is written twice.
+			if n := len(testenv.Records(t, e.Brokers, h.dlq)); n != 2 {
+				t.Errorf("DLQ has %d records, want 2", n)
+			}
+		})
 	})
 }
 
@@ -543,6 +589,8 @@ type buffered struct{ n atomic.Int32 }
 func (b *buffered) OnFetchRecordBuffered(*kgo.Record) { b.n.Add(1) }
 
 // One OffsetCommit request, two answers: partition 0 applied, partition 1 refused.
+// Pinned to batch: the scenario needs one commit request covering both
+// partitions; streaming commits each partition's settled prefix on its own.
 func TestMixedPartitionResults(t *testing.T) {
 	t.Parallel()
 	if os.Getenv("OFFSETKEEPER_BROKERS") != "" {
@@ -561,12 +609,13 @@ func TestMixedPartitionResults(t *testing.T) {
 		// A is held on the first record until the rest are all fetched, so its
 		// second poll, and that commit, cover both partitions.
 		var fetched buffered
+		opts := append(slices.Clone(pinBatch), kgo.WithHooks(&fetched))
 		cfg := h.cfg("A", func(ctx context.Context, rec *kgo.Record) error {
 			if rec.Partition == 0 && rec.Offset == 0 {
 				poll(ctx, func() bool { return fetched.n.Load() == 5 })
 			}
 			return nil
-		}, nil, kgo.WithHooks(&fetched))
+		}, nil, opts...)
 		var failed sync.Map // partitions whose commit event carried an error
 		record := cfg.Hooks.OnCommit
 		cfg.Hooks.OnCommit = func(ev offsetkeeper.CommitEvent) {
@@ -599,7 +648,7 @@ func TestMixedPartitionResults(t *testing.T) {
 			t.Fatalf("committed %v, want only partition 0 applied", got)
 		}
 		fault.Remove()
-		h.drain(harness.Start(t, ctx, h.cfg("B", ok, nil)))
+		h.drain(harness.Start(t, ctx, h.cfg("B", ok, nil, pinBatch...)))
 		settledOnce(t, h, "B", 0, 0, 0) // applied despite the error event: not redelivered
 		settledOnce(t, h, "B", 1, 0, 2)
 	})
@@ -613,26 +662,28 @@ func TestSparseOffsets(t *testing.T) {
 	// deterministic only on kfake.
 	t.Run("transaction markers", func(t *testing.T) {
 		eachOrdering(t, func(t *testing.T, o offsetkeeper.Ordering) {
-			e := harness.NewEnv(t, 1)
-			cl, err := kgo.NewClient(kgo.SeedBrokers(e.Brokers...), kgo.TransactionalID(e.Group))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer cl.Close()
-			ctx := harness.Ctx(t)
-			for _, k := range []string{"a", "b", "c", "d"} {
-				if err := cl.BeginTransaction(); err != nil {
+			eachEngine(t, func(t *testing.T, eng engine) {
+				e := harness.NewEnv(t, 1)
+				cl, err := kgo.NewClient(kgo.SeedBrokers(e.Brokers...), kgo.TransactionalID(e.Group))
+				if err != nil {
 					t.Fatal(err)
 				}
-				if err := cl.ProduceSync(ctx, &kgo.Record{Topic: e.Topic, Key: []byte(k)}).FirstErr(); err != nil {
-					t.Fatal(err)
+				defer cl.Close()
+				ctx := harness.Ctx(t)
+				for _, k := range []string{"a", "b", "c", "d"} {
+					if err := cl.BeginTransaction(); err != nil {
+						t.Fatal(err)
+					}
+					if err := cl.ProduceSync(ctx, &kgo.Record{Topic: e.Topic, Key: []byte(k)}).FirstErr(); err != nil {
+						t.Fatal(err)
+					}
+					if err := cl.EndTransaction(ctx, kgo.TryCommit); err != nil {
+						t.Fatal(err)
+					}
 				}
-				if err := cl.EndTransaction(ctx, kgo.TryCommit); err != nil {
-					t.Fatal(err)
-				}
-			}
-			// Where the markers land differs by broker.
-			sparse(t, "sparse_markers", e, o, 4)
+				// Where the markers land differs by broker.
+				sparse(t, "sparse_markers_"+eng.name, e, o, 4, eng.opts...)
+			})
 		})
 	})
 	t.Run("compaction", func(t *testing.T) {
@@ -640,20 +691,22 @@ func TestSparseOffsets(t *testing.T) {
 			t.Skip("compacts on demand with kfake's Compact; a real broker cannot be told to")
 		}
 		eachOrdering(t, func(t *testing.T, o offsetkeeper.Ordering) {
-			cluster := testenv.Kfake(t)
-			policy := "compact"
-			e := harness.Env{Brokers: cluster.ListenAddrs(), Topic: "compacted", Group: testenv.Group(t), Partitions: 1}
-			if err := cluster.CreateTopic(e.Topic, 1, map[string]string{"cleanup.policy": policy}); err != nil {
-				t.Fatal(err)
-			}
-			for _, k := range []string{"a", "x", "b", "x", "c", "x", "d"} { // one batch each
-				testenv.Produce(t, e.Brokers, &kgo.Record{Topic: e.Topic, Key: []byte(k), Value: []byte(k)})
-			}
-			cluster.Compact()
-			got := sparse(t, "sparse_compacted", e, o, 5)
-			if want := []int64{0, 2, 4, 5, 6}; !slices.Equal(got, want) {
-				t.Errorf("log offsets after compaction = %v, want %v", got, want)
-			}
+			eachEngine(t, func(t *testing.T, eng engine) {
+				cluster := testenv.Kfake(t)
+				policy := "compact"
+				e := harness.Env{Brokers: cluster.ListenAddrs(), Topic: "compacted", Group: testenv.Group(t), Partitions: 1}
+				if err := cluster.CreateTopic(e.Topic, 1, map[string]string{"cleanup.policy": policy}); err != nil {
+					t.Fatal(err)
+				}
+				for _, k := range []string{"a", "x", "b", "x", "c", "x", "d"} { // one batch each
+					testenv.Produce(t, e.Brokers, &kgo.Record{Topic: e.Topic, Key: []byte(k), Value: []byte(k)})
+				}
+				cluster.Compact()
+				got := sparse(t, "sparse_compacted_"+eng.name, e, o, 5, eng.opts...)
+				if want := []int64{0, 2, 4, 5, 6}; !slices.Equal(got, want) {
+					t.Errorf("log offsets after compaction = %v, want %v", got, want)
+				}
+			})
 		})
 	})
 }
@@ -661,7 +714,7 @@ func TestSparseOffsets(t *testing.T) {
 // sparse runs a consumer that fails for good on the third fetched record, then a
 // second one that finishes, over a topic of n records with holes between their
 // offsets. It returns those offsets.
-func sparse(t *testing.T, name string, e harness.Env, o offsetkeeper.Ordering, n int) []int64 {
+func sparse(t *testing.T, name string, e harness.Env, o offsetkeeper.Ordering, n int, opts ...kgo.Opt) []int64 {
 	t.Helper()
 	h := newHistory(t, name, e, o)
 	h.source(n)
@@ -690,7 +743,7 @@ func sparse(t *testing.T, name string, e harness.Env, o offsetkeeper.Ordering, n
 			return offsetkeeper.Permanent(harness.ErrBoom)
 		}
 		return nil
-	}, nil)).Wait(t, harness.WaitFor)
+	}, nil, opts...)).Wait(t, harness.WaitFor)
 	if !errors.Is(err, harness.ErrBoom) {
 		t.Fatalf("Run = %v, want the handler error", err)
 	}
@@ -699,7 +752,7 @@ func sparse(t *testing.T, name string, e harness.Env, o offsetkeeper.Ordering, n
 	if got := e.Committed(t)[0]; got != want[1]+1 {
 		t.Errorf("committed %d, want %d", got, want[1]+1)
 	}
-	h.drain(harness.Start(t, ctx, h.cfg("B", ok, nil)))
+	h.drain(harness.Start(t, ctx, h.cfg("B", ok, nil, opts...)))
 	for _, off := range want {
 		n := h.settles("B", 0)[off]
 		if redelivered := off > want[1]; (n == 1) != redelivered {
@@ -707,4 +760,56 @@ func sparse(t *testing.T, name string, e harness.Env, o offsetkeeper.Ordering, n
 		}
 	}
 	return want
+}
+
+// The oracle's recorder watches the wire, so nothing forces the batch
+// fallback; the streaming scenarios must really run the streaming engine.
+// Streaming fetches on and starts another partition's record while one
+// handler is stuck; the batch path's next poll waits for the whole batch to
+// settle, so the new record could not start. If this fails, a Run fell back:
+// check that no cfg opt sets kgo.OnPartitionsAssigned or an eager balancer.
+func TestStreamingRunsStream(t *testing.T) {
+	t.Parallel()
+	if testenv.ConsumerProtocol() {
+		t.Skip("KIP-848 has only the batch path")
+	}
+	eachOrdering(t, func(t *testing.T, o offsetkeeper.Ordering) {
+		e := harness.NewEnv(t, 2)
+		h := newHistory(t, "streaming_runs_stream", e, o)
+		h.source(1, func() { e.ProduceKeyed(t, 0, "a") })
+		stuck, release := make(chan struct{}), make(chan struct{})
+		var stuckOnce, releaseOnce sync.Once
+		unstick := func() { releaseOnce.Do(func() { close(release) }) }
+		r := harness.Start(t, harness.Ctx(t), h.cfg("A", func(ctx context.Context, rec *kgo.Record) error {
+			if rec.Partition == 0 && rec.Offset == 0 {
+				stuckOnce.Do(func() { close(stuck) })
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}
+			return nil
+		}, nil))
+		t.Cleanup(unstick) // runs before Start's cleanup waits for Run
+		select {
+		case <-stuck:
+		case <-time.After(harness.WaitFor):
+			t.Fatal("the handler never reached partition 0 offset 0")
+		}
+		h.source(1, func() { e.ProduceKeyed(t, 1, "a") })
+		started := func() bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return slices.ContainsFunc(h.tr.Events, func(e Event) bool { return e.Op == "start" && e.P == 1 })
+		}
+		ctx, cancel := context.WithTimeout(harness.Ctx(t), harness.WaitFor)
+		defer cancel()
+		if !poll(ctx, started) {
+			t.Error("partition 1's record never started while partition 0's handler was stuck: the run took the batch path")
+		}
+		unstick()
+		h.drain(r)
+		settledOnce(t, h, "A", 0, 0, 1)
+		settledOnce(t, h, "A", 1, 0, 1)
+	})
 }

@@ -15,7 +15,7 @@ import (
 )
 
 // frame is one Kafka request or response seen on a consumer's wire. req is
-// decoded for OffsetCommit and Produce only, resp only on their replies.
+// decoded for OffsetCommit, Produce and OffsetFetch, resp only on their replies.
 type frame struct {
 	key   int16
 	reply bool
@@ -64,7 +64,7 @@ func (c *wireConn) Write(p []byte) (int, error) {
 		}
 		b := c.out[:n]
 		f := frame{key: int16(binary.BigEndian.Uint16(b[4:]))}
-		if f.key == int16(kmsg.OffsetCommit) || f.key == int16(kmsg.Produce) {
+		if f.key == int16(kmsg.OffsetCommit) || f.key == int16(kmsg.Produce) || f.key == int16(kmsg.OffsetFetch) {
 			req, err := decodeRequest(b)
 			if err != nil {
 				c.w.fail(err)

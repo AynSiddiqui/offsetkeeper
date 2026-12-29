@@ -148,9 +148,11 @@ func (h *history) hooks(member string) offsetkeeper.Hooks {
 	}
 }
 
-// wire records member's commit requests as they leave, and their successes and
-// the DLQ acks as they arrive. fault, if any, may delay or drop a frame first: a
-// dropped request was still attempted, a dropped reply never arrived.
+// wire records member's commit requests as they leave, their successes, the
+// DLQ acks as they arrive, and the assignments an OffsetFetch response names
+// (kgo asks for exactly the partitions a join added). fault, if any, may delay
+// or drop a frame first: a dropped request was still attempted, a dropped reply
+// never arrived.
 func (h *history) wire(member string, fault func(frame) bool) *wire {
 	fail := func(err error) { h.t.Errorf("decode %s's wire: %v", member, err) }
 	return &wire{fail: fail, on: func(f frame) bool {
@@ -163,6 +165,32 @@ func (h *history) wire(member string, fault func(frame) bool) *wire {
 		}
 		if fault != nil && fault(f) {
 			return true
+		}
+		if resp, ok := f.resp.(*kmsg.OffsetFetchResponse); ok {
+			// A callback of ours would turn streaming off, so the wire is the
+			// only witness of the assignment. v0-v7 answer in Topics, v8+ in
+			// Groups.
+			add := func(ps []int32) {
+				for _, p := range ps {
+					h.add(Event{Op: "assigned", Member: member, P: p})
+				}
+			}
+			for _, t := range resp.Topics {
+				var ps []int32
+				for _, p := range t.Partitions {
+					ps = append(ps, p.Partition)
+				}
+				add(ps)
+			}
+			for _, g := range resp.Groups {
+				for _, t := range g.Topics {
+					var ps []int32
+					for _, p := range t.Partitions {
+						ps = append(ps, p.Partition)
+					}
+					add(ps)
+				}
+			}
 		}
 		if resp, ok := f.resp.(*kmsg.OffsetCommitResponse); ok {
 			// Before the bytes reach the client, so it orders this success
@@ -187,8 +215,9 @@ func (h *history) wire(member string, fault func(frame) bool) *wire {
 }
 
 // cfg is a Config for member with every observation installed: the hooks, the
-// handler's starts and returns, the wire and the partition assignments. fault
-// (nil = none) injects wire faults. It owns kgo.Dialer.
+// handler's starts and returns, and the wire, which also records the partition
+// assignments. fault (nil = none) injects wire faults. It owns kgo.Dialer. No
+// kgo.OnPartitionsAssigned callback: one would turn the member's streaming off.
 func (h *history) cfg(member string, handler offsetkeeper.Handler, fault func(frame) bool, opts ...kgo.Opt) offsetkeeper.Config {
 	c := h.env.Cfg(func(ctx context.Context, r *kgo.Record) error {
 		p, o := r.Partition, r.Offset
@@ -209,13 +238,7 @@ func (h *history) cfg(member string, handler offsetkeeper.Handler, fault func(fr
 	c.ClientOpts = append(c.ClientOpts,
 		h.wire(member, fault).opt(),
 		kgo.ProducerBatchCompression(kgo.NoCompression()), // the wire reads dead letters' headers
-		kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
-			for _, ps := range assigned {
-				for _, p := range ps {
-					h.add(Event{Op: "assigned", Member: member, P: p})
-				}
-			}
-		}))
+	)
 	c.ClientOpts = append(c.ClientOpts, opts...)
 	return c
 }
