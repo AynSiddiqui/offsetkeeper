@@ -19,7 +19,7 @@ var errProgressInUse = errors.New("offsetkeeper: Config.Progress is in use by an
 // not yet confirmed committed is waiting-for-commit. The others describe the
 // first unsettled record: queued (in its lane's queue, not popped — at the head
 // of the window that can mean an older era of the partition is still draining,
-// an unconfirmed pin gating the partition's first records, or a slow OnSettled
+// an unconfirmed pin gating the partition's records, or a slow OnSettled
 // hook), handling (an attempt is running or waiting for a
 // Config.MaxConcurrency slot, so with every slot held by one partition the
 // others read handling with a growing age although their handlers have not
@@ -76,7 +76,8 @@ type PartitionProgress struct {
 	// ConfirmedNextOffset is the next offset the group confirmed for this era,
 	// and Confirmed reports whether this Run confirmed one. A confirmed pin
 	// (guarantee 1) counts too, at offset 0 included: it reports true and the
-	// pinned offset although no record has settled. A fresh era after a
+	// pinned offset although no record has settled. Under a reset that can skip it
+	// moves over a gap to the next record received. A fresh era after a
 	// reassignment reports false and 0 whatever the broker holds from another
 	// member. A lost commit reply can leave it behind, and it can also be ahead
 	// of the broker: under guarantee 17 an old unanswered commit may land later

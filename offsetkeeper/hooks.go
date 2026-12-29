@@ -124,7 +124,7 @@ type RetryEvent struct {
 type CommitEvent struct {
 	Topic     string
 	Partition int32
-	Offset    int64         // the offset committed or attempted: the next record to read — one past the last settled record, or, when the commit crossed a mid-run gap, the first offset received after the gap, the records between deleted (guarantee 1)
+	Offset    int64         // the offset committed or attempted: the next record to read — one past the last settled record, or, under a reset that can skip, the next record received when a gap lies between the two (guarantee 1)
 	Records   int           // records this commit settles past
 	GapWait   time.Duration // longest a record of this prefix waited behind a lower offset; records settled beyond the prefix are not counted
 	InFlight  int           // records of this partition in the batch (streaming: in the window) that this commit leaves uncommitted

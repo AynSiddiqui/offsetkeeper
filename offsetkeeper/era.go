@@ -65,13 +65,13 @@ type part struct {
 
 	topicID [16]byte // its records' topic id, zero while it commits by name
 
-	// pin is set while the group has no checkpoint for the partition and none of
-	// this era is confirmed: commits then carry the first offset received, and no
-	// lane starts until the broker confirms that commit.
+	// pin is set while the group's checkpoint does not reach the first record in
+	// the window and nothing received before it is uncommitted: commits then carry
+	// its offset, and no lane starts until the broker confirms that commit.
 	pin bool
-	// gap is the first offset received after the log start passed everything the
-	// era had received; 0 for none.
-	gap int64
+	// skips is worker.pinsStale: a commit then carries the offset of the next
+	// record received, see commitRecord.
+	skips bool
 
 	ready  bool // no older era of the partition still runs: lanes may start
 	dead   bool // torn down: nothing more starts
@@ -208,8 +208,7 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	}
 	now := time.Now()
 	byPart := byPartition(fetches)
-	starts := logStarts(fetches)
-	unpinned := w.unpinned(byPart, starts) // before the lock: it reads the client
+	unpinned := w.unpinned(byPart) // before the lock: it reads the client
 	var changed []topicPart
 	defer func() { // after the unlock below
 		if w.sem != nil && len(byPart) > w.cfg.MaxConcurrency && !w.warned {
@@ -246,15 +245,18 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 		if done { // sealing a partition ends Run too, so this drops its records
 			continue
 		}
-		if p.prev == 0 && unpinned[tp] { // the era's first records
-			p.pin = true
-			w.wake()
-		}
-		if w.pinsStale && p.prev > 0 && p.prev < starts[tp] {
-			// The log start passed all this era received, so no checkpoint its
-			// settled records can reach is in range: see claimsOf.
-			p.gap = recs[0].Offset
+		p.skips = w.pinsStale
+		if p.prev == 0 && unpinned[tp] || p.skips && p.prev > 0 && p.prev < recs[0].Offset {
+			// The era's first records, or a gap after the last ones: no checkpoint
+			// reaches recs[0]. With an empty window its pin comes before any handler;
+			// else the commit that settles the window carries it, see claimsOf.
 			p.pin = p.pin || len(p.window) == 0
+			if p.pin { // its handlers wait for it: skip the commit floor
+				select {
+				case w.urgent <- struct{}{}:
+				default:
+				}
+			}
 			w.wake()
 		}
 		for _, r := range recs {
@@ -651,7 +653,7 @@ func (w *worker) runStreamLane(p *part, k laneKey, l *lane) {
 func (w *worker) next(p *part, k laneKey, l *lane) *item {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if p.dead || w.closing || w.ctx.Err() != nil || len(l.q) == 0 {
+	if p.dead || p.pin || w.closing || w.ctx.Err() != nil || len(l.q) == 0 {
 		l.running = false
 		if len(l.q) == 0 {
 			delete(p.lanes, k)
