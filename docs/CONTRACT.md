@@ -9,8 +9,9 @@ cluster, Apache Kafka and Redpanda.
 1. **At-least-once.** A handler may see a record more than once (crash,
    rebalance, failed commit). A record whose handler returned nil is never
    lost. [IDEMPOTENCY.md](IDEMPOTENCY.md) shows how to live with that.
-   Redelivery needs a recoverable source and a start/reset policy that resumes
-   at or before the unsettled record (the default does). A hold lives in
+   Redelivery needs a recoverable source, a stored checkpoint that was not above
+   the log end (Not promised), and a start/reset policy that resumes at or before
+   the unsettled record (the default does). A hold lives in
    memory, and a clean stop can leave no checkpoint: a latest-offset start
    policy would then skip records a Run received but never committed, so under
    one (`kgo.ConsumeStartOffset` or `ConsumeResetOffset` past `AtStart`, with no
@@ -250,8 +251,15 @@ cluster, Apache Kafka and Redpanda.
    migration the client retries internally never reaches the replay, and only
    the reply that ends the retries is judged: the record is published before
    the replay stops, and whether the next run repeats it depends on the offset
-   the broker saved.
+   the broker saved. Before it publishes or commits anything, a bulk replay
+   refuses with an error if any partition's saved checkpoint is past the log end,
+   or its range is inconsistent: the two anomalies `-dry-run` reports. A
+   checkpoint at the log end is caught up and is not refused. The destination is
+   the topic the record's `offsetkeeper.source.topic` header names; replay checks
+   that name against nothing, so whoever can write to the DLQ topic chooses where
+   the replay's credentials write.
    Proof:
+   `TestReplayAllRefusesImpossibleCheckpoint`, `TestCheckReplayRanges`,
    `TestReplayRetentionWarning`, `TestReplayMidRunWarning`,
    `TestReplayMarkerGapNoWarn`, `TestReplayEmptiedPartitionWarns`,
    `TestReplayLimitWarning`, `TestReplayTrimmedNoCheckpointNoWarn`,
@@ -964,14 +972,43 @@ is guarantee 21.
 ## Not promised
 
 - **Exactly-once side effects.** Make handlers idempotent.
-- **A received record behind a gap the log start reaches.** A commit is one past
-  the last settled record. Offsets that are never delivered (aborted records,
-  transaction markers, compacted records) can lie between it and the next record
-  received. If that record is unsettled and retention or `DeleteRecords` moves
-  the log start past the committed offset, a reset that can skip resumes later
-  and skips the record, with no error. The same follows a late commit that moves
-  the offset back (guarantee 17). The pin and the mid-run gap commit
-  (guarantee 1) narrow this case; they do not close it.
+- **A received record above a stored offset that the log start passes**, under a
+  reset that can skip (every `ConsumeResetOffset` but `AtStart` and
+  `RewindOffset`). If retention or `DeleteRecords` moves the log start past the
+  stored offset, a restart resumes where the reset says and skips the records in
+  between, received or not, with no error. Offsets that are never delivered
+  (aborted records, transaction markers, compacted records) do not cause this by
+  themselves: a confirmed commit over such a gap names the record after it
+  (guarantee 1). What remains:
+  - a crash, a lost partition or a failed final commit before the commit that
+    crosses the gap is confirmed;
+  - a stop while a record received before the gap is unsettled, since no commit
+    passes that record;
+  - a late commit that moves the stored offset back, with or without a gap
+    (guarantee 17);
+  - an `AdjustFetchOffsetsFn` in `ClientOpts`, which turns these commits off.
+
+  The default reset resumes at the log start instead, so it skips nothing that is
+  still in the log.
+- **Redelivery from a checkpoint above the log end that carries no leader
+  epoch.** Another tool can commit one, and it ends up above the log end when the
+  log loses its tail. The first fetch is then out of range: under the default
+  reset `Run` resumes at the log start, but the checkpoint stays where it is until
+  the first commit. If the log grows past it before that, a restart resumes at the
+  checkpoint and skips the records below it, handled or not, with no error,
+  whatever the reset policy. The commits `Run` sends carry the leader epoch of the
+  record they name; with one, franz-go can detect the loss and guarantee 19
+  applies. After a log loses data, compare the group's offsets with the log end
+  before you start `Run`.
+- **Returning a permanent consumer error.** An error franz-go reports from a
+  join, a fetch or metadata is logged at `Warn` (`offsetkeeper: fetch error`) and
+  `Run` goes on, whether or not it can heal: a wrong SASL password, a missing ACL
+  on the group or a source topic, a `kgo.InstanceID` another member has taken
+  over, or a batch above `kgo.MaxDecompressBatchBytes`, which stops its partition
+  until a restart and stops it again there. `Run` stays alive and handles nothing
+  from what the error affects. A commit or a dead letter that fails for good, and
+  a backward log reset, do stop it (guarantees 5, 13, 17 and 19). Alert on
+  consumer group lag.
 - **Order across partitions.**
 - **Skipping records settled beyond an unsettled one after a crash.** The commit
   is the contiguous prefix, so a restart handles those records again.
