@@ -251,6 +251,12 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 			// reaches recs[0]. With an empty window its pin comes before any handler;
 			// else the commit that settles the window carries it, see claimsOf.
 			p.pin = p.pin || len(p.window) == 0
+			if p.pin { // its handlers wait for it: skip the commit floor
+				select {
+				case w.urgent <- struct{}{}:
+				default:
+				}
+			}
 			w.wake()
 		}
 		for _, r := range recs {
@@ -647,7 +653,7 @@ func (w *worker) runStreamLane(p *part, k laneKey, l *lane) {
 func (w *worker) next(p *part, k laneKey, l *lane) *item {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if p.dead || w.closing || w.ctx.Err() != nil || len(l.q) == 0 {
+	if p.dead || p.pin || w.closing || w.ctx.Err() != nil || len(l.q) == 0 {
 		l.running = false
 		if len(l.q) == 0 {
 			delete(p.lanes, k)

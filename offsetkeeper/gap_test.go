@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -312,5 +313,72 @@ func TestGapClaims(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("%s: claim %s, want %s", name, got, tc.want)
 		}
+	}
+}
+
+// oneKey returns n records of one key: one lane under ByKey too.
+func oneKey(topic string, n int) []*kgo.Record {
+	rs := records(topic, n)
+	for _, r := range rs {
+		r.Key = []byte("k0")
+	}
+	return rs
+}
+
+// TestGapLaneOutlivesPop: a lane still inside OnSettled when its record's commit
+// pops must not start a record that arrives after a gap before its pin, or the
+// partition can be left with a pin nothing clears.
+func TestGapLaneOutlivesPop(t *testing.T) {
+	for _, m := range staleModes[:2] {
+		t.Run(m.name, func(t *testing.T) {
+			t.Parallel()
+			c, brokers, topic := faults(t, 1)
+			var sent wireCommit
+			sent.install(c)
+			testenv.Produce(t, brokers, oneKey(topic, 1)...) // 0
+			cfg := streamConfig(brokers, topic, testenv.Group(t), kgo.FetchIsolationLevel(kgo.ReadCommitted()),
+				kgo.ConsumeStartOffset(kgo.NewOffset().AtStart()), kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
+			m.set(&cfg)
+			cfg.Progress = new(Progress)
+			hold := make(chan struct{})
+			var once sync.Once
+			cfg.Hooks.OnSettled = func(e SettleEvent) {
+				if e.Offset == 0 {
+					<-hold
+				}
+			}
+			t.Cleanup(func() { once.Do(func() { close(hold) }) })
+			var at3 atomic.Int64
+			h := newSkipHandler(-1)
+			cfg.Handler = func(ctx context.Context, r *kgo.Record) error {
+				if r.Offset == 3 {
+					at3.Store(sent.offset.Load())
+				}
+				return h.handle(ctx, r)
+			}
+			stop := run(t, cfg)
+			eventually(t, "0 committed and popped", func() bool {
+				s := cfg.Progress.Snapshot()
+				return len(s) == 1 && s[0].ConfirmedNextOffset == 1 && s[0].WindowRecords == 0
+			})
+			abortOne(t, brokers, topic)                      // 1, marker 2
+			testenv.Produce(t, brokers, oneKey(topic, 1)...) // 3
+			eventually(t, "3 admitted", func() bool {
+				s := cfg.Progress.Snapshot()
+				return len(s) == 1 && s[0].WindowRecords == 1
+			})
+			once.Do(func() { close(hold) })
+			eventually(t, "3 handled", func() bool { return h.saw(3) })
+			if got := at3.Load(); got != 3 {
+				t.Errorf("last commit sent before the handler of 3 = %d, want 3: it is pinned first", got)
+			}
+			eventually(t, "3 committed", func() bool {
+				s := cfg.Progress.Snapshot()
+				return len(s) == 1 && s[0].ConfirmedNextOffset == 4
+			})
+			testenv.Produce(t, brokers, oneKey(topic, 5)...) // 4..8, no gap
+			eventually(t, "4..8 handled", func() bool { return h.saw(4, 5, 6, 7, 8) })
+			_ = stop()
+		})
 	}
 }
