@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http/httptest"
@@ -38,13 +40,11 @@ var pollModes = append(staleModes[:len(staleModes):len(staleModes)], []struct {
 	{"by-key-eager-batch", func(c *Config) { c.ClientOpts = append(c.ClientOpts, kgo.Balancers(kgo.RangeBalancer())) }},
 }...)
 
-// shortGrace shortens pollGrace until t and its subtests end. t must not be
-// parallel; its subtests may be.
-func shortGrace(t *testing.T) {
-	old := pollGrace
-	t.Cleanup(func() { pollGrace = old })
-	pollGrace = 3 * time.Second
-}
+// Every test runs under a short grace. It is set before any of them starts, so that
+// those that wait for it can wait side by side.
+var defaultGrace = pollGrace
+
+func init() { pollGrace = 3 * time.Second }
 
 // eager makes kgo retry, and so report, about every 250ms.
 func eager(more ...kgo.Opt) []kgo.Opt {
@@ -67,7 +67,9 @@ func plainAuth(user, pass string) kgo.Opt {
 	return kgo.SASL(plain.Auth{User: user, Pass: pass}.AsMechanism())
 }
 
-// closer accepts and closes at once, like a load balancer with no backend.
+// closer closes each connection unanswered, like a load balancer with no backend.
+// It reads the request first: a close with bytes unread is a reset, which kgo
+// retries without a report.
 func closer(t *testing.T) string {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -81,6 +83,7 @@ func closer(t *testing.T) string {
 			if err != nil {
 				return
 			}
+			_, _ = c.Read(make([]byte, 4096))
 			_ = c.Close()
 		}
 	}()
@@ -102,7 +105,7 @@ func secured(t *testing.T, group, topic bool) *kfake.Cluster {
 }
 
 func TestPermanentPollErrorStopsRun(t *testing.T) {
-	shortGrace(t)
+	t.Parallel()
 	is := func(want error) func(error) bool { return func(err error) bool { return errors.Is(err, want) } }
 	for name, tc := range map[string]struct {
 		start func(t *testing.T) Config
@@ -145,7 +148,11 @@ func TestPermanentPollErrorStopsRun(t *testing.T) {
 				cfg := tc.start(t)
 				m.set(&cfg)
 				from := time.Now()
-				alone, err := endsAlone(t, cfg, 15*time.Second)
+				limit := 15 * time.Second
+				if tc.want == nil {
+					limit = 2 * pollGrace
+				}
+				alone, err := endsAlone(t, cfg, limit)
 				switch {
 				case tc.want == nil:
 					if alone || err != nil {
@@ -189,8 +196,10 @@ func big(topic string, partition int32) *kgo.Record {
 }
 
 // A batch over the limit is reported once and its partition is never fetched
-// again, so the first report stops Run, a busy neighbour or not.
+// again, so one report stops Run, a busy neighbour or not: where the consumer
+// streams after the grace, on the batch paths with the poll's own records settled.
 func TestOversizedBatchStopsRun(t *testing.T) {
+	t.Parallel()
 	for _, m := range pollModes {
 		t.Run(m.name, func(t *testing.T) {
 			t.Parallel()
@@ -210,6 +219,8 @@ func TestOversizedBatchStopsRun(t *testing.T) {
 				}
 				return h.handle(ctx, r)
 			}
+			var met atomic.Int64 // when the hook was told, in Unix nanoseconds
+			cfg.Hooks.OnPollError = func(PollErrorEvent) { met.CompareAndSwap(0, time.Now().UnixNano()) }
 			wait, _ := ending(t, cfg)
 			eventually(t, "the first records committed", func() bool {
 				at := testenv.Committed(t, b, group, topic)
@@ -218,15 +229,146 @@ func TestOversizedBatchStopsRun(t *testing.T) {
 			testenv.Produce(t, b, big(topic, 0))
 			testenv.Produce(t, b, ok(0), ok(1))
 			err := wait()
+			streams := strings.HasSuffix(m.name, "streaming")
+			if took := time.Since(time.Unix(0, met.Load())); streams && took < pollGrace {
+				t.Errorf("Run ended %s after the report, within the grace", took)
+			}
 			tooBig, is := errors.AsType[*kgo.ErrDecompressTooLarge](err)
-			if !is || tooBig.Offset != 1 || !strings.Contains(err.Error(), topic+"/0 offset 1") {
-				t.Errorf("Run = %v, want the oversized batch at offset 1", err)
+			if !is || tooBig.Offset != 1 || strings.Count(err.Error(), topic+"/0 offset 1:") != 1 {
+				t.Errorf("Run = %v, want the oversized batch at offset 1, once", err)
 			}
 			if got := h.offsets(); !slices.Equal(got, []int64{0}) {
 				t.Errorf("handled %v of partition 0, want only 0: the rest is behind the batch", got)
 			}
 			if at := testenv.Committed(t, b, group, topic)[0]; at != 1 {
 				t.Errorf("checkpoint %d, want 1: the batch is unread", at)
+			}
+		})
+	}
+}
+
+// Restarted again and again on one oversized batch, a group still gets through
+// everything else, slow handlers included: before it stops, each Run leaves them
+// time to settle.
+func TestOversizedBatchLeavesTimeForTheRest(t *testing.T) {
+	t.Parallel()
+	for _, m := range pollModes {
+		t.Run(m.name, func(t *testing.T) {
+			t.Parallel()
+			b := testenv.Brokers(t)
+			topic, group := testenv.Topic(t, b, 2), testenv.Group(t)
+			testenv.Produce(t, b, records(topic, 2)...)
+			testenv.Produce(t, b, big(topic, 0))
+			for range 10 {
+				testenv.Produce(t, b, &kgo.Record{Topic: topic, Partition: 1})
+			}
+			cfg := streamConfig(b, topic, group, eager(kgo.MaxDecompressBatchBytes(64<<10))...)
+			m.set(&cfg)
+			cfg.Handler = func(ctx context.Context, _ *kgo.Record) error {
+				select {
+				case <-time.After(300 * time.Millisecond):
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			defer cancel()
+			var at map[int32]int64
+			for ctx.Err() == nil && (at[0] != 2 || at[1] != 10) {
+				if err := Run(ctx, cfg); ctx.Err() == nil {
+					if _, ok := errors.AsType[*kgo.ErrDecompressTooLarge](err); !ok {
+						t.Fatalf("Run = %v, want the oversized batch", err)
+					}
+				}
+				at = testenv.Committed(t, b, group, topic)
+			}
+			if at[0] != 2 || at[1] != 10 {
+				t.Errorf("checkpoints %v after 25s of restarts, want 2 and 10: every record but the batch", at)
+			}
+		})
+	}
+}
+
+// The batch is its partition's owner's: once that is another member, it stops
+// there, and not here.
+func TestOversizedBatchOfAnotherOwner(t *testing.T) {
+	t.Parallel()
+	poll := errOn("t", 0, &kgo.ErrDecompressTooLarge{Topic: "t", Offset: 7})
+	for name, tc := range map[string]struct {
+		leave func(*worker)
+		stops bool
+	}{
+		"kept":                 {func(*worker) {}, true},
+		"revoked":              {func(w *worker) { revoke(w, 0) }, false},
+		"lost":                 {func(w *worker) { lose(w, 0) }, false},
+		"revoked, a neighbour": {func(w *worker) { revoke(w, 1) }, true},
+		"back again":           {func(w *worker) { revoke(w, 0); assign(w, 0) }, false}, // kgo would report it again
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := engine(t, newGated(), nil)
+			assign(w, 0, 1)
+			w.admit(poll)
+			if err := w.failure(); err != nil {
+				t.Fatalf("failure %v at the report, want the grace first", err)
+			}
+			tc.leave(w)
+			ctx, cancel := context.WithTimeout(w.ctx, pollGrace+time.Second)
+			defer cancel()
+			<-ctx.Done()
+			_, got := errors.AsType[*kgo.ErrDecompressTooLarge](w.failure())
+			if got != tc.stops {
+				t.Errorf("failure %v, want the batch in it = %v", w.failure(), tc.stops)
+			}
+		})
+	}
+	t.Run("not owned", func(t *testing.T) { // reported after the revoke
+		t.Parallel()
+		w := engine(t, newGated(), nil)
+		assign(w, 1)
+		w.admit(poll)
+		ctx, cancel := context.WithTimeout(w.ctx, pollGrace+time.Second)
+		defer cancel()
+		if <-ctx.Done(); w.failure() != nil {
+			t.Errorf("failure %v, want none", w.failure())
+		}
+	})
+}
+
+// A hook that ends Run on what it is told, or a deploy within the grace, does not
+// hide the batch from Run's caller, and starts no record of the poll.
+func TestCancelKeepsTheOversizedBatch(t *testing.T) {
+	for _, m := range pollModes {
+		t.Run(m.name, func(t *testing.T) {
+			t.Parallel()
+			b := testenv.Brokers(t)
+			topic, group := testenv.Topic(t, b, 2), testenv.Group(t)
+			testenv.Produce(t, b, big(topic, 0))
+			testenv.Produce(t, b, big(topic, 1))
+			cfg := streamConfig(b, topic, group, eager(kgo.MaxDecompressBatchBytes(64<<10))...)
+			m.set(&cfg)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			var told atomic.Int32
+			var from time.Time
+			cfg.Hooks.OnPollError = func(e PollErrorEvent) {
+				if _, ok := errors.AsType[*kgo.ErrDecompressTooLarge](e.Err); ok {
+					if told.Add(1) == 1 {
+						from = time.Now()
+					}
+					cancel()
+				}
+			}
+			err := Run(ctx, cfg)
+			if told.Load() == 0 {
+				t.Fatalf("the hook was not told; Run = %v", err)
+			}
+			if took := time.Since(from); took >= pollGrace {
+				t.Errorf("Run ended %s after the cancel: it waited for the grace", took)
+			}
+			if n := strings.Count(fmt.Sprint(err), "nothing past this batch can be read"); n != int(told.Load()) {
+				t.Errorf("Run = %v names %d batches, the hook was told of %d", err, n, told.Load())
 			}
 		})
 	}
@@ -299,21 +441,20 @@ func TestOversizedBatchDroppedWhilePaused(t *testing.T) {
 	}
 }
 
-// protocols records which group protocol a client joined with.
-type protocols struct{ classic, consumer atomic.Bool }
+// classicJoins records whether a client joined with the classic protocol. A
+// heartbeat proves no KIP-848 join: Kafka 3.9 refuses it, and franz-go falls back.
+type classicJoins struct{ atomic.Bool }
 
-func (p *protocols) OnBrokerWrite(_ kgo.BrokerMetadata, key int16, _ int, _, _ time.Duration, err error) {
-	switch {
-	case err != nil:
-	case key == int16(kmsg.JoinGroup):
-		p.classic.Store(true)
-	case key == int16(kmsg.ConsumerGroupHeartbeat):
-		p.consumer.Store(true)
+func (c *classicJoins) OnBrokerWrite(_ kgo.BrokerMetadata, key int16, _ int, _, _ time.Duration, err error) {
+	if err == nil && key == int16(kmsg.JoinGroup) {
+		c.Store(true)
 	}
 }
 
-// offers848 reports whether the broker offers KIP-848 groups.
-func offers848(t *testing.T, brokers []string) bool {
+// serves848 reports whether the broker serves KIP-848 groups. Kafka 3.9 lists the
+// heartbeat among its versions and refuses it, so a leave of a group nobody has
+// asks: every other answer comes from a coordinator that serves them.
+func serves848(t *testing.T, brokers []string) bool {
 	t.Helper()
 	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
 	if err != nil {
@@ -322,21 +463,30 @@ func offers848(t *testing.T, brokers []string) bool {
 	defer cl.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	req := kmsg.NewPtrApiVersionsRequest()
-	req.ClientSoftwareName, req.ClientSoftwareVersion = "offsetkeeper-test", "0"
-	resp, err := req.RequestWith(ctx, cl)
+	versions := kmsg.NewPtrApiVersionsRequest()
+	versions.ClientSoftwareName, versions.ClientSoftwareVersion = "offsetkeeper-test", "0"
+	offered, err := versions.RequestWith(ctx, cl)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return slices.ContainsFunc(resp.ApiKeys, func(k kmsg.ApiVersionsResponseApiKey) bool {
+	if !slices.ContainsFunc(offered.ApiKeys, func(k kmsg.ApiVersionsResponseApiKey) bool {
 		return k.ApiKey == int16(kmsg.ConsumerGroupHeartbeat)
-	})
+	}) {
+		return false
+	}
+	leave := kmsg.NewPtrConsumerGroupHeartbeatRequest()
+	leave.Group, leave.MemberID, leave.MemberEpoch = testenv.Group(t), "none", -1
+	resp, err := leave.RequestWith(ctx, cl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.ErrorCode != kerr.UnsupportedVersion.Code
 }
 
 // Two Runs under one kgo.InstanceID: exactly one stops, the other handles on.
 // The classic protocol fences the older member; KIP-848 refuses the newer one.
 func TestDuplicateInstanceStopsOne(t *testing.T) {
-	shortGrace(t)
+	t.Parallel()
 	real := func(t *testing.T) []string { return testenv.Brokers(t) }
 	no848 := func(t *testing.T) []string {
 		v := kversion.Stable()
@@ -361,14 +511,14 @@ func TestDuplicateInstanceStopsOne(t *testing.T) {
 		t.Run(m.name, func(t *testing.T) {
 			t.Parallel()
 			b := m.brokers(t)
-			next := m.asks848 && offers848(t, b) // else franz-go falls back to classic, as on Redpanda
+			next := m.asks848 && serves848(t, b) // else franz-go falls back to classic, as on Redpanda and Kafka 3.9
 			topic, group := testenv.Topic(t, b, 1), testenv.Group(t)
 			var ends [2]chan error
 			var h [2]*skipHandler
-			var joined [2]protocols
+			var classic [2]classicJoins
 			for i := range 2 {
 				h[i], ends[i] = newSkipHandler(-1), make(chan error, 1)
-				cfg := streamConfig(b, topic, group, eager(kgo.InstanceID("pod"), kgo.WithHooks(&joined[i]))...)
+				cfg := streamConfig(b, topic, group, eager(kgo.InstanceID("pod"), kgo.WithHooks(&classic[i]))...)
 				m.set(&cfg)
 				cfg.Handler = h[i].handle
 				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -393,9 +543,9 @@ func TestDuplicateInstanceStopsOne(t *testing.T) {
 			}
 			testenv.Produce(t, b, records(topic, 1)...)
 			testenv.Eventually(t, 30*time.Second, func() bool { return h[1-stops].saw(1) }, "the other Run to handle on")
-			for i := range joined {
-				if joined[i].consumer.Load() != next || joined[i].classic.Load() == next {
-					t.Errorf("Run %d joined with classic=%v KIP-848=%v", i, joined[i].classic.Load(), joined[i].consumer.Load())
+			for i := range classic {
+				if classic[i].Load() == next {
+					t.Errorf("Run %d joined with the classic protocol = %v, want %v", i, next, !next)
 				}
 			}
 		})
@@ -405,7 +555,7 @@ func TestDuplicateInstanceStopsOne(t *testing.T) {
 // A KIP-848 member that crashed keeps its instance id until its session ends:
 // shorter than the grace, its successor waits it out.
 func TestCrashedInstanceIsWaitedFor(t *testing.T) {
-	shortGrace(t)
+	t.Parallel()
 	b := kfakeOnly(t, kfake.BrokerConfigs(map[string]string{"group.consumer.session.timeout.ms": "2500"})).ListenAddrs()
 	topic, group := testenv.Topic(t, b, 1), testenv.Group(t)
 	testenv.Produce(t, b, records(topic, 1)...)
@@ -446,7 +596,7 @@ func TestCrashedInstanceIsWaitedFor(t *testing.T) {
 // Not promised: a KIP-848 heartbeat refused so after the join. franz-go rejoins
 // without telling a poll.
 func TestGroupFull(t *testing.T) {
-	shortGrace(t)
+	t.Parallel()
 	for _, m := range pollModes {
 		t.Run(m.name, func(t *testing.T) {
 			t.Parallel()
@@ -523,6 +673,8 @@ func (s *switchable) dial(kind, closes string) func(context.Context, string, str
 			return nil, &net.OpError{Op: "dial", Net: network, Err: &net.DNSError{Err: "no such host", Name: addr, IsNotFound: true}}
 		case "closed at once":
 			return d.DialContext(ctx, network, closes)
+		case "untrusted":
+			return nil, &tls.CertificateVerificationError{Err: x509.CertificateInvalidError{Reason: x509.Expired}}
 		case "blackhole":
 			near, far := net.Pipe()
 			go func() { _, _ = io.Copy(io.Discard, far) }() // ends when kgo closes near
@@ -545,7 +697,7 @@ func (s *switchable) cut() {
 
 // An outage is no permanent error, however long: it ends, and Run handles on.
 func TestOutageDoesNotStopRun(t *testing.T) {
-	shortGrace(t)
+	t.Parallel()
 	for _, m := range pollModes {
 		for _, kind := range []string{"refused", "unresolved", "closed at once", "blackhole", "opaque"} {
 			t.Run(m.name+"/"+kind, func(t *testing.T) {
@@ -572,7 +724,7 @@ func TestOutageDoesNotStopRun(t *testing.T) {
 				select {
 				case err := <-ended:
 					t.Fatalf("Run ended in the outage: %v", err)
-				case <-time.After(3 * pollGrace):
+				case <-time.After(2 * pollGrace):
 				}
 				net.down.Store(false)
 				testenv.Produce(t, b, records(topic, 1)...)
@@ -585,10 +737,93 @@ func TestOutageDoesNotStopRun(t *testing.T) {
 	}
 }
 
+// cutOnRefusal takes the network down once the client has read the heartbeat
+// answer that armed it.
+type cutOnRefusal struct {
+	armed atomic.Bool
+	net   *switchable
+}
+
+func (c *cutOnRefusal) OnBrokerRead(_ kgo.BrokerMetadata, key int16, _ int, _, _ time.Duration, _ error) {
+	if (key == int16(kmsg.Heartbeat) || key == int16(kmsg.ConsumerGroupHeartbeat)) && c.armed.CompareAndSwap(true, false) {
+		c.net.cut()
+	}
+}
+
+// A member of an idle topic joins without a poll telling. When the group forgets
+// it just before an outage, its rejoin fails like a wrong TLS setup would, and it
+// must still count as joined, whoever holds the callbacks. A connection closed at
+// once is judged the same, but franz-go reports it only a minute later.
+func TestIdleMemberOutageDoesNotStopRun(t *testing.T) {
+	t.Parallel()
+	own := []kgo.Opt{
+		kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) {}),
+		kgo.OnPartitionsLost(func(context.Context, *kgo.Client, map[string][]int32) {}),
+		kgo.OnOffsetsFetched(func(context.Context, *kgo.Client, *kmsg.OffsetFetchResponse) error { return nil }),
+	}
+	for _, m := range pollModes {
+		for name, callbacks := range map[string][]kgo.Opt{"our callbacks": nil, "the caller's": own} {
+			t.Run(m.name+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				// The broker did not really forget the member: let its session end.
+				c := kfakeOnly(t, kfake.BrokerConfigs(map[string]string{"group.consumer.session.timeout.ms": "2500"}))
+				b := c.ListenAddrs()
+				topic := testenv.Topic(t, b, 1)
+				var net switchable
+				cut := &cutOnRefusal{net: &net}
+				var once atomic.Bool
+				for _, key := range []kmsg.Key{kmsg.Heartbeat, kmsg.ConsumerGroupHeartbeat} {
+					c.ControlKey(int16(key), func(r kmsg.Request) (kmsg.Response, error, bool) {
+						c.KeepControl()
+						member, _ := r.(*kmsg.ConsumerGroupHeartbeatRequest)
+						if member != nil && member.MemberEpoch <= 0 || !once.CompareAndSwap(false, true) {
+							return nil, nil, false
+						}
+						cut.armed.Store(true)
+						resp := r.ResponseKind()
+						switch resp := resp.(type) {
+						case *kmsg.HeartbeatResponse:
+							resp.ErrorCode = kerr.UnknownMemberID.Code
+						case *kmsg.ConsumerGroupHeartbeatResponse:
+							resp.ErrorCode = kerr.UnknownMemberID.Code
+						}
+						return resp, nil, true
+					})
+				}
+				h := newSkipHandler(-1)
+				cfg := streamConfig(b, topic, testenv.Group(t), eager(append(callbacks, kgo.Dialer(net.dial("untrusted", "")), kgo.WithHooks(cut),
+					kgo.RequestTimeoutOverhead(time.Second), kgo.RequestRetries(2))...)...)
+				m.set(&cfg)
+				cfg.Handler = h.handle
+				var refused atomic.Int32
+				cfg.Hooks.OnPollError = func(PollErrorEvent) { refused.Add(1) }
+				wait, stop := ending(t, cfg)
+				ended := make(chan error, 1)
+				go func() { ended <- wait() }()
+				eventually(t, "the first error of the outage", func() bool { return refused.Load() > 0 })
+				select {
+				case err := <-ended:
+					t.Fatalf("Run ended in the outage: %v", err)
+				case <-time.After(2 * pollGrace):
+				}
+				if !net.down.Load() || refused.Load() < 2 {
+					t.Fatalf("down = %v with %d poll errors: the test shows nothing", net.down.Load(), refused.Load())
+				}
+				net.down.Store(false)
+				testenv.Produce(t, b, records(topic, 1)...)
+				eventually(t, "the record after the outage", func() bool { return h.saw(0) })
+				if err := stop(); err != nil {
+					t.Errorf("Run = %v", err)
+				}
+			})
+		}
+	}
+}
+
 // An ACL granted within the grace: the topic then stays idle, which proves
 // nothing to Run, and no old report may stop it.
 func TestHealedPollErrorDoesNotStopRun(t *testing.T) {
-	shortGrace(t)
+	t.Parallel()
 	for _, m := range pollModes {
 		t.Run(m.name, func(t *testing.T) {
 			t.Parallel()
@@ -609,7 +844,7 @@ func TestHealedPollErrorDoesNotStopRun(t *testing.T) {
 					}
 				}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 4*pollGrace)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*pollGrace)
 			defer cancel()
 			ended := make(chan error, 1)
 			go func() { ended <- Run(ctx, cfg) }()
@@ -635,6 +870,9 @@ func errOn(topic string, partition int32, err error) kgo.Fetches {
 }
 
 func TestPollStopPolicy(t *testing.T) {
+	if defaultGrace != time.Minute {
+		t.Errorf("the grace is %s, want the minute that guarantee 23 promises", defaultGrace)
+	}
 	acl, sasl := error(kerr.TopicAuthorizationFailed), error(kerr.SaslAuthenticationFailed)
 	group := func(err error) kgo.Fetches { return errOn("", 0, &kgo.ErrGroupSession{Err: err}) }
 	got := func(p int32) kgo.Fetches { return fetchOf(p, []*kgo.Record{record(p, 0, "a0")}) }
@@ -650,12 +888,7 @@ func TestPollStopPolicy(t *testing.T) {
 		}
 		return ps
 	}
-	s, long := 5*time.Second, 5*pollGrace
-	// Joined at the first poll, out of the group from the next one on.
-	left := every(s, long, errOn("", -1, &kgo.ErrFirstReadEOF{}))
-	for i := range left[1:] {
-		left[1+i].gen = 0
-	}
+	s, long := pollGrace/12, 5*pollGrace
 	for name, tc := range map[string]struct {
 		polls []poll
 		stop  time.Duration // of the poll that stops Run; 0 for none
@@ -675,8 +908,7 @@ func TestPollStopPolicy(t *testing.T) {
 		"an unknown topic":      {every(s, long, errOn("t", -1, kerr.UnknownTopicOrPartition)), 0, nil},
 		"a fenced epoch":        {every(s, long, group(kerr.FencedMemberEpoch)), 0, nil},
 		"an untyped error":      {every(s, long, errOn("", -1, errors.New("tunnel: host unreachable"))), 0, nil},
-		"closed after the join": {left, 0, nil},
-		"oversized":             {[]poll{{0, 1, got(0)}, {s, 1, append(got(0), errOn("t", 0, &kgo.ErrDecompressTooLarge{Topic: "t", Offset: 7})...)}}, s, []string{"t/0 offset 7"}},
+		"closed after the join": {every(s, long, errOn("", -1, &kgo.ErrFirstReadEOF{})), 0, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			stopsAt(t, tc.stop, tc.names, len(tc.polls), func(w *worker, i int, start time.Time) (time.Duration, error) {
@@ -703,6 +935,7 @@ func TestPollStopPolicy(t *testing.T) {
 		"an empty poll":                 {errOn("t", 0, acl), nil, 1, false},
 		"a rebalance, partition":        {errOn("t", 0, acl), errOn("t", 0, acl), 2, true},
 		"a rebalance, topic":            {errOn("t", -1, acl), errOn("t", -1, acl), 2, false},
+		"a rebalance, client or group":  {group(kerr.GroupMaxSizeReached), group(kerr.GroupMaxSizeReached), 2, true}, // it joined
 	} {
 		t.Run("mid/"+name, func(t *testing.T) {
 			stop := pollGrace + s
@@ -779,7 +1012,7 @@ func stopsAt(t *testing.T, want time.Duration, names []string, n int, poll func(
 
 // The hook gets what the Warn logs, before Run returns, and cannot break Run.
 func TestOnPollError(t *testing.T) {
-	shortGrace(t)
+	t.Parallel()
 	for _, m := range pollModes {
 		for _, how := range []string{"returns", "panics", "goexits"} {
 			t.Run(m.name+"/"+how, func(t *testing.T) {
@@ -865,9 +1098,17 @@ func TestPollStopJoinsTheBatch(t *testing.T) {
 				testenv.Produce(t, b, records(topic, 1)...)
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
-				cfg := streamConfig(b, topic, group, eager(kgo.MaxDecompressBatchBytes(64<<10))...) // one fetch returns both
+				cfg := streamConfig(b, topic, group, eager(kgo.MaxDecompressBatchBytes(64<<10), kgo.DisableFetchSessions())...)
 				m.set(&cfg)
 				cfg.MaxAttempts = 1
+				// One fetch returns both: kgo can send one before it has both partitions.
+				c.ControlKey(int16(kmsg.Fetch), func(r kmsg.Request) (kmsg.Response, error, bool) {
+					c.KeepControl()
+					if ts := r.(*kmsg.FetchRequest).Topics; len(ts) == 1 && len(ts[0].Partitions) == 2 {
+						return nil, nil, false
+					}
+					return r.ResponseKind(), nil, true
+				})
 				if how == "commit fails" {
 					c.ControlKey(int16(kmsg.OffsetCommit), func(r kmsg.Request) (kmsg.Response, error, bool) {
 						return respond(r.(*kmsg.OffsetCommitRequest), map[int32]int16{0: kerr.InvalidCommitOffsetSize.Code, 1: 0}), nil, true

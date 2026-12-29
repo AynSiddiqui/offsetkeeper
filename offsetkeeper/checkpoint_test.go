@@ -28,9 +28,9 @@ import (
 
 func resetTo(o kgo.Offset) kgo.Opt { return kgo.ConsumeResetOffset(o) }
 
-func seekToStart(topic string) kgo.Opt {
+func seekTo(topic string, at int64) kgo.Opt {
 	return kgo.OnPartitionsAssigned(func(_ context.Context, cl *kgo.Client, _ map[string][]int32) {
-		cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{topic: {0: {Epoch: -1, Offset: 0}}})
+		cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{topic: {0: {Epoch: -1, Offset: at}}})
 	})
 }
 
@@ -43,8 +43,8 @@ func limited(key kmsg.Key, max int16) *kversion.Versions {
 
 // aboveStops runs cfg, which must end by itself with ErrLogReset for partition 0
 // of topic, whose checkpoint at is above its end, having handled none of its
-// records and moved nothing. It returns whether the error is kgo's notice.
-func aboveStops(t *testing.T, cfg Config, at, end int64) (native bool) {
+// records and moved nothing. kgo's own notice may come on top.
+func aboveStops(t *testing.T, cfg Config, at, end int64) {
 	t.Helper()
 	var log syncBuf
 	logTo(&log)(&cfg)
@@ -58,11 +58,8 @@ func aboveStops(t *testing.T, cfg Config, at, end int64) (native bool) {
 	alone, err := endsAlone(t, cfg, 20*time.Second)
 	topic := cfg.Topics[0]
 	want := fmt.Sprintf("offsetkeeper: %s/0: the group's committed offset %d is above the log end %d (", topic, at, end)
-	if _, native = errors.AsType[*kgo.ErrDataLoss](err); native {
-		want = fmt.Sprintf("offsetkeeper: %s/0: %v (consumed to %d, reset to %d)", topic, ErrLogReset, at, end)
-	}
-	if !alone || !errors.Is(err, ErrLogReset) || !strings.Contains(err.Error(), want) {
-		t.Errorf("Run ended by itself = %v with %v, want ErrLogReset and %q", alone, err, want)
+	if !alone || !errors.Is(err, ErrLogReset) || strings.Count(err.Error(), want) != 1 {
+		t.Errorf("Run ended by itself = %v with %v, want ErrLogReset and %q once", alone, err, want)
 	}
 	if got := h.offsets(); len(got) != 0 {
 		t.Errorf("handled %v of the partition, want nothing", got)
@@ -70,10 +67,9 @@ func aboveStops(t *testing.T, cfg Config, at, end int64) (native bool) {
 	if got := committedAt(t, cfg.Brokers, cfg.Group, topic, 0); got != at {
 		t.Errorf("checkpoint %d, want it left at %d", got, at)
 	}
-	if n := len(log.lines("level=ERROR", "offsetkeeper: log reset")); n != 1 {
+	if n := len(log.lines("level=ERROR", "offsetkeeper: log reset", "is above the log end")); n != 1 {
 		t.Errorf("%d log reset lines, want 1:\n%s", n, log.String())
 	}
-	return native
 }
 
 // logEpoch is the leader epoch at the end of partition 0: Kafka starts at 0,
@@ -127,25 +123,56 @@ func TestCheckpointAboveEndStopsRun(t *testing.T) {
 				checkpoint(t, b, group, topic, 0, 5, epoch)
 				cfg := streamConfig(b, topic, group, tc.opts...)
 				m.set(&cfg)
-				// kgo checks an epoch the log knows, and says more: its notice stays.
-				if native := aboveStops(t, cfg, 5, int64(tc.n)); native != (tc.epoch == 0) {
-					t.Errorf("Run's error wraps *kgo.ErrDataLoss = %v", native)
-				}
+				aboveStops(t, cfg, 5, int64(tc.n))
 			})
 		}
 	}
-	// A seek of the caller's does not vouch for the checkpoint.
-	t.Run("caller seeks/by-partition-batch", func(t *testing.T) {
-		t.Parallel()
-		b := testenv.Brokers(t)
-		topic, group := testenv.Topic(t, b, 1), testenv.Group(t)
-		testenv.Produce(t, b, records(topic, 3)...)
-		checkpoint(t, b, group, topic, 0, 5, -1)
-		aboveStops(t, streamConfig(b, topic, group, seekToStart(topic)), 5, 3)
-	})
+	// A seek of the caller's does not vouch for the checkpoint, and kgo then never
+	// looks at its epoch.
+	for _, to := range []int64{0, 3} {
+		for _, m := range pollModes {
+			t.Run(fmt.Sprintf("caller seeks to %d/%s", to, m.name), func(t *testing.T) {
+				t.Parallel()
+				b := testenv.Brokers(t)
+				topic, group := testenv.Topic(t, b, 1), testenv.Group(t)
+				testenv.Produce(t, b, records(topic, 3)...)
+				checkpoint(t, b, group, topic, 0, 5, logEpoch(t, b, topic))
+				cfg := streamConfig(b, topic, group, seekTo(topic, to))
+				m.set(&cfg)
+				aboveStops(t, cfg, 5, 3)
+			})
+		}
+	}
 }
 
-// kgo drops an epoch it cannot use, and older versions answer in other fields.
+// Asked about an epoch it has no record of, a broker answers -1, and kgo keeps the
+// offset and later resets it without a notice.
+func TestCheckpointAboveEndUndefinedEpoch(t *testing.T) {
+	for _, m := range pollModes {
+		t.Run(m.name, func(t *testing.T) {
+			t.Parallel()
+			c, b, topic := faults(t, 1)
+			group := testenv.Group(t)
+			testenv.Produce(t, b, records(topic, 3)...)
+			checkpoint(t, b, group, topic, 0, 5, 0)
+			c.ControlKey(int16(kmsg.OffsetForLeaderEpoch), func(r kmsg.Request) (kmsg.Response, error, bool) {
+				c.KeepControl()
+				req := r.(*kmsg.OffsetForLeaderEpochRequest)
+				resp := req.ResponseKind().(*kmsg.OffsetForLeaderEpochResponse)
+				p := kmsg.NewOffsetForLeaderEpochResponseTopicPartition()
+				p.EndOffset, p.LeaderEpoch = -1, -1
+				resp.Topics = []kmsg.OffsetForLeaderEpochResponseTopic{{Topic: topic, Partitions: []kmsg.OffsetForLeaderEpochResponseTopicPartition{p}}}
+				return resp, nil, true
+			})
+			cfg := streamConfig(b, topic, group, resetTo(kgo.NewOffset().AtEnd()))
+			m.set(&cfg)
+			aboveStops(t, cfg, 5, 3)
+		})
+	}
+}
+
+// Whether kgo can check an epoch does not matter, nor in which field an older
+// version answers.
 func TestCheckpointAboveEndOldVersions(t *testing.T) {
 	for name, tc := range map[string]struct {
 		broker, client *kversion.Versions
@@ -173,9 +200,7 @@ func TestCheckpointAboveEndOldVersions(t *testing.T) {
 					cfg.ClientOpts = append(cfg.ClientOpts, kgo.MaxVersions(tc.client))
 				}
 				m.set(&cfg)
-				if aboveStops(t, cfg, 5, 3) {
-					t.Error("left to kgo, which may not check it")
-				}
+				aboveStops(t, cfg, 5, 3)
 			})
 		}
 	}
@@ -191,7 +216,7 @@ func TestCheckpointInRangeStarts(t *testing.T) {
 		"at the end":      {3, 0, nil, []int64{3}},
 		"below the start": {1, 2, nil, []int64{2, 3}},
 		"none":            {-1, 0, nil, []int64{0, 1, 2, 3}},
-		"caller seeks":    {3, 0, func(topic string) []kgo.Opt { return []kgo.Opt{seekToStart(topic)} }, []int64{0, 1, 2, 3}},
+		"caller seeks":    {3, 0, func(topic string) []kgo.Opt { return []kgo.Opt{seekTo(topic, 0)} }, []int64{0, 1, 2, 3}},
 		// The group's own offset, above the end, is not where this caller reads from.
 		"kept elsewhere": {5, 0, func(topic string) []kgo.Opt {
 			return []kgo.Opt{kgo.AdjustFetchOffsetsFn(func(_ context.Context, m map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error) {
@@ -272,6 +297,7 @@ func endsAnswer(c *kfake.Cluster, answer func(ask, partition int32) (end int64, 
 // A partition is judged by its own answers alone. Both checkpoints are 3, and the
 // log ends there: only the scripted answers say otherwise.
 func TestCheckpointAnswers(t *testing.T) {
+	t.Parallel()
 	low := func(p, want int32) (int64, *kerr.Error, bool) {
 		if p == want {
 			return 1, nil, true
@@ -279,9 +305,18 @@ func TestCheckpointAnswers(t *testing.T) {
 		return 3, nil, true
 	}
 	refused := kerr.TopicAuthorizationFailed
+	// away is a leader election: no end for the first five asks.
+	away := func(code *kerr.Error, then func(ask, p int32) (int64, *kerr.Error, bool)) func(ask, p int32) (int64, *kerr.Error, bool) {
+		return func(ask, p int32) (int64, *kerr.Error, bool) {
+			if ask <= 5 {
+				return 0, code, true
+			}
+			return then(ask, p)
+		}
+	}
 	for name, tc := range map[string]struct {
 		answer func(ask, p int32) (int64, *kerr.Error, bool)
-		asks   int32
+		asks   int32   // 0: as many as fit
 		stops  []int32 // partitions named; none: Run starts
 	}{
 		// Each is low once and fine once, and the last answer of the poll is low.
@@ -303,16 +338,25 @@ func TestCheckpointAnswers(t *testing.T) {
 		"low, then left out": {func(ask, p int32) (int64, *kerr.Error, bool) {
 			end, _, _ := low(p, 0)
 			return end, nil, ask == 1 || p == 1
-		}, 3, []int32{0}},
+		}, 0, []int32{0}},
 		"an error, then low": {func(ask, p int32) (int64, *kerr.Error, bool) {
 			if ask < 3 {
 				return 0, refused, true
 			}
 			return low(p, 1)
 		}, 3, []int32{1}},
-		"only errors": {func(_, _ int32) (int64, *kerr.Error, bool) { return 0, refused, true }, 3, nil},
+		"only errors":                     {func(_, _ int32) (int64, *kerr.Error, bool) { return 0, refused, true }, 3, nil},
+		"offsets not available, then low": {away(kerr.OffsetNotAvailable, func(_, p int32) (int64, *kerr.Error, bool) { return low(p, 0) }), 8, []int32{0}},
+		"no leader, then fine":            {away(kerr.LeaderNotAvailable, func(_, p int32) (int64, *kerr.Error, bool) { return low(p, -1) }), 6, nil},
+		"low once, then no leader": {func(ask, p int32) (int64, *kerr.Error, bool) {
+			if ask > 1 && p == 0 {
+				return 0, kerr.OffsetNotAvailable, true
+			}
+			return low(p, 0)
+		}, 0, []int32{0}},
+		"never a leader": {func(_, _ int32) (int64, *kerr.Error, bool) { return 0, kerr.OffsetNotAvailable, true }, 0, nil},
 	} {
-		for _, m := range pollModes {
+		for i, m := range pollModes {
 			t.Run(name+"/"+m.name, func(t *testing.T) {
 				t.Parallel()
 				c, b, topic := faults(t, 2)
@@ -321,7 +365,7 @@ func TestCheckpointAnswers(t *testing.T) {
 					for range 3 {
 						testenv.Produce(t, b, &kgo.Record{Topic: topic, Partition: p})
 					}
-					checkpoint(t, b, group, topic, p, 3, -1)
+					checkpoint(t, b, group, topic, p, 3, int32(i%2)-1) // known or not, the epoch decides nothing
 				}
 				asks := endsAnswer(c, tc.answer)
 				var handled atomic.Int32
@@ -347,11 +391,110 @@ func TestCheckpointAnswers(t *testing.T) {
 						t.Errorf("Run = %v, want ErrLogReset", err)
 					}
 				}
-				if n := asks.Load(); n != tc.asks {
-					t.Errorf("%d asks, want %d", n, tc.asks)
+				if n := asks.Load(); n != tc.asks && (tc.asks != 0 || n < 3) {
+					t.Errorf("%d asks, want %d (0: 3 or more)", n, tc.asks)
 				}
 			})
 		}
+	}
+}
+
+// A leader that does not answer costs the partitions of the others none of their
+// asks: one low end, put right at the next ask, stops nobody.
+func TestCheckpointSilentNeighbour(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		low  int32 // so many answers of the other leader are low
+		stop bool
+	}{{"low once", 1, false}, {"low", 1000, true}} {
+		for _, m := range pollModes {
+			t.Run(tc.name+"/"+m.name, func(t *testing.T) {
+				t.Parallel()
+				group := testenv.Group(t)
+				c := kfakeOnly(t, kfake.NumBrokers(3))
+				b, co := c.ListenAddrs(), c.CoordinatorFor(group)
+				topic := testenv.Topic(t, b, 2)
+				for p := range int32(2) { // partition 0's leader is the silent one
+					if err := c.MoveTopicPartition(topic, p, (co+1+p)%3); err != nil {
+						t.Fatal(err)
+					}
+					for range 3 {
+						testenv.Produce(t, b, &kgo.Record{Topic: topic, Partition: p})
+					}
+					checkpoint(t, b, group, topic, p, 3, -1)
+				}
+				free := make(chan struct{})
+				release := sync.OnceFunc(func() { close(free) })
+				t.Cleanup(release)
+				var asks atomic.Int32
+				c.ControlKey(int16(kmsg.ListOffsets), func(r kmsg.Request) (kmsg.Response, error, bool) {
+					c.KeepControl()
+					req := r.(*kmsg.ListOffsetsRequest)
+					if req.Topics[0].Partitions[0].Partition == 0 {
+						c.SleepControl(func() { <-free })
+						return nil, nil, false
+					}
+					if asks.Add(1) > tc.low {
+						return nil, nil, false // the truth
+					}
+					resp := req.ResponseKind().(*kmsg.ListOffsetsResponse)
+					p := kmsg.NewListOffsetsResponseTopicPartition()
+					p.Partition, p.Offset = 1, 2
+					resp.Topics = []kmsg.ListOffsetsResponseTopic{{Topic: topic, Partitions: []kmsg.ListOffsetsResponseTopicPartition{p}}}
+					return resp, nil, true
+				})
+				var handled atomic.Int32
+				cfg := streamConfig(b, topic, group)
+				m.set(&cfg)
+				cfg.Handler = func(_ context.Context, r *kgo.Record) error { handled.Add(1 + r.Partition*100); return nil }
+				wait, stop := ending(t, cfg)
+				if tc.stop {
+					if err := wait(); !errors.Is(err, ErrLogReset) || !strings.Contains(err.Error(), topic+"/1: ") || strings.Contains(err.Error(), topic+"/0: ") {
+						t.Errorf("Run = %v, want ErrLogReset for partition 1 alone", err)
+					}
+					return
+				}
+				testenv.Produce(t, b, &kgo.Record{Topic: topic, Partition: 1})
+				testenv.Eventually(t, 3*checkpointTimeout, func() bool { return handled.Load() >= 101 }, "the new record of the healthy partition")
+				release()
+				if err := stop(); err != nil {
+					t.Errorf("Run = %v, want it to start", err)
+				}
+			})
+		}
+	}
+}
+
+// Asks sent side by side while a leader takes its time are one look at its log,
+// not three.
+func TestCheckpointSlowLeader(t *testing.T) {
+	t.Parallel()
+	c, b, topic := faults(t, 1)
+	group := testenv.Group(t)
+	testenv.Produce(t, b, records(topic, 3)...)
+	checkpoint(t, b, group, topic, 0, 3, -1)
+	from := time.Now()
+	c.ControlKey(int16(kmsg.ListOffsets), func(r kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		c.SleepControl(func() { <-time.After(time.Until(from.Add(3 * time.Second))) }) // a broker that just came up
+		if time.Since(from) > 3100*time.Millisecond {
+			return nil, nil, false
+		}
+		resp := r.ResponseKind().(*kmsg.ListOffsetsResponse)
+		p := kmsg.NewListOffsetsResponseTopicPartition()
+		p.Offset = 2
+		resp.Topics = []kmsg.ListOffsetsResponseTopic{{Topic: topic, Partitions: []kmsg.ListOffsetsResponseTopicPartition{p}}}
+		return resp, nil, true
+	})
+	h := newSkipHandler(-1)
+	cfg := streamConfig(b, topic, group)
+	cfg.Handler = h.handle
+	stop := run(t, cfg)
+	testenv.Produce(t, b, records(topic, 1)...)
+	eventually(t, "the new record", func() bool { return h.saw(3) })
+	if err := stop(); err != nil {
+		t.Errorf("Run = %v, want it to start", err)
 	}
 }
 
@@ -392,6 +535,7 @@ func silentLeader(t *testing.T, group string, n int, at int64) (b []string, topi
 // A leader that does not answer delays the start and does not prevent it. A
 // cancel does not wait for it.
 func TestCheckpointUnanswered(t *testing.T) {
+	t.Parallel()
 	for _, m := range pollModes {
 		for _, cancelled := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/cancelled=%v", m.name, cancelled), func(t *testing.T) {
@@ -412,8 +556,8 @@ func TestCheckpointUnanswered(t *testing.T) {
 					return
 				}
 				testenv.Eventually(t, 3*checkpointTimeout, func() bool { return h.saw(3) }, "the record at the checkpoint")
-				if d := time.Since(from); d < checkpointTimeout-time.Second {
-					t.Errorf("read on after %s, before the check gave up", d)
+				if d := time.Since(from); d < checkpointTimeout-time.Second || d > checkpointTimeout+2*time.Second {
+					t.Errorf("read on after %s, want about %s", d, checkpointTimeout)
 				}
 				if err := stop(); err != nil {
 					t.Errorf("Run = %v", err)
@@ -514,9 +658,73 @@ func TestCheckpointAboveEndBeforeTheFirstPoll(t *testing.T) {
 	}
 }
 
+// atClose is a kgo hook that calls itself with Run's worker while its client closes,
+// standing for a check that ends only then.
+type atClose func(*worker)
+
+func (f atClose) OnClientClosed(cl *kgo.Client) {
+	for _, h := range cl.OptValue(kgo.WithHooks).([]kgo.Hook) {
+		if ours, ok := h.(selectHook); ok {
+			f(ours.w)
+		}
+	}
+}
+
+// Whatever else ends Run, before or after the check, its error has the reset, once:
+// the caller must not restart on the other cause alone.
+func TestLogResetJoinsEveryError(t *testing.T) {
+	t.Parallel()
+	const above = "the group's committed offset 5 is above the log end 3 "
+	late := kgo.WithHooks(atClose(func(w *worker) {
+		w.failResets([]error{fmt.Errorf("offsetkeeper: t/0: %s(%w)", above, ErrLogReset)})
+	}))
+	for name, tc := range map[string]struct {
+		at    int64
+		dlq   string
+		opts  []kgo.Opt
+		cause error // beside ErrLogReset; nil for none
+	}{
+		"reset, then a missing DLQ":   {5, "missing", nil, kerr.UnknownTopicOrPartition},
+		"a missing DLQ, then a reset": {-1, "missing", []kgo.Opt{late}, kerr.UnknownTopicOrPartition},
+		"a cancel, then a reset":      {-1, "", []kgo.Opt{late}, nil},
+		"a reset, then another":       {5, "", []kgo.Opt{late}, nil},
+	} {
+		for _, m := range pollModes {
+			t.Run(name+"/"+m.name, func(t *testing.T) {
+				t.Parallel()
+				_, b, topic := faults(t, 1)
+				group := testenv.Group(t)
+				testenv.Produce(t, b, records(topic, 3)...)
+				if tc.at >= 0 {
+					checkpoint(t, b, group, topic, 0, tc.at, -1)
+				}
+				cfg := streamConfig(b, topic, group, tc.opts...)
+				m.set(&cfg)
+				cfg.DLQTopic = tc.dlq
+				limit := 5 * time.Second
+				if tc.at < 0 && tc.dlq == "" { // only the cancel ends it
+					limit = time.Second
+				}
+				_, err := endsAlone(t, cfg, limit)
+				if !errors.Is(err, ErrLogReset) || tc.cause != nil && !errors.Is(err, tc.cause) {
+					t.Errorf("Run = %v, want ErrLogReset and %v", err, tc.cause)
+				}
+				want := 1
+				if tc.at >= 0 && tc.opts != nil {
+					want = 2 // two partitions, by their names
+				}
+				if n := strings.Count(fmt.Sprint(err), above); n != want {
+					t.Errorf("Run = %v names the reset %d times, want %d", err, n, want)
+				}
+			})
+		}
+	}
+}
+
 // A partition that arrives in mid-run stops Run too, and what the member settled
 // of the others is committed first.
 func TestCheckpointAboveEndMidRun(t *testing.T) {
+	t.Parallel()
 	for _, m := range pollModes {
 		t.Run(m.name, func(t *testing.T) {
 			t.Parallel()
@@ -586,6 +794,7 @@ func TestCheckpointAboveEndMidRun(t *testing.T) {
 // With the check replaced by a caller's callback, a poll that resumes below the
 // checkpoint still tells, if it returns a record.
 func TestResumedBelowCheckpointStopsRun(t *testing.T) {
+	t.Parallel()
 	mine := kgo.OnOffsetsFetched(func(context.Context, *kgo.Client, *kmsg.OffsetFetchResponse) error { return nil })
 	keep := kgo.AdjustFetchOffsetsFn(func(_ context.Context, m map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error) {
 		return m, nil
@@ -629,18 +838,21 @@ func watermarked(topic string, from, hwm int64) kgo.Fetches {
 // Below the checkpoint, only the leader's word stops Run: a follower's watermark
 // lags, and a seek back stays under a good one.
 func TestResumedAsksTheLeader(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		at, from, hwm int64
-		again         bool // the era already received records
+		again         bool        // the era already received records
+		code          *kerr.Error // the leader's answer; nil for the end, 3
 		asks          int32
 		stops         bool
 	}{
-		"above the end":        {5, 0, 3, false, 3, true},
-		"a lagging follower":   {3, 0, 2, false, 1, false},
-		"a seek back":          {3, 0, 3, false, 0, false},
-		"an unknown watermark": {5, 0, -1, false, 0, false},
-		"a zero watermark":     {5, 0, 0, false, 0, false},
-		"a later poll":         {5, 1, 3, true, 0, false}, // sealResets has that case
+		"above the end":        {5, 0, 3, false, nil, 3, true},
+		"a lagging follower":   {3, 0, 2, false, nil, 1, false},
+		"and no leader's word": {3, 0, 2, false, kerr.TopicAuthorizationFailed, 3, false},
+		"a seek back":          {3, 0, 3, false, nil, 0, false},
+		"an unknown watermark": {5, 0, -1, false, nil, 0, false},
+		"a zero watermark":     {5, 0, 0, false, nil, 0, false},
+		"a later poll":         {5, 1, 3, true, nil, 0, false}, // sealResets has that case
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, b, topic := faults(t, 1)
@@ -650,7 +862,7 @@ func TestResumedAsksTheLeader(t *testing.T) {
 			hold := kgo.OnOffsetsFetched(func(context.Context, *kgo.Client, *kmsg.OffsetFetchResponse) error { return nil })
 			w := startEngine(t, streamConfig(b, topic, group, hold), nil)
 			eventually(t, "the checkpoint in the client", func() bool { return w.cl.CommittedOffsets()[topic][0].Offset == tc.at })
-			asks := endsAnswer(c, func(int32, int32) (int64, *kerr.Error, bool) { return 3, nil, true })
+			asks := endsAnswer(c, func(int32, int32) (int64, *kerr.Error, bool) { return 3, tc.code, true })
 			if tc.again {
 				w.admit(watermarked(topic, 0, 0))
 			}

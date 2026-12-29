@@ -24,7 +24,8 @@ func (w *worker) runStream() error {
 // shutdown ends a streaming Run: nothing more starts, every era drains under one
 // deadline, the settled prefixes are committed once and the Run's goroutines
 // stop. It runs on Run's goroutine, after the last poll. It returns the first
-// processing error joined with the final commit errors.
+// processing error joined with the oversized batches its partitions end at and the
+// final commit errors.
 func (w *worker) shutdown() error {
 	start := time.Now()
 	deadline := w.beginClose()
@@ -40,6 +41,12 @@ func (w *worker) shutdown() error {
 		owned[tp.topic] = append(owned[tp.topic], tp.partition)
 	}
 	parts := w.takeLocked(owned)
+	var unread []error
+	for _, p := range parts {
+		if p.unread != nil && p.unread != w.firstErr {
+			unread = append(unread, p.unread)
+		}
+	}
 	all := slices.Clone(parts)
 	for _, set := range w.draining {
 		all = slices.AppendSeq(all, maps.Keys(set))
@@ -58,7 +65,7 @@ func (w *worker) shutdown() error {
 	w.wg.Wait()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return errors.Join(append(append(w.errsLocked(), w.finalErrs...), err)...)
+	return errors.Join(slices.Concat(w.errsLocked(), unread, w.finalErrs, []error{err})...)
 }
 
 // stopStream cancels the contexts of startStream, on every way out of Run.

@@ -35,9 +35,10 @@ type path struct {
 
 type partitionsFunc = func(context.Context, *kgo.Client, map[string][]int32)
 
-// selectHook picks the path from HookNewClient: before any client goroutine, so
-// callbacks read w.path unlocked, and before kgo wraps and defaults the callbacks
-// in its config, after which they no longer tell who set them.
+// selectHook also notes the group's generation (OnBrokerRead). It picks the path
+// from HookNewClient: before any client goroutine, so callbacks read w.path
+// unlocked, and before kgo wraps and defaults the callbacks in its config, after
+// which they no longer tell who set them.
 type selectHook struct{ w *worker }
 
 // OnNewClient selects once, for the client the worker creates. Client.Opts hands
@@ -45,6 +46,15 @@ type selectHook struct{ w *worker }
 func (h selectHook) OnNewClient(cl *kgo.Client) {
 	if h.w.owner.CompareAndSwap(nil, cl) {
 		h.w.path = h.w.selectPath(cl)
+	}
+}
+
+// OnBrokerRead notes the generation before kgo acts on any response: a member of an
+// idle topic can join, and be told it is unknown, without a poll returning. As a
+// hook of ours it runs whatever callbacks ClientOpts sets.
+func (h selectHook) OnBrokerRead(kgo.BrokerMetadata, int16, int, time.Duration, time.Duration, error) {
+	if h.w.created.Load() {
+		h.w.sawGeneration()
 	}
 }
 

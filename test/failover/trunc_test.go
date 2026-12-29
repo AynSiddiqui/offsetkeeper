@@ -53,11 +53,12 @@ func (h *captureHandler) contains(sub string) bool {
 // three running consumers (CONTRACT.md guarantee 19): the two streaming
 // orderings under the new default, and a forced cooperative batch variant on
 // the classic protocol, the path the slow-rejoin stall lived on, which must
-// keep its coverage. Every Run must stop with an error wrapping
-// *kgo.ErrDataLoss within 45s of the observed election (its return time is
-// compared with the election, not just the wait), the log end must have
-// shrunk below the committed 150, the reset must land within the truncated
-// log, and a sample of the group's committed offsets must not catch one off
+// keep its coverage. Every Run must stop with ErrLogReset within 45s of the
+// observed election (its return time is compared with the election, not just the
+// wait): for franz-go's *kgo.ErrDataLoss, whose reset must land within the
+// truncated log, or, if the member rejoined first, for its committed offset above
+// the log end (guarantee 24). The log end must have shrunk below the committed
+// 150, and a sample of the group's committed offsets must not catch one off
 // the value it held at the truncation (150): the check claims no more than
 // its samples, and samples that cannot answer are reported as inconclusive.
 //
@@ -359,9 +360,15 @@ func TestTruncation(t *testing.T) {
 		}
 		err := returned[g]
 		var dl *kgo.ErrDataLoss
-		if !errors.As(err, &dl) || !errors.Is(err, offsetkeeper.ErrLogReset) {
-			t.Errorf("%s: Run returned %v, want ErrLogReset wrapping *kgo.ErrDataLoss", g, err)
-		} else {
+		switch {
+		case !errors.Is(err, offsetkeeper.ErrLogReset):
+			t.Errorf("%s: Run returned %v, want ErrLogReset", g, err)
+		case !errors.As(err, &dl):
+			if !strings.Contains(err.Error(), "committed offset 150 is above the log end") {
+				t.Errorf("%s: Run returned %v, want *kgo.ErrDataLoss or the committed 150 above the log end", g, err)
+			}
+			logf("%s: Run stopped after a rejoin: %v", g, err)
+		default:
 			logf("%s: Run stopped on the truncation (consumed to %d, reset to %d)", g, dl.ConsumedTo, dl.ResetTo)
 			if dl.ConsumedTo < 150 {
 				t.Errorf("%s: ErrDataLoss consumed to %d, want at least 150: the groups had committed 150", g, dl.ConsumedTo)

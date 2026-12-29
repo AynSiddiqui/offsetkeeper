@@ -51,6 +51,7 @@ type part struct {
 	confirmed bool  // this era has a confirmed commit, a pin at offset 0 included
 
 	warnedSkip int64 // the log start this ownership last warned about; 0 for none
+	unread     error // the oversized batch that ends it, see failUnread; nil for none
 
 	// holdLast is the time of the partition's last held dead-letter Warn: at
 	// most one per 10s while a dead letter is held. w.mu guards it.
@@ -172,6 +173,19 @@ func (w *worker) failure() error {
 	return errors.Join(w.errsLocked()...)
 }
 
+// joinFailures joins to err the recorded failures it does not have yet.
+func (w *worker) joinFailures(err error) error {
+	w.mu.Lock()
+	failures := w.errsLocked()
+	w.mu.Unlock()
+	for _, e := range failures { // outside mu: errors.Is can call a handler error's own Is
+		if e != nil && !errors.Is(err, e) {
+			err = errors.Join(err, e)
+		}
+	}
+	return err
+}
+
 // errsLocked is the first processing error, then every log reset: a reset must
 // reach the caller whatever failed first.
 func (w *worker) errsLocked() []error {
@@ -212,6 +226,7 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 		}
 	}
 	now := time.Now()
+	unread := unreadable(fetches) // before the lock: a fetch error's Unwrap can be caller code
 	byPart := byPartition(fetches)
 	unpinned := w.unpinned(byPart) // before the lock: it reads the client
 	var changed []topicPart
@@ -228,6 +243,12 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	done := w.ctx.Err() != nil
+	for tp, err := range unread {
+		if p := w.parts[tp]; p != nil && p.unread == nil && !done {
+			p.unread = err
+			w.wg.Go(func() { w.failUnread(p) })
+		}
+	}
 	for tp, recs := range byPart {
 		if w.recreated[tp.topic] {
 			continue // buffered before the topic was stopped

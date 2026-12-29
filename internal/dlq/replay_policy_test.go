@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -89,6 +90,39 @@ func TestReplayAllSkipMissingRoute(t *testing.T) {
 	}
 	if got := testenv.Committed(t, brokers, "offsetkeeper-replay."+dlqTopic, dlqTopic); got[0] != 4 {
 		t.Errorf("committed = %v, want {0: 4}: the checkpoint must move past a trailing skipped record", got)
+	}
+}
+
+// TestReplayAllEmptyRouteStops proves an empty offsetkeeper.source.topic is a
+// broken route, not a missing one: the last header wins, so it also hides a good
+// one before it, and SkipMissingRoute must not move the checkpoint past a dead
+// letter it could have replayed.
+func TestReplayAllEmptyRouteStops(t *testing.T) {
+	brokers := testenv.Brokers(t)
+	srcTopic := testenv.Topic(t, brokers, 1)
+	empty := kgo.RecordHeader{Key: HeaderSourceTopic}
+	for name, r := range map[string]*kgo.Record{
+		"alone":            {Value: []byte("a"), Headers: []kgo.RecordHeader{empty}},
+		"after a full set": {Value: []byte("a"), Headers: append(deadRecord("", srcTopic, "a").Headers, empty)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dlqTopic := testenv.Topic(t, brokers, 1)
+			r.Topic = dlqTopic
+			testenv.Produce(t, brokers, r)
+			ctx, cancel := testCtx(t)
+			defer cancel()
+			skipped := 0
+			n, err := ReplayAllOpts(ctx, newClient(t, brokers), dlqTopic, ReplayOpts{SkipMissingRoute: func(Entry) { skipped++ }})
+			if want := "has an empty " + HeaderSourceTopic + " header"; n != 0 || skipped != 0 || err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("ReplayAllOpts(SkipMissingRoute) = %d, %v with %d skipped; want 0, an error with %q and 0", n, err, skipped, want)
+			}
+			if at, ok := testenv.Committed(t, brokers, "offsetkeeper-replay."+dlqTopic, dlqTopic)[0]; ok && at != 0 {
+				t.Errorf("committed %d, want the checkpoint left before the record", at)
+			}
+		})
+	}
+	if got := testenv.End(t, brokers, srcTopic); got[0] != 0 {
+		t.Errorf("source end = %v, want {0: 0}: nothing may be published", got)
 	}
 }
 

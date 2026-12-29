@@ -273,7 +273,10 @@ cluster, Apache Kafka and Redpanda.
    moves the checkpoint past it and goes on, and the run exits 1 when it
    skipped any; without the flag the replay stops at the first such record and
    the checkpoint stays before it. Skipped records neither count towards
-   `-limit` nor wait for `-rate`.
+   `-limit` nor wait for `-rate`. Only an absent header is skipped. An empty one
+   is a broken route, and the last header of a record counts even after a good
+   one: the replay stops there with or without the flag, and the checkpoint stays
+   before it.
    Proof:
    `TestReplayAllRefusesImpossibleCheckpoint`, `TestCheckReplayRanges`,
    `TestReplayRetentionWarning`, `TestReplayMidRunWarning`,
@@ -287,7 +290,7 @@ cluster, Apache Kafka and Redpanda.
    `TestListDryRunSingleReplayKeepWaiting`,
    `TestReplayAllConflictingCheckpointReply`,
    `TestReplayAllSkipMissingRoute`, `TestReplayAllSkipIsNotPaced`,
-   `TestReplayAllAllowTopics`, `TestEdgeRecordShapes_ReservedHeaders`,
+   `TestReplayAllEmptyRouteStops`, `TestReplayAllAllowTopics`, `TestEdgeRecordShapes_ReservedHeaders`,
    `TestReplayChainedDLQStripsOnlyLastSet`, `TestStripReservedLastSet`,
    `TestSkipMissingRouteFlag`, `TestAllowTopicFlag`.
    `ReplayOne` is independent of `ReplayAll`'s tracking (group
@@ -307,8 +310,9 @@ cluster, Apache Kafka and Redpanda.
    just before the previous publish, and pacing adds no final delay; a
    publish or commit slower than the interval still delays the next record,
    so round trips can lower the real rate below N. Neither flag moves the
-   checkpoint past a record it did not publish, while the DLQ retains it; the
-   one record in flight when a cancel lands can be replayed again
+   checkpoint past a record it did not publish, while the DLQ retains it; only
+   `-skip-missing-route` does, past each record it skips and without waiting for
+   the rate. The one record in flight when a cancel lands can be replayed again
    (at-least-once). A run that fails after replay has started, or is
    cancelled, with either flag set leads its stderr line with how many
    records it had replayed, including when writing the summary returns an
@@ -546,10 +550,10 @@ cluster, Apache Kafka and Redpanda.
     time bounds of guarantees 16 and 18, which assume hooks return promptly: a
     slow hook of a revoke can also leave a shutdown no time for its final commit.
     `OnWindowFull` and `OnDrain` never fire on the
-    batch paths. `OnPollError` fires on every path, on the goroutine that polls,
-    once per `offsetkeeper: fetch error` line and after it: before the poll's
-    records are handled on the batch paths, once they are admitted where the
-    consumer streams. `Topic` is empty for an error of the client or its group,
+    batch paths. `OnPollError` fires on every path, on a goroutine of its own that
+    the polling one waits for, once per `offsetkeeper: fetch error` line and after
+    it: before the poll's records are handled on the batch paths, once they are
+    admitted where the consumer streams. `Topic` is empty for an error of the client or its group,
     and `Partition` is -1 for that and for an error of a whole topic. A log reset
     that stops `Run` (guarantee 19) and the error of a poll a cancel ended fire
     none. An event does not say whether franz-go will recover.
@@ -1024,10 +1028,15 @@ is guarantee 21.
     retry to franz-go. On every path it returns an error, which wraps the cause
     and names the partition, the topic, or the group, for two of them:
     - **A batch above `kgo.MaxDecompressBatchBytes`**
-      (`*kgo.ErrDecompressTooLarge`), at the first report: franz-go reports it
-      once and reads nothing past it. It returns the records before the batch in
-      earlier polls. A restart stops there again until you raise the limit, or
-      move the group's offset past the batch and give up its records.
+      (`*kgo.ErrDecompressTooLarge`). One report is enough: franz-go repeats none
+      and reads nothing past the batch, and it returns the records before it in
+      earlier polls. On the batch paths `Run` stops at the report. Where the
+      consumer streams it goes on for 60s first, so that a group restarted on the
+      batch again and again still gets through its other records. If the partition
+      leaves this member within the 60s, `Run` does not stop: the next owner meets
+      the batch. If `Run` ends within them for another reason, a cancel included,
+      its error has the batch too. A restart meets it again until you raise the
+      limit, or move the group's offset past the batch and give up its records.
     - **A permanent cause that polls keep reporting for 60s.** The causes are an
       authorization failure of the topic or the group; a refused SASL login,
       mechanism or state; a `kgo.InstanceID` another member holds
@@ -1040,12 +1049,14 @@ is guarantee 21.
       the client has joined its group, so are a TLS certificate it does not trust
       and a connection the broker closes unanswered, which is how a missing TLS or
       SASL setup looks; an outage behind a load balancer looks the same after
-      that, and is waited out.
+      that, and is waited out, by a member of an idle topic too.
 
     The 60s cover the same cause for the same scope: a partition, a topic, or the
     client and its group. They start over at a record received in that scope (any
     record, for the client and its group), at another error of the scope, at more
-    than 60s without a report, and for a partition at a rebalance. `Run` sees
+    than 60s without a report, and, except for a topic, when this member has joined
+    another generation of its group since the last report: what kept it out was then
+    over, and the partition may have been another member's. `Run` sees
     reports only: a fetch that works and returns no record is invisible to it, so
     this is repeated evidence, not proof that nothing worked in between. The 60s
     are fixed, and no bound on when `Run` returns: a report can only prove its
@@ -1055,13 +1066,17 @@ is guarantee 21.
     One such error stops the whole `Run`, its healthy partitions included, and a
     restart meets it again: restart with a delay, and alert on restarts. On the
     batch paths the records of that poll are handled and committed first, and an
-    error of theirs is joined to this one. Where the consumer streams, `Run`
-    shuts down as in guarantee 18: settled prefixes are committed, and the rest
-    is redelivered.
+    error of theirs is joined to this one; if `OnPollError` cancels `Run`, they are
+    not handled, and `Run` returns the error all the same. Where the consumer
+    streams, `Run` shuts down as in guarantee 18: settled prefixes are committed,
+    and the rest is redelivered.
     Proof: `TestPollStopPolicy` (internal), `TestOversizedBatchStopsRun`,
+    `TestOversizedBatchLeavesTimeForTheRest`, `TestOversizedBatchOfAnotherOwner`
+    (internal), `TestCancelKeepsTheOversizedBatch`,
     `TestDuplicateInstanceStopsOne`, and on kfake only:
     `TestPermanentPollErrorStopsRun`, `TestCrashedInstanceIsWaitedFor`,
     `TestGroupFull`, `TestOutageDoesNotStopRun`,
+    `TestIdleMemberOutageDoesNotStopRun`,
     `TestHealedPollErrorDoesNotStopRun`, `TestPollStopJoinsTheBatch`.
 
 24. **Checkpoint above the log end.** The group's offset for a partition can be
@@ -1073,25 +1088,33 @@ is guarantee 21.
     13 and 18).
 
     `Run` checks the offsets of the partitions it is assigned, at the start and at
-    every rebalance, before it reads them. It asks each leader for the log end, up
-    to 3 times within 5s, and judges each partition by itself:
+    every rebalance, before it reads them. It asks the leaders for the log ends, for
+    up to 5s in all, and judges each partition by itself:
     - one answer at or above the offset clears it: a leader that just took over can
       report less than the log holds;
-    - a lower end that no later answer clears stops `Run`, also if the later
-      requests failed;
-    - a partition no request got an answer for is read unchecked, as before.
+    - three answers without such an end settle it. An answer that asks for a retry,
+      as during an election, is not one of the three;
+    - a lower end that no answer cleared stops `Run`, also if the other answers were
+      errors or the 5s ended first;
+    - a partition whose leaders told no end in the 5s, or refused three times, is
+      read unchecked, as before.
 
-    An offset whose leader epoch franz-go can check is left to it. It reports a loss
-    as `*kgo.ErrDataLoss`, which stops `Run` by guarantee 19. A topic stopped as
-    recreated is not checked (guarantee 17).
+    The leader epoch of the offset makes no difference. franz-go checks one only if
+    the broker supports it and still has a record of it, and if no callback of yours
+    seeks. If a poll still brings franz-go's own notice (`*kgo.ErrDataLoss`,
+    guarantee 19), `Run`'s error has both. A topic stopped as recreated is not
+    checked (guarantee 17).
+
+    `Run`'s error has a reset it found whatever else ended it, for example a missing
+    DLQ topic at the start, and also one it found only while it closed.
 
     The cost is one `ListOffsets` round per assignment. If a leader does not answer,
     the partitions assigned with it wait up to 5s; those `Run` already owned are read
     on. If that broker also coordinates the group, commits can wait behind the
     unanswered request. The check can stop `Run` without a loss, when a leader
-    reports a low end three times in a row, or when the group's offsets were copied
-    to a cluster whose log is behind them, or belong to a topic of the same name
-    that was deleted.
+    reports a low end and not the right one in three answers or 5s, or when the
+    group's offsets were copied to a cluster whose log is behind them, or belong to a
+    topic of the same name that was deleted.
 
     `ClientOpts` can take the check away:
     - your own `kgo.OnOffsetsFetched` replaces it, a nil one and one replayed from
@@ -1101,7 +1124,9 @@ is guarantee 21.
 
     What is left then is a look at the polls. If a partition's first records start
     below the group's offset, under a high watermark that is below it too, `Run` asks
-    the leader as above. That sees nothing of a partition that returns no record.
+    the leader as above. The watermark proves nothing by itself, since a follower's
+    lags: if the leader tells no end, `Run` reads on. All this sees nothing of a
+    partition that returns no record.
     A seek of yours, for example in `kgo.OnPartitionsAssigned`, does not override a
     bad offset: reset the group's offset instead.
 
@@ -1118,9 +1143,12 @@ is guarantee 21.
     Proof: `TestCheckpointAboveEndStopsRun`, `TestCheckpointInRangeStarts`,
     `TestCheckpointAboveEndBeforeTheFirstPoll`, `TestCheckpointAboveEndMidRun`,
     `TestResumedBelowCheckpointStopsRun`, `TestTruncation` (failover harness), and on
-    kfake only: `TestCheckpointAboveEndOldVersions`, `TestCheckpointAnswers`,
+    kfake only: `TestCheckpointAboveEndOldVersions`,
+    `TestCheckpointAboveEndUndefinedEpoch`, `TestCheckpointAnswers`,
+    `TestCheckpointSilentNeighbour`, `TestCheckpointSlowLeader`,
     `TestCheckpointUnanswered`, `TestCheckpointInterruptedByRebalance`,
-    `TestCheckpointNotRead`, `TestResumedAsksTheLeader`.
+    `TestCheckpointNotRead`, `TestResumedAsksTheLeader`,
+    `TestLogResetJoinsEveryError`.
 
 ## Not promised
 
@@ -1163,8 +1191,10 @@ is guarantee 21.
   Otherwise the commits `Run` sends carry the leader epoch of the record they name;
   with one, and OffsetFetch v5 and OffsetForLeaderEpoch v2 on client and broker,
   franz-go can detect the loss after the log has grown again too, and guarantee 19
-  applies. After a log loses data, compare the group's offsets with the log end
-  before you start `Run`.
+  applies. It cannot if the broker answers that it has no record of that epoch (end
+  offset -1): franz-go v1.22.5 then keeps the offset and tells no poll, so a log
+  that diverged below an offset it still reaches goes unnoticed. After a log loses
+  data, compare the group's offsets with the log end before you start `Run`.
 - **Returning every permanent consumer error.** Guarantee 23 covers the causes it
   lists, once polls report them. `Run` stays alive, and handles nothing from what
   the error affects, for:
@@ -1182,6 +1212,8 @@ is guarantee 21.
   - a KIP-848 member the broker refuses after it joined, because the group is full
     or does not know the assignor: franz-go joins again and tells no poll
     (`TestGroupFull`);
+  - a broker or load balancer that resets each connection (TCP RST) instead of
+    closing it: franz-go v1.22.5 dials again and tells no poll;
   - a cause reported less than once in 60s, for example because each batch takes
     longer than that on the batch paths;
   - an unknown or deleted topic (below).

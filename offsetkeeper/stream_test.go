@@ -284,6 +284,32 @@ func TestOptionsReplayFromCallerHook(t *testing.T) {
 	}
 }
 
+type newClientFunc func(*kgo.Client)
+
+func (f newClientFunc) OnNewClient(cl *kgo.Client) { f(cl) }
+
+// Such a nested client can read from a broker, and so run our hook, while kgo is
+// still building Run's own. Without -race this checks nothing.
+func TestNestedClientReadsEarly(t *testing.T) {
+	cfg := streamConfig(testenv.Brokers(t), "t", testenv.Group(t))
+	var w *worker
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	cfg.ClientOpts = append(cfg.ClientOpts, kgo.WithHooks(newClientFunc(func(*kgo.Client) {
+		wg.Go(func() { selectHook{w}.OnBrokerRead(kgo.BrokerMetadata{}, 0, 0, 0, 0, nil) })
+	})))
+	cfg, err := cfg.withDefaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = newWorker(cfg, nil)
+	cl, err := w.newClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl.CloseAllowingRebalance()
+}
+
 // The OnPartitions* options are public and can be replayed without our hook.
 // Another worker's method values share our code pointers, so selection has to
 // tell them apart by receiver.

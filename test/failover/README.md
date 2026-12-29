@@ -28,8 +28,9 @@ The run exits non-zero if any of these happens:
 - a consumer **variant does not drain** to final lag 0, re-read after every
   member has exited, or a variant's run was **vacuous** (nothing acked, no
   successful broker-commit observation, or no dead-lettered poison record),
-- the truncation does **not** make `Run` return `ErrLogReset` wrapping
-  `*kgo.ErrDataLoss` within 45s of the observed election (each Run's return
+- the truncation does **not** make `Run` return `ErrLogReset`, for franz-go's
+  `*kgo.ErrDataLoss` or, after a rejoin, for the committed offset above the log
+  end, within 45s of the observed election (each Run's return
   time is compared with the election, not just the wait), the log end does not
   shrink below the committed offset, or a sample of a group's committed
   offsets catches one off the value it held at the truncation. The offset

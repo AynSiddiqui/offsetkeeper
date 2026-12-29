@@ -413,10 +413,12 @@ type worker struct {
 	path      path                       // streaming path, selected while the client is created
 	owner     atomic.Pointer[kgo.Client] // the client path was selected on
 
+	created    atomic.Bool  // cl is set; selectHook can run earlier, for a client built from ours
+	generation atomic.Int32 // the group's last one this client joined; 0 before the first
+
 	// What polls reported (polls.go); only the poll loop, on Run's goroutine, uses it.
 	faults     map[topicPart]pollFault // by scope, see pollScope
 	polledAt   time.Time               // when the last poll returned
-	joined     bool                    // the group once
 	pollErrors []PollErrorEvent        // logged, OnPollError not fired yet
 
 	// Streaming state; set by startStream. mu guards parts, draining,
@@ -550,13 +552,14 @@ type partBatch struct {
 // Hooks.OnPollError, and Run keeps running, on a deleted topic too, except for a
 // batch above kgo.MaxDecompressBatchBytes and for a permanent cause, such as a
 // wrong password, a missing ACL or a kgo.InstanceID another member holds, that
-// polls keep reporting for 60s: Run returns those (docs/CONTRACT.md, guarantee
-// 23). franz-go does not report every failure to a poll, so alert on lag too. A
-// poll that resumes a partition above the offsets already known for it is logged
-// once per partition, ownership and log start: "log start is past the last known
-// checkpoint, possible replay gap". The check is an offset comparison that
-// cannot see inside the gap, so a partition that is empty stays silent and a
-// transactional topic whose gap held only control markers can warn falsely.
+// polls keep reporting for 60s: Run returns those, the batch where the consumer
+// streams 60s after its report (docs/CONTRACT.md, guarantee 23). franz-go does
+// not report every failure to a poll, so alert on lag too. A poll that resumes a
+// partition above the offsets already known for it is logged once per partition,
+// ownership and log start: "log start is past the last known checkpoint, possible
+// replay gap". The check is an offset comparison that cannot see inside the gap,
+// so a partition that is empty stays silent and a transactional topic whose gap
+// held only control markers can warn falsely.
 //
 // Run returns an error before it handles anything if the effective
 // kgo.MaxVersions caps OffsetCommit below v1 or omits it, or if a kgo.MinVersions
@@ -620,8 +623,8 @@ type partBatch struct {
 // Its produce runs on a goroutine of its own that no one waits for and that
 // calls only ProduceSync, so a caller's kgo produce hook may run shortly after
 // Run returns.
-func Run(ctx context.Context, cfg Config) error {
-	cfg, err := cfg.withDefaults()
+func Run(ctx context.Context, cfg Config) (err error) {
+	cfg, err = cfg.withDefaults()
 	if err != nil {
 		return err
 	}
@@ -646,6 +649,9 @@ func Run(ctx context.Context, cfg Config) error {
 		// client is created, and the deferred release then finds nothing to drop.
 		cfg.Progress.release(w)
 	}
+	// After the close below, when no kgo callback runs any more: one can find a log
+	// reset at any time until then, a failed start included.
+	defer func() { err = w.joinFailures(err) }()
 	defer func() {
 		// Close alone hangs if the last poll did not AllowRebalance (error exit).
 		cl.AllowRebalance()
@@ -701,6 +707,14 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		w.logFetchErrors(fetches, w.ctx.Err() != nil, fatal)
 		w.warnSkips(fetches, nil)
+		// Before the hook, which may cancel Run on what it is told.
+		var stop error
+		if w.ctx.Err() == nil {
+			stop = w.pollErr(fetches)
+			for _, err := range unreadable(fetches) {
+				stop = errors.Join(stop, err)
+			}
+		}
 		w.firePollErrors()
 		if err == nil && w.ctx.Err() == nil {
 			w.checkResumed(fetches, nil)
@@ -708,11 +722,10 @@ func Run(ctx context.Context, cfg Config) error {
 		// A done ctx without a failure is the shutdown path. The previous batch was
 		// already committed, so nothing is pending.
 		if err != nil || w.ctx.Err() != nil {
-			return errors.Join(err, w.failure())
+			return errors.Join(err, stop, w.failure())
 		}
 		// The poll's records first: a poll can bring the last good ones and the
 		// error that ends its partition.
-		stop := w.pollErr(fetches)
 		if err := errors.Join(w.batch(ctx, fetches), stop); err != nil {
 			return errors.Join(err, w.failure())
 		}
@@ -1031,6 +1044,7 @@ func (w *worker) newClient() (*kgo.Client, error) {
 	cl, err := kgo.NewClient(opts...)
 	w.cl = cl
 	if err == nil {
+		w.created.Store(true)
 		start, _ := cl.OptValue(kgo.ConsumeStartOffset).(kgo.Offset)
 		adjust, _ := cl.OptValue(kgo.AdjustFetchOffsetsFn).(func(context.Context, map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error))
 		// Both AtStart forms read the whole log, so they never skip and need no

@@ -44,7 +44,7 @@ var permanentCodes = []*kerr.Error{
 // pollFault is one permanent cause that polls keep reporting for one scope.
 type pollFault struct {
 	cause       string
-	gen         int32 // of the group, as of the last report
+	gen         int32 // the one this client had last joined, as of the last report
 	first, last time.Time
 }
 
@@ -69,19 +69,17 @@ func pollCause(err error, joined bool) string {
 	return ""
 }
 
-// pollStop returns the error that stops Run for what one poll reported, nil for
-// none. now is when the poll returned and gen the group's generation then, below
-// 1 while this client has not joined. It stops Run on a batch over
-// kgo.MaxDecompressBatchBytes, which kgo reports once and never reads past, and on
-// a permanent cause reported again and again for pollGrace. Only repeats count: a
-// success without records is invisible here, so a report proves its error only up
-// to the poll before it, kgo having held it since, and a gap of more than
-// pollGrace between two reports starts over. So do another error of the same
-// scope and a record received in it. Only Run's goroutine calls it.
+// pollStop returns the error that stops Run for a permanent cause that polls have
+// reported again and again for pollGrace, nil for none. now is when this poll
+// returned and gen the group's last generation this client joined, 0 before the
+// first. Only repeats count: a success without records is invisible here, so a
+// report proves its error only up to the poll before it, kgo having held it since,
+// and a gap of more than pollGrace between two reports starts over. So do another
+// error of the same scope and a record received in it. Only Run's goroutine calls
+// it.
 func (w *worker) pollStop(now time.Time, gen int32, fetches kgo.Fetches) error {
 	before := w.polledAt
 	w.polledAt = now
-	w.joined = w.joined || gen > 0
 	for scope, f := range w.faults { // bounds what a regex that keeps matching new topics leaves
 		if now.Sub(f.last) > pollGrace {
 			delete(w.faults, scope)
@@ -96,20 +94,18 @@ func (w *worker) pollStop(now time.Time, gen int32, fetches kgo.Fetches) error {
 	})
 	var errs []error
 	for _, fe := range fetches.Errors() {
-		if big, ok := errors.AsType[*kgo.ErrDecompressTooLarge](fe.Err); ok {
-			errs = append(errs, fmt.Errorf("offsetkeeper: %s/%d offset %d: nothing past this batch can be read; restart Run with a larger kgo.MaxDecompressBatchBytes: %w", big.Topic, big.Partition, big.Offset, fe.Err))
-			continue
-		}
 		scope := pollScope(fe)
-		cause := pollCause(fe.Err, w.joined)
+		cause := pollCause(fe.Err, gen > 0)
 		if cause == "" {
 			delete(w.faults, scope)
 			continue
 		}
 		f, ok := w.faults[scope]
-		// A partition's error from another generation is old: it may have been
-		// another member's meanwhile, and working.
-		if !ok || f.cause != cause || scope.partition >= 0 && f.gen != gen {
+		// A join between two reports proves that what refused the client or its
+		// group was over, and a partition may have been another member's meanwhile,
+		// and working. It says nothing about a topic.
+		topicWide := scope.topic != "" && scope.partition < 0
+		if !ok || f.cause != cause || f.gen != gen && !topicWide {
 			f = pollFault{cause: cause, first: now}
 		}
 		f.gen, f.last = gen, now
@@ -146,10 +142,46 @@ func (w *worker) scopeName(s topicPart) string {
 	}
 }
 
+// unreadable returns an error for each partition that a poll says ends at a batch
+// over kgo.MaxDecompressBatchBytes: kgo reports it once and never reads past it.
+func unreadable(fetches kgo.Fetches) map[topicPart]error {
+	errs := map[topicPart]error{}
+	for _, fe := range fetches.Errors() {
+		if big, ok := errors.AsType[*kgo.ErrDecompressTooLarge](fe.Err); ok {
+			errs[topicPart{big.Topic, big.Partition}] = fmt.Errorf("offsetkeeper: %s/%d offset %d: nothing past this batch can be read; restart Run with a larger kgo.MaxDecompressBatchBytes: %w", big.Topic, big.Partition, big.Offset, fe.Err)
+		}
+	}
+	return errs
+}
+
+// failUnread stops Run for p.unread after pollGrace, unless p ends first: the next
+// owner meets the batch itself. Without the wait a group that is restarted on it
+// again and again would cancel its handlers each time and settle nothing.
+func (w *worker) failUnread(p *part) {
+	t := time.NewTimer(pollGrace)
+	defer t.Stop()
+	select {
+	case <-p.ended:
+	case <-t.C:
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if !p.dead {
+			w.failLocked(p.unread)
+		}
+	}
+}
+
 // pollErr is pollStop for the poll that just returned.
 func (w *worker) pollErr(fetches kgo.Fetches) error {
-	_, gen := w.cl.GroupMetadata()
-	return w.pollStop(time.Now(), gen, fetches)
+	w.sawGeneration()
+	return w.pollStop(time.Now(), w.generation.Load(), fetches)
+}
+
+// sawGeneration keeps the generation the client's member is in, if any.
+func (w *worker) sawGeneration() {
+	if _, gen := w.cl.GroupMetadata(); gen > 0 {
+		w.generation.Store(gen)
+	}
 }
 
 // firePollErrors runs OnPollError for what logFetchErrors logged since the last
