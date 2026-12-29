@@ -431,6 +431,29 @@ func warnRetentionLost(rr replayRanges, fn func(partition int32, checkpoint, sta
 	}
 }
 
+// checkReplayRanges refuses a bulk replay when any partition's range is an
+// anomaly the preview reports: a checkpoint past the log end, or bounds that
+// disagree about the partition. The classification is the preview's own
+// ([previewRanges]), so a live replay and -dry-run never disagree about which
+// checkpoints are impossible. It returns the first anomaly in partition order,
+// before any publish or commit; a checkpoint at the end is caught up, not an
+// anomaly.
+func checkReplayRanges(rr replayRanges, topic string) error {
+	for _, pr := range previewRanges(rr) {
+		switch pr.Status {
+		case PreviewPastEnd:
+			return fmt.Errorf("dlq: %s partition %d: replay checkpoint %d is past the log end %d; reconcile the replay group before replaying", topic, pr.Partition, pr.Saved, pr.End)
+		case PreviewInconsistent:
+			saved := "unset"
+			if pr.HasSaved {
+				saved = strconv.FormatInt(pr.Saved, 10)
+			}
+			return fmt.Errorf("dlq: %s partition %d: the replay range is inconsistent (start %d, end %d, checkpoint %s); reconcile the replay group before replaying", topic, pr.Partition, pr.Start, pr.End, saved)
+		}
+	}
+	return nil
+}
+
 // errReplayLimit stops the read at the limit; ReplayAllOpts turns it into a
 // clean end with the count replayed so far.
 var errReplayLimit = errors.New("dlq: replay limit reached")
@@ -438,7 +461,11 @@ var errReplayLimit = errors.New("dlq: replay limit reached")
 // ReplayAll re-produces every record not yet replayed (tracked by consumer
 // group "offsetkeeper-replay."+topic) and returns how many it replayed. The
 // group's offset moves only after the produce is acked, so a failure leaves the
-// failed record, and everything after it, for the next call.
+// failed record, and everything after it, for the next call. Like
+// [ReplayAllOpts], it refuses the run before publishing or committing anything
+// on any partition when a checkpoint is past the log end or a partition's
+// range is inconsistent — the anomalies -dry-run reports; a checkpoint at the
+// end is caught up and stays a clean success.
 func ReplayAll(ctx context.Context, cl *kgo.Client, topic string) (int, error) {
 	return ReplayAllOpts(ctx, cl, topic, ReplayOpts{})
 }
@@ -447,10 +474,18 @@ func ReplayAll(ctx context.Context, cl *kgo.Client, topic string) (int, error) {
 // when Limit is above 0, and spaces the record publishes to at most Rate
 // per second when Rate is above 0. Stopping at the limit is not an error: the checkpoint of
 // every replayed record has moved, so the next call resumes at the following
-// record.
+// record. It refuses the run before publishing or committing anything on any
+// partition when [checkReplayRanges] finds a past-end or inconsistent range —
+// the same classification -dry-run uses — so a healthy partition is never
+// written while an impossible one stands.
 func ReplayAllOpts(ctx context.Context, cl *kgo.Client, topic string, opts ReplayOpts) (int, error) {
 	rr, err := fetchReplayRanges(ctx, cl, topic)
 	if err != nil {
+		return 0, err
+	}
+	// An impossible checkpoint is refused before the retention warning or any
+	// publish: the run does not happen, so it has nothing to warn about.
+	if err := checkReplayRanges(rr, topic); err != nil {
 		return 0, err
 	}
 	if opts.WarnCheckpoint != nil {

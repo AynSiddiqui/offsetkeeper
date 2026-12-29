@@ -817,6 +817,96 @@ func TestEdgeReplayRetentionPastCheckpoint(t *testing.T) {
 // FuzzHeadersDecodeRoundTrip fuzzes Headers and decode to verify round-trip integrity:
 // Headers then decode returns the same source fields for arbitrary inputs.
 // Exact retained prefix plus marker is verified for errors exceeding maxErrorBytes.
+// TestReplayAllRefusesImpossibleCheckpoint proves the bulk replay refuses a
+// checkpoint past the log end before publishing or committing anything: a
+// healthy partition listed first gets zero writes while the impossible
+// partition stands. Paced and unpaced alike. A checkpoint at the end is
+// caught up and stays a clean success. The inconsistent classifications kfake
+// cannot seed — a checkpoint for a partition the bounds do not know — are
+// covered by TestCheckReplayRanges.
+func TestReplayAllRefusesImpossibleCheckpoint(t *testing.T) {
+	brokers := testenv.Brokers(t)
+	ctx, cancel := testCtx(t)
+	defer cancel()
+
+	// refuse seeds a healthy partition 0 with two replayable records, makes
+	// another partition's range impossible, then runs one bulk replay and
+	// checks it published and checkpointed nothing.
+	refuse := func(t *testing.T, name string, opts ReplayOpts, makeImpossible func(t *testing.T, cl *kgo.Client, dlqTopic string), wantIn string) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			dlqTopic := testenv.Topic(t, brokers, 2)
+			src := testenv.Topic(t, brokers, 1)
+			cl := newClient(t, brokers)
+			for i := range 2 {
+				testenv.Produce(t, brokers, &kgo.Record{
+					Topic: dlqTopic, Partition: 0,
+					Key:     []byte(fmt.Sprintf("k%d", i)),
+					Value:   []byte(fmt.Sprintf("v%d", i)),
+					Headers: Headers(&kgo.Record{Topic: src, Partition: 0, Offset: int64(i)}, 1, errors.New("kaboom")),
+				})
+			}
+			makeImpossible(t, cl, dlqTopic)
+
+			n, err := ReplayAllOpts(ctx, cl, dlqTopic, opts)
+			if err == nil {
+				t.Fatalf("ReplayAllOpts = %d record(s), nil; want the refusal", n)
+			}
+			if n != 0 {
+				t.Errorf("ReplayAllOpts = %d record(s), want 0: the refusal comes before any publish", n)
+			}
+			if !strings.Contains(err.Error(), wantIn) {
+				t.Errorf("ReplayAllOpts err = %v, want it to name %q", err, wantIn)
+			}
+			if recs := testenv.Records(t, brokers, src); len(recs) != 0 {
+				t.Errorf("source topic got %d record(s), want 0: a healthy partition listed first must get zero writes", len(recs))
+			}
+			// The replay group's offsets are untouched: no checkpoint moved for
+			// the healthy partition.
+			committed := testenv.Committed(t, brokers, "offsetkeeper-replay."+dlqTopic, dlqTopic)
+			if at, ok := committed[0]; ok {
+				t.Errorf("replay group committed partition 0 at %d, want it absent: nothing committed", at)
+			}
+		})
+	}
+
+	// pastEnd commits one record on partition 1 and its checkpoint past the
+	// log end: the range selects nothing, and the run must refuse.
+	pastEnd := func(t *testing.T, cl *kgo.Client, dlqTopic string) {
+		t.Helper()
+		testenv.Produce(t, brokers, &kgo.Record{
+			Topic: dlqTopic, Partition: 1,
+			Headers: Headers(&kgo.Record{Topic: "src", Partition: 0, Offset: 9}, 1, errors.New("kaboom")),
+		})
+		commitTo(t, cl, "offsetkeeper-replay."+dlqTopic, dlqTopic, 1, 5) // end is 1
+	}
+
+	refuse(t, "past end, unpaced", ReplayOpts{}, pastEnd, "past the log end")
+	refuse(t, "past end, paced", ReplayOpts{Rate: 2}, pastEnd, "past the log end")
+
+	// A checkpoint at the end is caught up: a clean success with nothing to
+	// replay, on both partitions.
+	t.Run("checkpoint at the end stays a clean success", func(t *testing.T) {
+		dlqTopic := testenv.Topic(t, brokers, 2)
+		src := testenv.Topic(t, brokers, 1)
+		cl := newClient(t, brokers)
+		for p := range 2 {
+			testenv.Produce(t, brokers, &kgo.Record{
+				Topic: dlqTopic, Partition: int32(p),
+				Headers: Headers(&kgo.Record{Topic: src, Partition: 0, Offset: 0}, 1, errors.New("kaboom")),
+			})
+			commitTo(t, cl, "offsetkeeper-replay."+dlqTopic, dlqTopic, int32(p), 1) // each at its end
+		}
+		n, err := ReplayAllOpts(ctx, cl, dlqTopic, ReplayOpts{})
+		if err != nil || n != 0 {
+			t.Fatalf("ReplayAllOpts = %d, %v; want 0, nil: a caught-up checkpoint is not an anomaly", n, err)
+		}
+		if recs := testenv.Records(t, brokers, src); len(recs) != 0 {
+			t.Errorf("source topic got %d record(s), want 0", len(recs))
+		}
+	})
+}
+
 // Doc ref: internal/dlq/dlq.go Headers and decode; docs/CONTRACT.md §7.
 func FuzzHeadersDecodeRoundTrip(f *testing.F) {
 	seeds := []struct {
