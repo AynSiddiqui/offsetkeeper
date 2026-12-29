@@ -224,7 +224,8 @@ func TestGapHeldAtStop(t *testing.T) {
 			stop := run(t, cfg)
 			eventually(t, "3 to be held", func() bool {
 				s := cfg.Progress.Snapshot()
-				return len(s) == 1 && s[0].OverflowRecords == 1
+				// 0 must be in its handler too: a cancel could beat its start.
+				return len(s) == 1 && s[0].OverflowRecords == 1 && s[0].State == ProgressHandling
 			})
 			if err := stop(); err != nil {
 				t.Fatalf("Run = %v", err)
