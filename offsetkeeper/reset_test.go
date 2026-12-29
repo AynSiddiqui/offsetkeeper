@@ -48,8 +48,8 @@ func failed(t *testing.T, w *worker, partition string, loss bool) {
 	switch {
 	case err == nil:
 		t.Fatal("Run is not failing")
-	case !strings.Contains(err.Error(), partition):
-		t.Errorf("failure %q does not name %s", err, partition)
+	case !strings.Contains(err.Error(), partition) || !errors.Is(err, ErrLogReset):
+		t.Errorf("failure %q does not name %s, or is no ErrLogReset", err, partition)
 	case errors.As(err, &dl) != loss:
 		t.Errorf("failure %q wraps *kgo.ErrDataLoss = %v, want %v", err, !loss, loss)
 	}
@@ -325,6 +325,9 @@ func TestCancelledPollNotAdmitted(t *testing.T) {
 	w.admit(kgo.NewErrFetch(context.Canceled)) // what kgo returns once the ctx ends
 	if n := len(buf.lines("fetch error")); n != 0 {
 		t.Errorf("%d fetch errors logged for a cancel, want none", n)
+	}
+	if n := len(w.pollErrors); n != 0 {
+		t.Errorf("%d events for OnPollError, want none", n)
 	}
 	feed(w, 0, 0, "a0")
 	feed(w, 1, 0, "b0") // not owned: no failure either, Run is already ending
@@ -936,6 +939,9 @@ func TestNoticeLoggedOnce(t *testing.T) {
 			commit(w, 0)
 			w.admit(tc.poll)
 			loggedOnce(t, buf, tc.fatal, tc.warn)
+			if n := len(w.pollErrors); n != tc.warn {
+				t.Errorf("%d events for OnPollError, want %d: one per Warn, none for a fatal notice", n, tc.warn)
+			}
 		})
 	}
 }
@@ -979,7 +985,7 @@ func TestAppendDistinct(t *testing.T) {
 	other := *dl
 	var errs []error
 	for _, err := range []error{
-		resetError("t", 0, dl), resetError("t", 0, dl), resetError("t", 0, &other),
+		resetError(dl), resetError(dl), resetError(&other),
 		errors.New("overlap"), errors.New("overlap"),
 	} {
 		errs = appendDistinct(errs, err)
@@ -1224,8 +1230,8 @@ func TestResetErrBackwardOnly(t *testing.T) {
 			if (err != nil) != tc.stop {
 				t.Errorf("resetErr = %v, want stop=%v", err, tc.stop)
 			}
-			if tc.stop && !strings.Contains(err.Error(), "t/0") {
-				t.Errorf("error %q does not name t/0", err)
+			if tc.stop && (!strings.Contains(err.Error(), "t/0") || !errors.Is(err, ErrLogReset)) {
+				t.Errorf("error %q does not name t/0, or is no ErrLogReset", err)
 			}
 		})
 	}

@@ -4,13 +4,35 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ## [Unreleased]
 
+**Upgrade note.** No existing exported identifier changed. `Hooks` gained the field `OnPollError`: a `Hooks` literal without field names no longer compiles, so name the fields. These things change for a `Run` you do not reconfigure:
+
+- **`Run` returns permanent consumer errors**, where v0.7.0 logged them and stayed alive. One topic the client may not read, or one oversized batch, now stops every partition of that `Run`, and a restart meets it again. Before you upgrade, look for `offsetkeeper: fetch error` in your logs, and check that the supervisor restarts with a delay. See *Changed* for the cases that surprise: a `kgo.ConsumeRegex` that matches topics you may not read, a group at its maximum size, and two members with one `kgo.InstanceID`.
+- **`Run` returns `ErrLogReset` when a committed offset is above the log end**, where v0.7.0 read on from wherever the reset policy says. Before you upgrade, compare each group's offsets with the log ends: a group that was moved to another cluster, or whose topic was deleted and recreated, can hold such an offset. Do not let the supervisor restart `Run` after this error. See *Fixed*.
+
 ### Added
+
+- **`Hooks.OnPollError`** fires for each error a poll returns, with its topic, partition and error (`PollErrorEvent`), on every path: exactly when `Run` logs `offsetkeeper: fetch error`. Until now only that log line showed that a consumer was refused or cut off. Contract guarantee 14.
+
+- **`ErrLogReset`** matches, with `errors.Is`, every error `Run` returns because a log and the group's offset no longer fit: the resets of guarantee 19, which wrapped `*kgo.ErrDataLoss` or nothing until now, and the new stop of guarantee 24. A supervisor can tell by it that a restart needs the offsets reset first. `*kgo.ErrDataLoss` is still wrapped where franz-go reported the loss.
 
 - **`dlq replay -allow-topic topic`.** A repeatable, comma-separated allow-list of the destinations a live replay may publish to: a record whose route names a topic outside the list stops the replay with an error before that record is published — even with `-skip-missing-route` — on the bulk and the single-record path. It refuses `-dry-run`, and an empty name or a swallowed spelling exits 2 before connecting. Without it the behaviour is unchanged: a replay writes to whatever topic the record names.
 
 - **`dlq replay -skip-missing-route`.** A bulk replay passes a record with no `offsetkeeper.source.topic` header instead of stopping at the first: it prints a stderr line naming the record, moves the checkpoint past it and goes on, and the run exits 1 when it skipped any. Skipped records do not count towards `-limit` and `-rate` does not pace them. Bulk only: it refuses `-partition`/`-offset` and `-dry-run`. Without it the behaviour is unchanged: the replay stops at the first such record and the checkpoint stays before it.
 
+### Changed
+
+- **A permanent consumer error stops `Run`.** With a wrong SASL password, a missing ACL on the group or a source topic, or a `kgo.InstanceID` another member holds, `Run` used to log a `Warn` every few seconds, stay alive and handle nothing. It now returns an error that wraps the cause, on every path, once polls have reported the same cause for the same partition, topic or group for 60s: about 70s after the first report with default options. A batch above `kgo.MaxDecompressBatchBytes` stops it at the first report, because franz-go never reads past one. Errors that can heal by themselves, an unreachable broker among them, are still retried without end. Contract guarantee 23 lists the causes, and *Not promised* the errors franz-go does not report to a poll. What to check before you upgrade:
+  - a `kgo.ConsumeRegex` that matches a topic the client may not read stops `Run`, if the broker reports that topic: exclude it or grant the ACL;
+  - a member that a full group (`group.max.size`) refuses stops instead of waiting for a place;
+  - of two Runs with one `kgo.InstanceID`, one stops: the older one, or with KIP-848 the newer one;
+  - a `kgo.NoResetOffset` reset stops `Run` on an offset out of range;
+  - a `Run` started while a load balancer accepts connections and closes them stops after about 70s. Once it has joined its group, it waits such an outage out.
+
 ### Fixed
+
+- **A committed offset above the log end no longer skips records silently.** When a log lost its tail and the group's offset carried no leader epoch that franz-go could check, `Run` read on from the reset policy with no error, and once the log had grown past the offset a restart skipped the records below it. `Run` now compares the group's offsets with the log ends at every assignment and returns an error, on every path and under every reset policy. This costs one `ListOffsets` round per assignment, and up to 5s for partitions whose leader does not answer. A `kgo.OnOffsetsFetched` or `kgo.AdjustFetchOffsetsFn` in `ClientOpts` takes the check away. It cannot see a log that has already grown past the offset. Contract guarantee 24 has the recovery steps.
+
+- **A log reset that franz-go reports inside another error is judged for its own partition**, and every one of several. `Run` used to read only the first, under the partition the outer error named.
 
 - **Replaying a dead letter of a dead letter keeps its route.** A replay still strips the reserved `offsetkeeper.` headers, but a complete earlier set of the five now survives, so replaying DLQ2 into DLQ1 no longer strips the headers DLQ1's own replay needs. Proof: `TestReplayChainedDLQStripsOnlyLastSet`, `TestStripReservedLastSet`.
 

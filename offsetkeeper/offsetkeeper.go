@@ -191,7 +191,14 @@ type Config struct {
 	// first confirmed commit: once one succeeded, the resolver failing is an
 	// outage, so the commit is retried like the other transient connection
 	// errors and the records stay uncommitted meanwhile. A fatal code the broker
-	// reports (authorization, for example) still stops Run either way.
+	// reports (authorization, for example) still stops Run either way. While
+	// polling, a wrong TLS or SASL setup stops Run after about a minute instead
+	// (docs/CONTRACT.md, guarantee 23).
+	// A [kgo.OnOffsetsFetched] callback replaces Run's check of the group's offsets
+	// against the log ends, and a kgo.AdjustFetchOffsetsFn turns it off; a seek of
+	// yours does not override it (guarantee 24).
+	// kgo.MaxDecompressBatchBytes bounds what Run can read: a batch above it stops
+	// Run, at every restart until it is raised.
 	// A start/reset policy that does not resume at or before the unsettled
 	// record — kgo.ConsumeStartOffset or kgo.ConsumeResetOffset with AtEnd —
 	// would let the next owner skip records a hold left uncommitted after a
@@ -406,6 +413,12 @@ type worker struct {
 	path      path                       // streaming path, selected while the client is created
 	owner     atomic.Pointer[kgo.Client] // the client path was selected on
 
+	// What polls reported (polls.go); only the poll loop, on Run's goroutine, uses it.
+	faults     map[topicPart]pollFault // by scope, see pollScope
+	polledAt   time.Time               // when the last poll returned
+	joined     bool                    // the group once
+	pollErrors []PollErrorEvent        // logged, OnPollError not fired yet
+
 	// Streaming state; set by startStream. mu guards parts, draining,
 	// firstErr and every part, and is never held across a handler, produce or hook.
 	mu         sync.Mutex
@@ -533,7 +546,12 @@ type partBatch struct {
 // Run consumes until ctx is cancelled (returns nil) or a record cannot be settled
 // (returns the error). If a final commit fails, or a poll delivers a backward log
 // reset (below), that error is returned even after a cancel. It creates and closes its own kgo.Client and validates cfg
-// first. A deleted topic is logged as a fetch error and Run keeps running. A
+// first. Every other error a poll returns is logged as a fetch error and passed to
+// Hooks.OnPollError, and Run keeps running, on a deleted topic too, except for a
+// batch above kgo.MaxDecompressBatchBytes and for a permanent cause, such as a
+// wrong password, a missing ACL or a kgo.InstanceID another member holds, that
+// polls keep reporting for 60s: Run returns those (docs/CONTRACT.md, guarantee
+// 23). franz-go does not report every failure to a poll, so alert on lag too. A
 // poll that resumes a partition above the offsets already known for it is logged
 // once per partition, ownership and log start: "log start is past the last known
 // checkpoint, possible replay gap". The check is an offset comparison that
@@ -561,6 +579,10 @@ type partBatch struct {
 // error joins the first processing error with every such reset. Reconcile the
 // group's committed offsets with the log before you restart Run (guarantee 19); a
 // commit that landed before kgo noticed the reset is not undone.
+// Run stops as well when the group's offset for a partition it is assigned is
+// above the log end, before it handles a record of it. It asks the leaders for that
+// at every assignment, for up to 5s, and reads a partition without an answer
+// unchecked (guarantee 24). All these errors match [ErrLogReset].
 //
 // Where the consumer streams (see ByKey), a shutdown starts no new record, cancels the
 // handler contexts, drains every partition under one DrainTimeout, commits the
@@ -659,11 +681,12 @@ func Run(ctx context.Context, cfg Config) error {
 	if w.path.on {
 		return w.runStream()
 	}
-	// Checking ctx first means a Run that starts cancelled never polls.
-	for ctx.Err() == nil {
-		fetches := cl.PollRecords(ctx, maxPollRecords)
+	// w.ctx ends with the caller's ctx, and when a kgo callback or a hook fails Run.
+	// Checking it first means a Run that starts cancelled never polls.
+	for w.ctx.Err() == nil {
+		fetches := cl.PollRecords(w.ctx, maxPollRecords)
 		if fetches.IsClientClosed() {
-			return nil
+			return w.failure()
 		}
 		// Before the ctx check: a reset in the poll a cancel ended still counts.
 		err := resetErr(fetches)
@@ -676,24 +699,28 @@ func Run(ctx context.Context, cfg Config) error {
 				cfg.Logger.Error("offsetkeeper: log reset", "err", e)
 			}
 		}
-		w.logFetchErrors(fetches, ctx.Err() != nil, fatal)
+		w.logFetchErrors(fetches, w.ctx.Err() != nil, fatal)
 		w.warnSkips(fetches, nil)
-		if err != nil {
-			return err
+		w.firePollErrors()
+		if err == nil && w.ctx.Err() == nil {
+			w.checkResumed(fetches, nil)
 		}
-		// A done ctx is the shutdown path, not a failure. The previous batch was
+		// A done ctx without a failure is the shutdown path. The previous batch was
 		// already committed, so nothing is pending.
-		if ctx.Err() != nil {
-			return nil
+		if err != nil || w.ctx.Err() != nil {
+			return errors.Join(err, w.failure())
 		}
-		if err := w.batch(ctx, fetches); err != nil {
-			return err
+		// The poll's records first: a poll can bring the last good ones and the
+		// error that ends its partition.
+		stop := w.pollErr(fetches)
+		if err := errors.Join(w.batch(ctx, fetches), stop); err != nil {
+			return errors.Join(err, w.failure())
 		}
 		// The loop condition stops here after a cancel: no poll, since kgo
 		// would re-take the rebalance gate for nothing.
 		cl.AllowRebalance()
 	}
-	return nil
+	return w.failure()
 }
 
 // resetErr stops a batch Run before it handles a poll in which kgo reset a
@@ -704,8 +731,10 @@ func Run(ctx context.Context, cfg Config) error {
 func resetErr(fetches kgo.Fetches) error {
 	var errs []error
 	for _, fe := range fetches.Errors() {
-		if dl, ok := errors.AsType[*kgo.ErrDataLoss](fe.Err); ok && dl.ResetTo < dl.ConsumedTo {
-			errs = appendDistinct(errs, resetError(fe.Topic, fe.Partition, dl))
+		for _, dl := range dataLosses(fe.Err) {
+			if dl.ResetTo < dl.ConsumedTo {
+				errs = appendDistinct(errs, resetError(dl))
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -837,21 +866,22 @@ func (w *worker) missingDLQErr(ctx context.Context) error {
 	return fmt.Errorf("offsetkeeper: Config.DLQTopic: the broker has no topic %q, so no dead letter could be written; create it before Run starts: %w", topic, missing)
 }
 
-// logFetchErrors warns of a poll's fetch errors; once Run is ending, only of the
-// resets. A notice in logged is skipped and each one is added, so a notice is
-// logged once, a fatal one by whoever stopped on it.
+// logFetchErrors warns of a poll's fetch errors and queues each for OnPollError;
+// once Run is ending, only the resets. An error whose notices are all in logged is
+// skipped and each one is added, so a notice is logged once, a fatal one by whoever
+// stopped on it.
 func (w *worker) logFetchErrors(fetches kgo.Fetches, resetsOnly bool, logged map[*kgo.ErrDataLoss]bool) {
 	for _, fe := range fetches.Errors() {
-		dl, reset := errors.AsType[*kgo.ErrDataLoss](fe.Err)
-		switch {
-		case reset && logged[dl]:
-			continue
-		case reset:
+		resets, known := dataLosses(fe.Err), len(logged)
+		for _, dl := range resets {
 			logged[dl] = true
-		case resetsOnly:
-			continue // a cancelled poll's own error says nothing
+		}
+		// A cancelled poll's own error says nothing.
+		if len(resets) > 0 && len(logged) == known || len(resets) == 0 && resetsOnly {
+			continue
 		}
 		w.cfg.Logger.Warn("offsetkeeper: fetch error", "topic", fe.Topic, "partition", fe.Partition, "err", fe.Err)
+		w.pollErrors = append(w.pollErrors, PollErrorEvent{Topic: fe.Topic, Partition: pollScope(fe).partition, Err: fe.Err})
 	}
 }
 
@@ -987,7 +1017,7 @@ func (w *worker) newClient() (*kgo.Client, error) {
 	// After the callbacks, which a test replays by index; a ClientOpts value
 	// later still wins. Every Run sets the wait, the batch path of the default
 	// ByPartition included.
-	opts = append(opts, kgo.FetchMaxWait(fetchMaxWait))
+	opts = append(opts, kgo.FetchMaxWait(fetchMaxWait), kgo.OnOffsetsFetched(w.onOffsetsFetched))
 	opts = append(opts, cfg.ClientOpts...)
 	// These go last: later options win, so a ClientOpts value cannot turn
 	// auto-commit back on or drop the rebalance gate the commit path relies on.

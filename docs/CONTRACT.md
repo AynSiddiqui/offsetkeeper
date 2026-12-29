@@ -10,7 +10,7 @@ cluster, Apache Kafka and Redpanda.
    rebalance, failed commit). A record whose handler returned nil is never
    lost. [IDEMPOTENCY.md](IDEMPOTENCY.md) shows how to live with that.
    Redelivery needs a recoverable source, a stored checkpoint that was not above
-   the log end (Not promised), and a start/reset policy that resumes at or before
+   the log end (guarantee 24), and a start/reset policy that resumes at or before
    the unsettled record (the default does). A hold lives in
    memory, and a clean stop can leave no checkpoint: a latest-offset start
    policy would then skip records a Run received but never committed, so under
@@ -546,7 +546,13 @@ cluster, Apache Kafka and Redpanda.
     time bounds of guarantees 16 and 18, which assume hooks return promptly: a
     slow hook of a revoke can also leave a shutdown no time for its final commit.
     `OnWindowFull` and `OnDrain` never fire on the
-    batch paths.
+    batch paths. `OnPollError` fires on every path, on the goroutine that polls,
+    once per `offsetkeeper: fetch error` line and after it: before the poll's
+    records are handled on the batch paths, once they are admitted where the
+    consumer streams. `Topic` is empty for an error of the client or its group,
+    and `Partition` is -1 for that and for an error of a whole topic. A log reset
+    that stops `Run` (guarantee 19) and the error of a poll a cancel ended fire
+    none. An event does not say whether franz-go will recover.
     Proof: `TestHooksSettledRetryCommit`, `TestHookPanicDoesNotStopRun`,
     `TestNoHookAfterRun`, `TestSafeHookSkipsAfterClosed` (internal),
     `TestNoRetryEventWithoutRetry` (internal), `TestCommitEventMetrics`
@@ -555,7 +561,9 @@ cluster, Apache Kafka and Redpanda.
     `TestPinBatch`, `TestPinOnCommit` (kfake only),
     `TestDrainHookReasons`, `TestSlowCommitHookDoesNotDelayRevoke`,
     `TestRevokeHookGoexitReleasesPollGate`,
-    `TestLostWithoutReassignmentReportsDrain`, `TestLossReachesTakenEras`.
+    `TestLostWithoutReassignmentReportsDrain`, `TestLossReachesTakenEras`,
+    `TestOnPollError` (kfake only), `TestOnPollErrorOfTheClient`,
+    `TestNoticeLoggedOnce`, `TestCancelledPollNotAdmitted`.
 
 ### Streaming
 
@@ -839,10 +847,12 @@ is guarantee 21.
     `Run`'s error joins the first processing error, if any, with every distinct
     reset failure of the poll: each names its partition and offsets and wraps its
     `*kgo.ErrDataLoss` when there is one (`errors.Is` and `errors.As` reach it),
-    and each fatal one is logged once at Error. Notices are distinct unless the same
-    notice pointer is delivered again. Before you restart `Run`, reconcile the
-    group's committed offsets with the log: `Run` does not truncate its own
-    ledger or move the checkpoint.
+    and each fatal one is logged once at Error (`offsetkeeper: log reset`). Every
+    one of them matches `ErrLogReset`. An error that joins several notices is read
+    notice by notice, each for the partition it names. Notices are distinct unless
+    the same notice pointer is delivered again. Before you restart `Run`, reconcile
+    the group's committed offsets with the log, as guarantee 24 describes: `Run`
+    does not truncate its own ledger or move the checkpoint.
     Proof: `TestFetchResetSealsEra`, `TestBackwardResetEmptyLedgerFails`,
     `TestResetBelowReceivedFails`, `TestUnownedBackwardResetFails`,
     `TestOverlapWithNoticeWrapsIt`, `TestFetchCoordinatesMustIncrease`,
@@ -853,7 +863,8 @@ is guarantee 21.
     `TestNoticeLoggedOnce`, `TestDistinctNoticesBothKept`, `TestAppendDistinct`,
     `TestLossOfResetSealedEraReportsLost`,
     `TestLossAfterFinalCommitOfResetSealedEra`, `TestResetErrBackwardOnly`,
-    `TestBatchResetErrNamesEvery`, and on kfake only:
+    `TestBatchResetErrNamesEvery`, `TestJoinedNoticesByTheirOwnPartition`, and on
+    kfake only:
     `TestFreshEraBackwardResetFails`, `TestFetchResetKeepsOtherPartitions`,
     `TestFetchResetWire`, `TestFetchResetWhileCommitOutstanding`,
     `TestResetNoticeSealsBeforeLogging`, `TestResetInCancelledPoll`,
@@ -1008,6 +1019,109 @@ is guarantee 21.
     `TestDLQCheckNeverCreates`, `TestMissingDLQAutoCreated`,
     `TestCancelDuringDLQCheck`, `TestDeadLetterNamesRealTopic`.
 
+23. **Permanent consumer errors.** `Run` logs each error a poll returns at `Warn`
+    (`offsetkeeper: fetch error`), passes it to `Hooks.OnPollError` and leaves the
+    retry to franz-go. On every path it returns an error, which wraps the cause
+    and names the partition, the topic, or the group, for two of them:
+    - **A batch above `kgo.MaxDecompressBatchBytes`**
+      (`*kgo.ErrDecompressTooLarge`), at the first report: franz-go reports it
+      once and reads nothing past it. It returns the records before the batch in
+      earlier polls. A restart stops there again until you raise the limit, or
+      move the group's offset past the batch and give up its records.
+    - **A permanent cause that polls keep reporting for 60s.** The causes are an
+      authorization failure of the topic or the group; a refused SASL login,
+      mechanism or state; a `kgo.InstanceID` another member holds
+      (`FENCED_INSTANCE_ID` stops the older member of a classic group,
+      `UNRELEASED_INSTANCE_ID` the newer one of a KIP-848 group); a group that
+      is full, or refuses the member's protocol, assignor, session timeout, group
+      id or regular expression; an unsupported version or an invalid request; an
+      invalid topic name; an offset out of range under a `kgo.NoResetOffset`
+      reset; and a compression or message format the broker cannot serve. Until
+      the client has joined its group, so are a TLS certificate it does not trust
+      and a connection the broker closes unanswered, which is how a missing TLS or
+      SASL setup looks; an outage behind a load balancer looks the same after
+      that, and is waited out.
+
+    The 60s cover the same cause for the same scope: a partition, a topic, or the
+    client and its group. They start over at a record received in that scope (any
+    record, for the client and its group), at another error of the scope, at more
+    than 60s without a report, and for a partition at a rebalance. `Run` sees
+    reports only: a fetch that works and returns no record is invisible to it, so
+    this is repeated evidence, not proof that nothing worked in between. The 60s
+    are fixed, and no bound on when `Run` returns: a report can only prove its
+    error up to the poll before it, so `Run` stops at a later one, after about 70s
+    with franz-go's defaults.
+
+    One such error stops the whole `Run`, its healthy partitions included, and a
+    restart meets it again: restart with a delay, and alert on restarts. On the
+    batch paths the records of that poll are handled and committed first, and an
+    error of theirs is joined to this one. Where the consumer streams, `Run`
+    shuts down as in guarantee 18: settled prefixes are committed, and the rest
+    is redelivered.
+    Proof: `TestPollStopPolicy` (internal), `TestOversizedBatchStopsRun`,
+    `TestDuplicateInstanceStopsOne`, and on kfake only:
+    `TestPermanentPollErrorStopsRun`, `TestCrashedInstanceIsWaitedFor`,
+    `TestGroupFull`, `TestOutageDoesNotStopRun`,
+    `TestHealedPollErrorDoesNotStopRun`, `TestPollStopJoinsTheBatch`.
+
+24. **Checkpoint above the log end.** The group's offset for a partition can be
+    above the end of its log: the log lost its tail, or another tool committed a
+    wrong offset. On every path and under every reset policy `Run` then returns an
+    error that matches `ErrLogReset` and names the partition, the offset and the
+    log end, before it handles a record of that partition. It leaves the offset
+    alone. Its other partitions stop as for any error that ends `Run` (guarantees
+    13 and 18).
+
+    `Run` checks the offsets of the partitions it is assigned, at the start and at
+    every rebalance, before it reads them. It asks each leader for the log end, up
+    to 3 times within 5s, and judges each partition by itself:
+    - one answer at or above the offset clears it: a leader that just took over can
+      report less than the log holds;
+    - a lower end that no later answer clears stops `Run`, also if the later
+      requests failed;
+    - a partition no request got an answer for is read unchecked, as before.
+
+    An offset whose leader epoch franz-go can check is left to it. It reports a loss
+    as `*kgo.ErrDataLoss`, which stops `Run` by guarantee 19. A topic stopped as
+    recreated is not checked (guarantee 17).
+
+    The cost is one `ListOffsets` round per assignment. If a leader does not answer,
+    the partitions assigned with it wait up to 5s; those `Run` already owned are read
+    on. If that broker also coordinates the group, commits can wait behind the
+    unanswered request. The check can stop `Run` without a loss, when a leader
+    reports a low end three times in a row, or when the group's offsets were copied
+    to a cluster whose log is behind them, or belong to a topic of the same name
+    that was deleted.
+
+    `ClientOpts` can take the check away:
+    - your own `kgo.OnOffsetsFetched` replaces it, a nil one and one replayed from
+      another Run's `Client.Opts` included;
+    - with `kgo.AdjustFetchOffsetsFn` it is skipped, since you may not read from the
+      group's offsets.
+
+    What is left then is a look at the polls. If a partition's first records start
+    below the group's offset, under a high watermark that is below it too, `Run` asks
+    the leader as above. That sees nothing of a partition that returns no record.
+    A seek of yours, for example in `kgo.OnPartitionsAssigned`, does not override a
+    bad offset: reset the group's offset instead.
+
+    **After `ErrLogReset`**, do not let a supervisor restart `Run` by itself. Each
+    start stops only while the log is still shorter than the offset. Once new records
+    have passed it nothing shows the loss, and `Run` skips the records below it
+    (Not promised). Another member of the group can do the same, so:
+    1. stop every member of the group, and keep them stopped;
+    2. compare the group's offsets with the start and the end of each log, for
+       example with `kafka-consumer-groups.sh --describe`;
+    3. reset each affected partition to the first offset you do not know to be
+       handled, or to the log start if you cannot tell, which handles records again;
+    4. start the members.
+    Proof: `TestCheckpointAboveEndStopsRun`, `TestCheckpointInRangeStarts`,
+    `TestCheckpointAboveEndBeforeTheFirstPoll`, `TestCheckpointAboveEndMidRun`,
+    `TestResumedBelowCheckpointStopsRun`, `TestTruncation` (failover harness), and on
+    kfake only: `TestCheckpointAboveEndOldVersions`, `TestCheckpointAnswers`,
+    `TestCheckpointUnanswered`, `TestCheckpointInterruptedByRebalance`,
+    `TestCheckpointNotRead`, `TestResumedAsksTheLeader`.
+
 ## Not promised
 
 - **Exactly-once side effects.** Make handlers idempotent.
@@ -1034,28 +1148,48 @@ is guarantee 21.
 
   The default reset resumes at the log start instead, so it skips nothing that is
   still in the log.
-- **Redelivery from a checkpoint above the log end that carries no leader
-  epoch.** Another tool can commit one, and so does `Run` where `kgo.MaxVersions`
-  or the broker limits OffsetCommit below v6 (guarantee 20 allows v1 and later), or
-  where the record has no epoch. It ends up above the log end when the log loses
-  its tail. The first fetch is then out of range: under the default
-  reset `Run` resumes at the log start, but the checkpoint stays where it is until
-  the first commit. If the log grows past it before that, a restart resumes at the
-  checkpoint and skips the records below it, handled or not, with no error,
-  whatever the reset policy. Otherwise the commits `Run` sends carry the leader
-  epoch of the record they name; with one, and OffsetFetch v5 and
-  OffsetForLeaderEpoch v2 on client and broker, franz-go can detect the loss and
-  guarantee 19 applies. After a log loses data, compare the group's offsets with
-  the log end before you start `Run`.
-- **Returning a permanent consumer error.** An error franz-go reports from a
-  join, a fetch or metadata is logged at `Warn` (`offsetkeeper: fetch error`) and
-  `Run` goes on, whether or not it can heal: a wrong SASL password, a missing ACL
-  on the group or a source topic, a `kgo.InstanceID` another member has taken
-  over, or a batch above `kgo.MaxDecompressBatchBytes`, which stops its partition
-  until a restart and stops it again there. `Run` stays alive and handles nothing
-  from what the error affects. A commit or a dead letter that fails for good, and
-  a backward log reset, do stop it (guarantees 5, 13, 17 and 19). Alert on
-  consumer group lag.
+- **Redelivery from a checkpoint that was above the log end and carries no leader
+  epoch, once `Run` cannot tell.** Another tool can commit one, and so does `Run`
+  where `kgo.MaxVersions` or the broker limits OffsetCommit below v6 (guarantee 20
+  allows v1 and later), or where the record has no epoch. Guarantee 24 stops `Run`
+  while the log is shorter than the checkpoint. What remains:
+  - a log that lost its tail and grew past the checkpoint again before a member is
+    assigned the partition, after a stop by guarantee 24 too: `Run` resumes at the
+    checkpoint and skips the records below it, handled or not, with no error,
+    whatever the reset policy. Proof: `TestRegrownLogIsNotDetected`;
+  - no leader answered the check, or your `ClientOpts` took it away, and the
+    partition returned no record from below the checkpoint while the log was short.
+
+  Otherwise the commits `Run` sends carry the leader epoch of the record they name;
+  with one, and OffsetFetch v5 and OffsetForLeaderEpoch v2 on client and broker,
+  franz-go can detect the loss after the log has grown again too, and guarantee 19
+  applies. After a log loses data, compare the group's offsets with the log end
+  before you start `Run`.
+- **Returning every permanent consumer error.** Guarantee 23 covers the causes it
+  lists, once polls report them. `Run` stays alive, and handles nothing from what
+  the error affects, for:
+  - an oversized batch whose partition was paused when franz-go met it (a full
+    window, where the consumer streams): franz-go v1.22.5 drops its only report,
+    and the partition stays silent. Proof (kfake only):
+    `TestOversizedBatchDroppedWhilePaused`;
+  - an error franz-go reports once and does not retry: a partition with no
+    checkpoint under `kgo.ConsumeStartOffset` with `AtCommitted`, or one whose
+    checkpoint the broker refused or left out. One `Warn` and one `OnPollError`
+    are all there is;
+  - an error with no Kafka error code, which can be an outage: a batch that is
+    corrupt or cannot be decompressed, a response over a client size limit, and
+    whatever your own dialer, SASL mechanism or kgo callbacks return;
+  - a KIP-848 member the broker refuses after it joined, because the group is full
+    or does not know the assignor: franz-go joins again and tells no poll
+    (`TestGroupFull`);
+  - a cause reported less than once in 60s, for example because each batch takes
+    longer than that on the batch paths;
+  - an unknown or deleted topic (below).
+
+  The other way round, `Run` can stop for an error that would have healed: an ACL
+  or a login that is repaired later than 60s, or the instance id of a crashed
+  member whose session is longer than that. A supervisor's restart covers those.
+  Alert on consumer group lag for all of them.
 - **Order across partitions.**
 - **Skipping records settled beyond an unsettled one after a crash.** The commit
   is the contiguous prefix, so a restart handles those records again.

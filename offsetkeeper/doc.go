@@ -27,7 +27,8 @@
 // back beyond them), and settled prefixes are
 // committed while records are handled. A revoke or a shutdown drains for at
 // most Config.DrainTimeout (0 derives RebalanceTimeout minus 20s, at least 1s).
-// Config.Hooks observes settlements, retries, commits, full windows and drains.
+// Config.Hooks observes settlements, retries, commits, full windows, drains and
+// the errors polls return.
 //
 // ByPartition streams only when Config.PartitionWindow is set, which makes the
 // one record per partition a streaming lane; 0 keeps the batch path, with no
@@ -48,6 +49,9 @@
 // the commit error). If a record cannot be settled (no DLQ, or the DLQ write
 // failed), the other partitions are cancelled, every partition's settled
 // prefix is committed, and Run returns the error.
+//
+// A supervisor can restart Run after an error, with a delay, but not after one
+// that matches [ErrLogReset]: the group's offsets must be reset first.
 //
 // Example:
 //
