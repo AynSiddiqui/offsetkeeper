@@ -142,7 +142,8 @@ type Config struct {
 	// kgo.ConsumeRegex a pattern that matches it and no kgo.ConsumeExcludeTopics
 	// pattern that does. Create it first: Run returns an error at start if the
 	// broker says it does not exist, unless ClientOpts has
-	// kgo.AllowAutoTopicCreation (docs/CONTRACT.md, guarantee 22). With
+	// kgo.AllowAutoTopicCreation or kgo.UnknownTopicRetries(-1), which skip that
+	// check (docs/CONTRACT.md, guarantee 22). With
 	// kgo.DefaultProduceTopicAlways dead letters go to kgo.DefaultProduceTopic
 	// instead: the checks, the log lines and the errors then name that topic.
 	DLQTopic string
@@ -778,9 +779,9 @@ func (w *worker) clientOptsErr() error {
 // dlqQuestion asks for one topic and cannot create it. Metadata below v4 has no
 // field that forbids it, and a broker with auto creation then creates every topic
 // a request names. kgo picks the version per broker connection, just before it
-// encodes the request, so the topic is dropped here: the answer then lacks it,
-// which decides nothing. A type of its own also keeps kgo from storing the answer
-// as its own metadata.
+// encodes the request, so the topic is dropped here: the answer then has no topic,
+// or at v0 every one that exists, and does not say that this one is missing. A
+// type of its own also keeps kgo from storing the answer as its own metadata.
 type dlqQuestion struct{ *kmsg.MetadataRequest }
 
 func (q dlqQuestion) SetVersion(v int16) {
@@ -791,12 +792,11 @@ func (q dlqQuestion) SetVersion(v int16) {
 }
 
 // missingDLQErr returns an error if every answer of the brokers is that the DLQ
-// topic does not exist. It asks as many times as franz-go does before it fails a
-// record for that (kgo.UnknownTopicRetries), since one broker may not have heard
-// of a new topic yet, but for dlqCheckTimeout at most. Everything else is nil and
-// leaves it to the first dead letter: no answer in time, an authorization error,
-// a cancel, a broker or client limited to Metadata below v4 (see dlqQuestion), or
-// a topic the produce would create.
+// topic does not exist. It asks up to kgo.UnknownTopicRetries + 1 times, since one
+// broker may not have heard of a new topic yet, but for dlqCheckTimeout at most.
+// Everything else is nil and leaves it to the first dead letter: no answer in
+// time, a failed ask, an authorization error, a cancel, a broker or client limited
+// to Metadata below v4 (see dlqQuestion), or a topic the produce would create.
 func (w *worker) missingDLQErr(ctx context.Context) error {
 	topic := w.dlqTopic()
 	create, _ := w.cl.OptValue(kgo.AllowAutoTopicCreation).(bool)
@@ -821,6 +821,9 @@ func (w *worker) missingDLQErr(ctx context.Context) error {
 		missing = nil
 		if meta, ok := resp.(*kmsg.MetadataResponse); ok && err == nil {
 			for _, t := range meta.Topics {
+				if t.Topic == nil || *t.Topic != topic {
+					continue // a v0 answer lists every topic, with errors of their own
+				}
 				if err := kerr.ErrorForCode(t.ErrorCode); err == kerr.UnknownTopicOrPartition || err == kerr.InvalidTopicException {
 					missing = err
 				}

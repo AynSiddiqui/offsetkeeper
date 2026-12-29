@@ -65,7 +65,8 @@ jobs:
     # Randomized fault fuzz (TestRandomReset, TestRandomDLQ): 120 seeds per
     # variant. Seeds come from the run id, so nights differ and "Re-run failed
     # jobs" repeats them. A failing test prints its seed, the first violation and
-    # the whole trace. A seed does not fix the timing, so a replay can pass:
+    # the whole trace. A seed fixes neither the timing nor the exact workload, so
+    # a replay can pass:
     #   OFFSETKEEPER_RANDOM_N=1 OFFSETKEEPER_RANDOM_FROM=<seed> go test -race -run 'TestRandomReset$' -timeout=5m ./offsetkeeper/
     strategy:
       fail-fast: false

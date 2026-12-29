@@ -962,20 +962,23 @@ is guarantee 21.
       client before the final commit. Cancel the ctx given to `Run`.
     - **A DLQ topic that does not exist.** `Run` asks the broker for the topic, and
       stops if every answer is that it is unknown, or that its name is invalid. It
-      asks as often as franz-go does before it fails a record for an unknown topic
-      (`kgo.UnknownTopicRetries`, by default 5 times in about 3s), which gives a
-      topic just created time to reach every broker, but for 5s at most: with a
-      larger budget it stops then, if there was an answer and every one was that.
+      asks up to `kgo.UnknownTopicRetries` + 1 times (by default 5 times in about
+      3s), whatever `kgo.RecordRetries` is, which gives a topic just created time to
+      reach every broker, but for 5s at most. If the budget is larger, or a later
+      ask is still open then, it stops if there was an answer and every one was
+      that. An ask that fails before that, once franz-go's own request retries are
+      used up, lets `Run` start.
       The question never creates the topic. Metadata v4 and later can say so;
       where the client's `kgo.MaxVersions` or the broker allows only an older
       version, on which a broker with auto-creation creates any topic a request
-      names, `Run` does not name the topic and learns nothing. The check is skipped
+      names, `Run` does not name the topic, and a missing one does not stop it. The
+      errors of other topics in an answer do not count. The check is skipped
       with `kgo.UnknownTopicRetries(-1)` and with `kgo.AllowAutoTopicCreation`,
       where the first dead letter creates the topic if the broker allows it and the
       name is valid. Any other outcome lets `Run` start, and the first dead letter
       then decides (guarantee 3): an authorization error, an unreachable broker, no
-      answer within 5s. The client joins the group before the check ends, so a
-      refused `Run` can take partitions from the other members until it leaves. An
+      answer within 5s. The client can join the group before the check ends, and a
+      refused `Run` then takes partitions from the other members until it leaves. An
       unanswered request delays the start by those 5s, and by up to
       `kgo.RequestTimeoutOverhead` (10s) if the broker answers nothing behind it
       on the same connection. A cancel ends the check like any shutdown.
@@ -984,6 +987,7 @@ is guarantee 21.
     `TestClientOptsRejected`, `TestMissingDLQStopsStart`,
     `TestDLQQuestionNamesNoTopicBelowV4` (internal), and on kfake only:
     `TestMissingDLQStopsAtLimit`, `TestDLQCheckInconclusiveStarts`,
+    `TestDLQCheckIgnoresOtherTopics`,
     `TestDLQCheckNeverCreates`, `TestMissingDLQAutoCreated`,
     `TestCancelDuringDLQCheck`, `TestDeadLetterNamesRealTopic`.
 

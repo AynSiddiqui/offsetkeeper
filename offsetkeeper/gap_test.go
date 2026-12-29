@@ -237,7 +237,11 @@ func TestGapHeldAtStop(t *testing.T) {
 				return nil
 			}
 			stop := run(t, cfg)
-			<-entered // a cancel could beat the start of 0
+			select {
+			case <-entered: // a cancel could beat the start of 0
+			case <-time.After(10 * time.Second):
+				t.Fatal("the handler of 0 never ran")
+			}
 			eventually(t, "3 to be held", func() bool {
 				s := cfg.Progress.Snapshot()
 				return len(s) == 1 && s[0].OverflowRecords == 1
@@ -350,7 +354,6 @@ func TestGapLaneOutlivesPop(t *testing.T) {
 			c, brokers, topic := faults(t, 1)
 			parked, answer := make(chan struct{}, 1), make(chan struct{})
 			confirm := sync.OnceFunc(func() { close(answer) })
-			t.Cleanup(confirm)
 			c.ControlKey(int16(kmsg.OffsetCommit), func(r kmsg.Request) (kmsg.Response, error, bool) {
 				c.KeepControl()
 				if r.(*kmsg.OffsetCommitRequest).Topics[0].Partitions[0].Offset == 3 {
@@ -369,7 +372,6 @@ func TestGapLaneOutlivesPop(t *testing.T) {
 			cfg.Progress = new(Progress)
 			hold := make(chan struct{})
 			settled := sync.OnceFunc(func() { close(hold) })
-			t.Cleanup(settled)
 			cfg.Hooks.OnSettled = func(e SettleEvent) {
 				if e.Offset == 0 {
 					<-hold
@@ -378,6 +380,7 @@ func TestGapLaneOutlivesPop(t *testing.T) {
 			h := newSkipHandler(-1)
 			cfg.Handler = h.handle
 			stop := run(t, cfg)
+			t.Cleanup(func() { settled(); confirm() }) // runs before run's own cleanup, which waits for Run
 			eventually(t, "0 committed and popped", func() bool {
 				s := cfg.Progress.Snapshot()
 				return len(s) == 1 && s[0].ConfirmedNextOffset == 1 && s[0].WindowRecords == 0
@@ -396,7 +399,11 @@ func TestGapLaneOutlivesPop(t *testing.T) {
 			}
 			abortOne(t, brokers, topic)                      // 1, marker 2
 			testenv.Produce(t, brokers, oneKey(topic, 1)...) // 3
-			<-parked                                         // 3 is admitted and its pin sent, not confirmed
+			select {
+			case <-parked: // 3 is admitted and its pin sent, not confirmed
+			case <-time.After(10 * time.Second):
+				t.Fatal("no pin for 3 reached the broker")
+			}
 			if running, queued := lane(); !running || queued != 1 {
 				t.Fatalf("lane running %v with %d queued, want it still inside OnSettled of 0 with 3 queued", running, queued)
 			}

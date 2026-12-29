@@ -262,9 +262,21 @@ func TestDLQCheckInconclusiveStarts(t *testing.T) {
 		}, nil, 5},
 		"not authorized":     {answerCode(kerr.TopicAuthorizationFailed), nil, 1},
 		"connection dropped": {func(int64, *kmsg.MetadataRequest) (kmsg.Response, error) { return nil, errDown }, nil, -1},
-		"no answer":          {nil, nil, -1},
-		"auto creation":      {unknown, kgo.AllowAutoTopicCreation(), 0},
-		"unlimited retries":  {unknown, kgo.UnknownTopicRetries(-1), 0},
+		"empty answer": {func(_ int64, req *kmsg.MetadataRequest) (kmsg.Response, error) {
+			return req.ResponseKind(), nil
+		}, nil, 1},
+		"errors of others only": {func(_ int64, req *kmsg.MetadataRequest) (kmsg.Response, error) {
+			resp := req.ResponseKind().(*kmsg.MetadataResponse)
+			for _, name := range []*string{kmsg.StringPtr("other"), nil} {
+				rt := kmsg.NewMetadataResponseTopic()
+				rt.Topic, rt.ErrorCode = name, kerr.UnknownTopicOrPartition.Code
+				resp.Topics = append(resp.Topics, rt)
+			}
+			return resp, nil
+		}, nil, 1},
+		"no answer":         {nil, nil, -1},
+		"auto creation":     {unknown, kgo.AllowAutoTopicCreation(), 0},
+		"unlimited retries": {unknown, kgo.UnknownTopicRetries(-1), 0},
 		// One answer that is not "unknown" leaves it open, whatever came before.
 		"countless retries, another answer": {func(ask int64, req *kmsg.MetadataRequest) (kmsg.Response, error) {
 			if ask <= 2 {
@@ -390,6 +402,31 @@ func TestDLQCheckNeverCreates(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// At Metadata v0 the check's answer lists every topic: another topic's error is
+// not one of the DLQ topic, which exists here.
+func TestDLQCheckIgnoresOtherTopics(t *testing.T) {
+	for _, m := range staleModes {
+		t.Run(m.name, func(t *testing.T) {
+			t.Parallel()
+			c, brokers, topic := faults(t, 1)
+			dlq, other := testenv.Topic(t, brokers, 1), testenv.Topic(t, brokers, 1)
+			testenv.Produce(t, brokers, records(topic, 1)...)
+			f := c.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.Metadata}, Topic: other, Count: -1, Err: kerr.UnknownTopicOrPartition})
+			cfg := streamConfig(brokers, topic, testenv.Group(t), kgo.MaxVersions(metadataUpTo(0)))
+			m.set(&cfg)
+			cfg.DLQTopic = dlq
+			r := launch(t, cfg, nil)
+			eventually(t, "the commit", func() bool { return committedAt(t, brokers, cfg.Group, topic, 0) == 1 })
+			if _, err := r.stop(t); err != nil {
+				t.Errorf("Run = %v", err)
+			}
+			if f.Hits() == 0 {
+				t.Error("no answer carried the other topic's error")
+			}
+		})
 	}
 }
 

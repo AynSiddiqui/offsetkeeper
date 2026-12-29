@@ -111,8 +111,9 @@ Full rules and sources: [STYLE.md](STYLE.md). The short list:
 - `TestRandomReset` (randomized reset and network faults) and `TestRandomDLQ`
   (randomized dead-letter faults) skip unless `OFFSETKEEPER_RANDOM_N` is set.
   A failing run prints its seed, the first violation and the whole trace. The
-  seed fixes the schedule and the handlers' choices, not the timing, so a rerun
-  can pass: read the trace first. Rerun one seed with
+  seed fixes the random numbers, not the timing, and the timing changes what they
+  are used for: a rerun can get another workload and pass, so read the trace
+  first. Rerun one seed with
   `OFFSETKEEPER_RANDOM_N=1 OFFSETKEEPER_RANDOM_FROM=<seed> go test -race -count=1 -run 'TestRandomReset$' ./offsetkeeper/`,
   adding `OFFSETKEEPER_RANDOM_CUTS=1` or `OFFSETKEEPER_RANDOM_848=1` for those
   variants.

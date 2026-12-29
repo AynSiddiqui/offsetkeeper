@@ -11,9 +11,9 @@
 //
 // It is skipped unless OFFSETKEEPER_RANDOM_N is set, so ordinary test runs
 // never see it. A failure prints its seed, its first violation and the whole
-// trace. The seed fixes the schedule and the handlers' choices, but not the
-// timing of the goroutines and the broker, so a replay can pass: the trace is
-// the evidence. To run one schedule:
+// trace. The seed fixes the random numbers, but not the timing of the goroutines
+// and the broker, which changes what the numbers are used for: a replay can get
+// another workload and pass, so the trace is the evidence. To run one seed:
 //
 //	OFFSETKEEPER_RANDOM_N=1 OFFSETKEEPER_RANDOM_FROM=<seed> go test -race -run 'TestRandomReset$' ./offsetkeeper/
 //

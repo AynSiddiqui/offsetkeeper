@@ -17,7 +17,7 @@
 //
 // It is skipped unless OFFSETKEEPER_RANDOM_N is set, so ordinary test runs
 // never see it. A failure prints its seed, its first violation and the whole
-// trace; a replay can pass, see TestRandomReset. To run one schedule:
+// trace; a replay can pass, see TestRandomReset. To run one seed:
 //
 //	OFFSETKEEPER_RANDOM_N=1 OFFSETKEEPER_RANDOM_FROM=<seed> go test -race -run 'TestRandomDLQ$' ./offsetkeeper/
 //
