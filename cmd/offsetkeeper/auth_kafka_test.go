@@ -101,7 +101,7 @@ func TestAuthKafka(t *testing.T) {
 	newDLQ := func(t *testing.T) (dlqTopic, srcTopic string) {
 		srcTopic, dlqTopic = testenv.Topic(t, brokers, 1), testenv.Topic(t, brokers, 1)
 		src := &kgo.Record{Topic: srcTopic, Offset: 5}
-		testenv.Produce(t, brokers, &kgo.Record{Topic: dlqTopic, Value: []byte("payload"), Headers: dlq.Headers(src, 3, errors.New("boom"))})
+		testenv.Produce(t, brokers, &kgo.Record{Topic: dlqTopic, Value: []byte("payload"), Headers: dlq.Headers(src, "g", 3, errors.New("boom"))})
 		return dlqTopic, srcTopic
 	}
 

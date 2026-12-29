@@ -95,7 +95,7 @@ func TestDLQListIntegration(t *testing.T) {
 		Key:       []byte("test-key"),
 		Value:     []byte("test-val"),
 	}
-	hs := dlq.Headers(src, 3, errors.New("something went wrong"))
+	hs := dlq.Headers(src, "g", 3, errors.New("something went wrong"))
 	testenv.Produce(t, brokers, &kgo.Record{
 		Topic:   topic,
 		Key:     src.Key,
@@ -145,7 +145,7 @@ func TestDLQReplayIntegration(t *testing.T) {
 		Topic:   dlqTopic,
 		Key:     src1.Key,
 		Value:   src1.Value,
-		Headers: dlq.Headers(src1, 2, errors.New("err1")),
+		Headers: dlq.Headers(src1, "g", 2, errors.New("err1")),
 	})
 
 	// ReplayOne test
@@ -184,7 +184,7 @@ func TestDLQReplayIntegration(t *testing.T) {
 		Topic:   dlqTopic,
 		Key:     src2.Key,
 		Value:   src2.Value,
-		Headers: dlq.Headers(src2, 1, errors.New("err2")),
+		Headers: dlq.Headers(src2, "g", 1, errors.New("err2")),
 	})
 
 	stdout.Reset()
@@ -228,7 +228,7 @@ func TestDLQListEscapesFreeText(t *testing.T) {
 	brokers := testenv.Brokers(t)
 	topic := testenv.Topic(t, brokers, 1)
 	src := &kgo.Record{Topic: "src\ttopic", Partition: 0, Offset: 7}
-	testenv.Produce(t, brokers, &kgo.Record{Topic: topic, Headers: dlq.Headers(src, 2, errors.New("a\nb\tc"))})
+	testenv.Produce(t, brokers, &kgo.Record{Topic: topic, Headers: dlq.Headers(src, "g", 2, errors.New("a\nb\tc"))})
 
 	var stdout, stderr bytes.Buffer
 	args := []string{"dlq", "list", "-brokers", strings.Join(brokers, ","), "-topic", topic}
@@ -352,7 +352,7 @@ func TestWriteErrorsExitNonzero(t *testing.T) {
 	empty := testenv.Topic(t, brokers, 1)
 	full := testenv.Topic(t, brokers, 1)
 	src := testenv.Topic(t, brokers, 1) // replay target
-	testenv.Produce(t, brokers, &kgo.Record{Topic: full, Headers: dlq.Headers(&kgo.Record{Topic: src}, 1, errors.New("boom"))})
+	testenv.Produce(t, brokers, &kgo.Record{Topic: full, Headers: dlq.Headers(&kgo.Record{Topic: src}, "g", 1, errors.New("boom"))})
 	b := strings.Join(brokers, ",")
 
 	for name, tc := range map[string]struct {

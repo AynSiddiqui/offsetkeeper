@@ -20,15 +20,24 @@ import (
 )
 
 func TestHeaders(t *testing.T) {
-	src := &kgo.Record{Topic: "orders", Partition: 3, Offset: 42, Headers: []kgo.RecordHeader{{Key: "h1", Value: []byte("v1")}}}
-	got := Headers(src, 4, errors.New("kaboom"))
+	src := &kgo.Record{Topic: "orders", Partition: 3, Offset: 42, Timestamp: time.Unix(1700000000, 123_000_000), Headers: []kgo.RecordHeader{{Key: "h1", Value: []byte("v1")}}}
+	got := Headers(src, "orders-group", 4, errors.New("kaboom"))
 
+	// The exact list and order, frozen (docs/CONTRACT.md, guarantee 7): the
+	// source's headers, then the seven, newest two last.
+	wantKeys := []string{"h1", HeaderSourceTopic, HeaderSourcePartition, HeaderSourceOffset, HeaderError, HeaderAttempts, HeaderSourceTimestamp, HeaderGroup}
+	if len(got) != len(wantKeys) {
+		t.Fatalf("got %d headers, want %d: %v", len(got), len(wantKeys), got)
+	}
+	for i, h := range got {
+		if h.Key != wantKeys[i] {
+			t.Errorf("header %d = %s, want %s", i, h.Key, wantKeys[i])
+		}
+	}
 	want := map[string]string{
 		"h1": "v1", HeaderSourceTopic: "orders", HeaderSourcePartition: "3",
 		HeaderSourceOffset: "42", HeaderError: "kaboom", HeaderAttempts: "4",
-	}
-	if len(got) != len(want) {
-		t.Fatalf("got %d headers, want %d: %v", len(got), len(want), got)
+		HeaderSourceTimestamp: "1700000000123", HeaderGroup: "orders-group",
 	}
 	for _, h := range got {
 		if want[h.Key] != string(h.Value) {
@@ -38,33 +47,36 @@ func TestHeaders(t *testing.T) {
 	if len(src.Headers) != 1 {
 		t.Errorf("src headers were modified: %v", src.Headers)
 	}
-	if hs := Headers(src, 1, nil); string(hs[len(hs)-2].Value) != "" {
-		t.Errorf("nil error must give an empty %s, got %q", HeaderError, hs[len(hs)-2].Value)
+	// The error is the fourth header from the end: attempts, timestamp and group follow it.
+	if hs := Headers(src, "g", 1, nil); string(hs[len(hs)-4].Value) != "" {
+		t.Errorf("nil error must give an empty %s, got %q", HeaderError, hs[len(hs)-4].Value)
 	}
 	// "é" is 2 bytes, so an odd cut point would split a rune.
 	for _, unit := range []string{"x", "é"} {
 		msg := strings.Repeat(unit, 1<<20)
-		hs := Headers(&kgo.Record{Topic: "t"}, 1, errors.New(msg))
-		got := string(hs[len(hs)-2].Value)
+		hs := Headers(&kgo.Record{Topic: "t"}, "g", 1, errors.New(msg))
+		got := string(hs[len(hs)-4].Value)
 		if len(got) > maxErrorBytes || !strings.HasSuffix(got, truncMarker) || !strings.HasPrefix(got, unit) || !utf8.ValidString(got) {
 			t.Errorf("1 MiB of %q: header is %d bytes, suffix ok %v, valid UTF-8 %v; want <= %d bytes, marker, valid UTF-8",
 				unit, len(got), strings.HasSuffix(got, truncMarker), utf8.ValidString(got), maxErrorBytes)
 		}
 	}
-	if hs := Headers(&kgo.Record{}, 1, errors.New("short")); string(hs[len(hs)-2].Value) != "short" {
-		t.Errorf("short error was altered: %q", hs[len(hs)-2].Value)
+	if hs := Headers(&kgo.Record{}, "g", 1, errors.New("short")); string(hs[len(hs)-4].Value) != "short" {
+		t.Errorf("short error was altered: %q", hs[len(hs)-4].Value)
+	} else if got := string(hs[len(hs)-2].Value); got != "-1" {
+		t.Errorf("%s of a source without a timestamp = %q, want -1", HeaderSourceTimestamp, got)
 	}
 }
 
 func TestDecodeRoundTrip(t *testing.T) {
 	src := &kgo.Record{Topic: "orders", Partition: 3, Offset: 42}
-	e := decode(&kgo.Record{Headers: Headers(src, 2, errors.New("kaboom"))})
+	e := decode(&kgo.Record{Headers: Headers(src, "g", 2, errors.New("kaboom"))})
 	if e.SourceTopic != "orders" || e.SourcePartition != 3 || e.SourceOffset != 42 || e.Attempts != 2 || e.Err != "kaboom" {
 		t.Errorf("decode = %+v", e)
 	}
 	// A source header using our name must not shadow the real one (ours come last).
 	src.Headers = []kgo.RecordHeader{{Key: HeaderSourceTopic, Value: []byte("liar")}}
-	if e := decode(&kgo.Record{Headers: Headers(src, 1, nil)}); e.SourceTopic != "orders" {
+	if e := decode(&kgo.Record{Headers: Headers(src, "g", 1, nil)}); e.SourceTopic != "orders" {
 		t.Errorf("source topic = %q, want orders", e.SourceTopic)
 	}
 	// Out-of-range or non-numeric values decode to zero, not to a saturated maximum.
@@ -110,7 +122,7 @@ func TestList(t *testing.T) {
 			src := &kgo.Record{Topic: "src", Partition: p + 5, Offset: int64(i)}
 			rs = append(rs, &kgo.Record{
 				Topic: topic, Partition: p, Key: []byte("k"), Value: fmt.Appendf(nil, "v-%d-%d", p, i),
-				Headers: Headers(src, i+1, fmt.Errorf("err %d", i)),
+				Headers: Headers(src, "g", i+1, fmt.Errorf("err %d", i)),
 			})
 		}
 	}
@@ -217,7 +229,7 @@ func TestReplayAllFailedProduceDoesNotCommit(t *testing.T) {
 	brokers := testenv.Brokers(t)
 	topic := testenv.Topic(t, brokers, 1)
 	src := &kgo.Record{Topic: topic + ".gone", Partition: 0, Offset: 0} // never created
-	testenv.Produce(t, brokers, &kgo.Record{Topic: topic, Value: []byte("x"), Headers: Headers(src, 3, errors.New("kaboom"))})
+	testenv.Produce(t, brokers, &kgo.Record{Topic: topic, Value: []byte("x"), Headers: Headers(src, "g", 3, errors.New("kaboom"))})
 	// Fail fast on the missing topic instead of retrying until ctx ends.
 	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.UnknownTopicRetries(1))
 	if err != nil {
@@ -270,7 +282,7 @@ func TestReplayAllConflictingCheckpointReply(t *testing.T) {
 			for i := range 2 {
 				testenv.Produce(t, brokers, &kgo.Record{
 					Topic: dlqTopic, Partition: 0,
-					Headers: Headers(&kgo.Record{Topic: srcTopic, Partition: 0, Offset: int64(i)}, 1, errors.New("kaboom")),
+					Headers: Headers(&kgo.Record{Topic: srcTopic, Partition: 0, Offset: int64(i)}, "g", 1, errors.New("kaboom")),
 				})
 			}
 			cluster.ControlKey(int16(kmsg.OffsetCommit), func(req kmsg.Request) (kmsg.Response, error, bool) {

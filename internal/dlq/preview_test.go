@@ -411,8 +411,8 @@ func TestPreviewUncertainty(t *testing.T) {
 	defer cancel()
 
 	// Two records with the same envelope: duplicates are separate rows.
-	dup := &kgo.Record{Headers: Headers(&kgo.Record{Topic: src, Partition: 1, Offset: 7}, 1, nil)}
-	dup2 := &kgo.Record{Headers: Headers(&kgo.Record{Topic: src, Partition: 1, Offset: 7}, 1, nil)}
+	dup := &kgo.Record{Headers: Headers(&kgo.Record{Topic: src, Partition: 1, Offset: 7}, "g", 1, nil)}
+	dup2 := &kgo.Record{Headers: Headers(&kgo.Record{Topic: src, Partition: 1, Offset: 7}, "g", 1, nil)}
 	produceSeq(t, brokers, topic, 0, dup, dup2)
 
 	ranges, rows, err := previewCapture(t, ctx, cl, topic)

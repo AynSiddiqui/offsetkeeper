@@ -119,8 +119,10 @@ func holdThenHeal(t *testing.T, silent bool) {
 		free()
 	}
 	eventually(t, "the source commit", func() bool { return committedAt(t, brokers, group, topic, 0) == 1 })
-	if n := len(testenv.Records(t, brokers, dlq)); n != 1 {
-		t.Errorf("%d dead letters, want 1", n)
+	if recs := testenv.Records(t, brokers, dlq); len(recs) != 1 {
+		t.Errorf("%d dead letters, want 1", len(recs))
+	} else if g, _ := header(recs[0], "offsetkeeper.group"); g != group {
+		t.Errorf("dead letter's group = %q, want %q", g, group)
 	}
 	if v, s := verdicts.Load(), settled.Load(); v != 1 || s != 1 {
 		t.Errorf("handler verdicts %d, settlements %d, want 1 and 1", v, s)

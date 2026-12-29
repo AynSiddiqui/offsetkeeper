@@ -77,7 +77,7 @@ func replayRecord(dlqTopic, dest string, p int32, i int) *kgo.Record {
 	src := &kgo.Record{Topic: dest, Partition: 0, Offset: int64(i)}
 	return &kgo.Record{
 		Topic: dlqTopic, Partition: p,
-		Headers: append(dlq.Headers(src, 1, errors.New("seed")), kgo.RecordHeader{Key: "x-tok", Value: []byte(fmt.Sprintf("%d/%d", p, i))}),
+		Headers: append(dlq.Headers(src, "g", 1, errors.New("seed")), kgo.RecordHeader{Key: "x-tok", Value: []byte(fmt.Sprintf("%d/%d", p, i))}),
 	}
 }
 
@@ -1662,7 +1662,7 @@ func TestPreviewMultiBrokerFetchStall(t *testing.T) {
 	for i := range 45 {
 		src := &kgo.Record{Topic: dest, Partition: 0, Offset: int64(i)}
 		testenv.Produce(t, brokers, &kgo.Record{Topic: dlqTopic, Partition: 0, Value: blob,
-			Headers: dlq.Headers(src, 1, errors.New("seed"))})
+			Headers: dlq.Headers(src, "g", 1, errors.New("seed"))})
 	}
 	for p := int32(1); p < 6; p++ {
 		testenv.Produce(t, brokers, replayRecord(dlqTopic, dest, p, 0), replayRecord(dlqTopic, dest, p, 1))

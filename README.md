@@ -158,7 +158,7 @@ Measured during v0.7.0 development, on commit f101481 (streaming `ByPartition` w
 
 ## Operating
 
-- **Topics & sizing:** Pre-create source topics, and the DLQ topic as a plain, non-compacted, non-transactional topic: `Run` returns an error at start if the broker says the DLQ topic does not exist, or if a `kgo.ConsumeRegex` pattern would consume it ([guarantee 22](docs/CONTRACT.md)). A DLQ record equals source key+value+headers plus ~4.2 KiB of offsetkeeper headers; the DLQ topic `max.message.bytes` and producer `ProducerBatchMaxBytes` must both fit it. Records above ~1 MB need `kgo.ProducerBatchMaxBytes` in `ClientOpts` for the DLQ write (franz-go default producer batch limit is ~1 MB). If a consumed topic is deleted while running, it is logged as a fetch error and `Run` keeps running.
+- **Topics & sizing:** Pre-create source topics, and the DLQ topic as a plain, non-compacted, non-transactional topic: `Run` returns an error at start if the broker says the DLQ topic does not exist, or if a `kgo.ConsumeRegex` pattern would consume it ([guarantee 22](docs/CONTRACT.md)). A DLQ record equals source key+value+headers plus up to ~4.3 KiB of offsetkeeper headers and the source topic and group names; the DLQ topic `max.message.bytes` and producer `ProducerBatchMaxBytes` must both fit it. Records above ~1 MB need `kgo.ProducerBatchMaxBytes` in `ClientOpts` for the DLQ write (franz-go default producer batch limit is ~1 MB). If a consumed topic is deleted while running, it is logged as a fetch error and `Run` keeps running.
 - **Time budget (batch paths):** Budget serial handlers (per partition, or per key with `ByKey`), retries, backoffs, DLQ writes and commits to finish within the group rebalance timeout if a rebalance begins mid-batch. On shutdown, `Run` waits for in-flight handlers to return before committing (no internal drain timeout); handlers must honour `ctx`. Streaming is bounded by `DrainTimeout` instead.
 - **Replay limits:** Run one `dlq replay` at a time per DLQ. Replay writes to the topic named in the record's `offsetkeeper.source.topic` header, with the tool's own credentials and no check of that name, so whoever can write to the DLQ topic chooses the destination; `-dry-run` prints it and `-allow-topic` restricts it. It routes via the partitioner and strips every reserved `offsetkeeper.` header except the complete earlier sets of a dead letter of a dead letter, so the topic it returns to can replay it on. Subject to broker retention and group offset expiry (which can cause duplicates); `ReplayOne` does not advance the bulk checkpoint. An invisible tail offset waits until cancelled (Ctrl-C).
 
@@ -290,7 +290,7 @@ OFFSETKEEPER_AUTH_KAFKA=1 go test -race -count=1 -run TestAuthKafka -v ./cmd/off
 
 ### How do I add a dead letter queue to a Kafka consumer in Go?
 
-Create the DLQ topic, then set `Config.DLQTopic`. The dead letter keeps the source key, value and headers and adds `offsetkeeper.*` headers naming the source topic, partition, offset, error and attempt count.
+Create the DLQ topic, then set `Config.DLQTopic`. The dead letter keeps the source key, value and headers and adds `offsetkeeper.*` headers naming the source topic, partition, offset, error, attempt count, source timestamp and consumer group.
 
 ### How do I retry failed records with franz-go before sending them to a DLQ?
 

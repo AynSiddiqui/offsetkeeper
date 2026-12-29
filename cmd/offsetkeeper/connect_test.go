@@ -220,7 +220,7 @@ func seedDLQ(t *testing.T, opts []kgo.Opt) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	src := &kgo.Record{Topic: "src", Offset: 5}
-	rec := &kgo.Record{Topic: "dlq", Key: []byte("k"), Value: []byte("payload"), Headers: dlq.Headers(src, 3, errors.New("boom"))}
+	rec := &kgo.Record{Topic: "dlq", Key: []byte("k"), Value: []byte("payload"), Headers: dlq.Headers(src, "g", 3, errors.New("boom"))}
 	if err := cl.ProduceSync(ctx, rec).FirstErr(); err != nil {
 		t.Fatalf("produce: %v", err)
 	}

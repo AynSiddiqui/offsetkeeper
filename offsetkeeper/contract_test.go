@@ -556,7 +556,8 @@ func TestDLQWriteConfirmedBeforeSourceCommit(t *testing.T) {
 	want := map[string]string{
 		"h1": "v1", "h2": "v2",
 		"offsetkeeper.source.topic": e.Topic, "offsetkeeper.source.partition": "0", "offsetkeeper.source.offset": "0",
-		"offsetkeeper.attempts": "3",
+		"offsetkeeper.attempts": "3", "offsetkeeper.group": e.Group,
+		"offsetkeeper.source.timestamp": strconv.FormatInt(testenv.Records(t, e.Brokers, e.Topic)[0].Timestamp.UnixMilli(), 10),
 	}
 	for k, v := range want {
 		if got, ok := harness.Header(d, k); !ok || got != v {
@@ -1084,15 +1085,15 @@ func TestHandlerCannotMoveCommit(t *testing.T) {
 	}
 }
 
-// A handler that rewrites the record's routing fields before failing must not
-// change what the DLQ says about the source.
+// A handler that rewrites the record's routing fields or timestamp before
+// failing must not change what the DLQ says about the source.
 func TestDLQNamesOriginalSource(t *testing.T) {
 	e, ctx := harness.NewEnv(t, 1), harness.Ctx(t)
 	dlqTopic := testenv.Topic(t, e.Brokers, 1)
 	e.Produce(t, "r", 3)
 	cfg := e.Cfg(func(_ context.Context, rec *kgo.Record) error {
 		if rec.Offset == 1 {
-			rec.Topic, rec.Partition, rec.Offset = "elsewhere", 7, 99
+			rec.Topic, rec.Partition, rec.Offset, rec.Timestamp = "elsewhere", 7, 99, time.UnixMilli(1)
 			return harness.ErrBoom
 		}
 		return nil
@@ -1106,6 +1107,7 @@ func TestDLQNamesOriginalSource(t *testing.T) {
 	}
 	want := map[string]string{
 		dlq.HeaderSourceTopic: e.Topic, dlq.HeaderSourcePartition: "0", dlq.HeaderSourceOffset: "1",
+		dlq.HeaderSourceTimestamp: strconv.FormatInt(testenv.Records(t, e.Brokers, e.Topic)[1].Timestamp.UnixMilli(), 10),
 	}
 	for k, v := range want {
 		if got, _ := harness.Header(recs[0], k); got != v {

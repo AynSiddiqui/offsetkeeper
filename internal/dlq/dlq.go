@@ -19,13 +19,19 @@ import (
 )
 
 // Header names added to every dead-lettered record. Values are decimal strings
-// except the source topic and the error text.
+// except the source topic, the error text and the group. Names, order and
+// encoding are frozen (docs/CONTRACT.md, guarantee 7).
 const (
 	HeaderSourceTopic     = "offsetkeeper.source.topic"
 	HeaderSourcePartition = "offsetkeeper.source.partition"
 	HeaderSourceOffset    = "offsetkeeper.source.offset"
 	HeaderError           = "offsetkeeper.error"
 	HeaderAttempts        = "offsetkeeper.attempts"
+	// HeaderSourceTimestamp is the source record's timestamp in Unix ms, -1 when
+	// it has none.
+	HeaderSourceTimestamp = "offsetkeeper.source.timestamp"
+	// HeaderGroup is the consumer group that dead-lettered the record.
+	HeaderGroup = "offsetkeeper.group"
 
 	// maxErrorBytes caps the HeaderError value, marker included. An unbounded
 	// handler error (say, one wrapping an HTTP body) could make the DLQ record
@@ -48,9 +54,10 @@ type Entry struct {
 	Err             string
 }
 
-// Headers returns src's headers plus the offsetkeeper.* headers. The error text
-// is cut to 4 KiB with a "…(truncated)" marker. src is not modified.
-func Headers(src *kgo.Record, attempts int, err error) []kgo.RecordHeader {
+// Headers returns src's headers plus the offsetkeeper.* headers, in their
+// frozen order: a new header only goes after them. The error text is cut to
+// 4 KiB with a "…(truncated)" marker. src is not modified.
+func Headers(src *kgo.Record, group string, attempts int, err error) []kgo.RecordHeader {
 	msg := ""
 	if err != nil {
 		msg = err.Error()
@@ -62,8 +69,12 @@ func Headers(src *kgo.Record, attempts int, err error) []kgo.RecordHeader {
 		}
 		msg = msg[:cut] + truncMarker
 	}
+	ts := int64(-1) // Kafka's "no timestamp"; franz-go gives a v0 message the zero time
+	if !src.Timestamp.IsZero() {
+		ts = src.Timestamp.UnixMilli()
+	}
 	// Fresh slice: appending to src.Headers could write into its backing array.
-	hs := make([]kgo.RecordHeader, 0, len(src.Headers)+5)
+	hs := make([]kgo.RecordHeader, 0, len(src.Headers)+7)
 	hs = append(hs, src.Headers...)
 	return append(hs,
 		kgo.RecordHeader{Key: HeaderSourceTopic, Value: []byte(src.Topic)},
@@ -71,12 +82,16 @@ func Headers(src *kgo.Record, attempts int, err error) []kgo.RecordHeader {
 		kgo.RecordHeader{Key: HeaderSourceOffset, Value: []byte(strconv.FormatInt(src.Offset, 10))},
 		kgo.RecordHeader{Key: HeaderError, Value: []byte(msg)},
 		kgo.RecordHeader{Key: HeaderAttempts, Value: []byte(strconv.Itoa(attempts))},
+		kgo.RecordHeader{Key: HeaderSourceTimestamp, Value: []byte(strconv.FormatInt(ts, 10))},
+		kgo.RecordHeader{Key: HeaderGroup, Value: []byte(group)},
 	)
 }
 
 // decode reads the offsetkeeper.* headers. The last occurrence of a key wins:
 // Headers appends ours after the source's, so a source header that happens to
-// use an offsetkeeper.* name cannot shadow the real value.
+// use an offsetkeeper.* name cannot shadow the real value. That holds only for
+// these five, which every set has: a header older releases did not write must be
+// read from the last offsetkeeper.source.topic on (docs/CONTRACT.md, guarantee 7).
 func decode(r *kgo.Record) Entry {
 	e := Entry{Record: r}
 	for _, h := range r.Headers {
@@ -312,35 +327,40 @@ func replay(ctx context.Context, cl *kgo.Client, e Entry, allow []string) error 
 	return nil
 }
 
-// setKeys are the headers Headers appends, in its order: one dead-letter set.
+// setKeys are the headers every dead-letter set starts with, in their order,
+// whichever release wrote it.
 var setKeys = []string{HeaderSourceTopic, HeaderSourcePartition, HeaderSourceOffset, HeaderError, HeaderAttempts}
 
 // stripReserved returns hs without its last dead-letter set and without any
-// other offsetkeeper.* header. A complete earlier set (the five in a row, as
-// Headers writes them) marks a dead letter of a dead letter and survives, so
-// the record's next replay still finds its route. A header a producer put on
-// the source record under a reserved name is not one, and is stripped.
+// other offsetkeeper.* header. A set is setKeys in a row plus the reserved
+// headers right behind them, up to the next offsetkeeper.source.topic. A
+// complete earlier set marks a dead letter of a dead letter and survives, so
+// the record's next replay still finds its route. A lone reserved header a
+// producer put on the source record is not one, and is stripped.
 func stripReserved(hs []kgo.RecordHeader) []kgo.RecordHeader {
 	var out []kgo.RecordHeader
-	last := -1 // where the last set starts in out; -1 when it is incomplete
+	from, to := -1, -1 // where the last set starts and ends in out; from -1 when it is incomplete
 	for len(hs) > 0 {
 		n := len(setKeys)
 		if len(hs) >= n && slices.EqualFunc(hs[:n], setKeys, func(h kgo.RecordHeader, k string) bool { return h.Key == k }) {
-			last = len(out)
+			for n < len(hs) && strings.HasPrefix(hs[n].Key, headerPrefix) && hs[n].Key != HeaderSourceTopic {
+				n++
+			}
+			from, to = len(out), len(out)+n
 			out = append(out, hs[:n]...)
 			hs = hs[n:]
 			continue
 		}
 		if hs[0].Key == HeaderSourceTopic {
-			last = -1 // decode routes by this one: the sets before it are earlier
+			from = -1 // decode routes by this one: the sets before it are earlier
 		}
 		if !strings.HasPrefix(hs[0].Key, headerPrefix) {
 			out = append(out, hs[0])
 		}
 		hs = hs[1:]
 	}
-	if last >= 0 {
-		out = slices.Delete(out, last, last+len(setKeys))
+	if from >= 0 {
+		out = slices.Delete(out, from, to)
 	}
 	return out
 }

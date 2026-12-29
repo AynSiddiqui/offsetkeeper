@@ -17,7 +17,7 @@ import (
 // DLQ topic holds, routed back to src.
 func deadRecord(dlqTopic, src string, value string) *kgo.Record {
 	r := &kgo.Record{Topic: src, Value: []byte(value)}
-	return &kgo.Record{Topic: dlqTopic, Value: r.Value, Headers: Headers(r, 1, errors.New("boom"))}
+	return &kgo.Record{Topic: dlqTopic, Value: r.Value, Headers: Headers(r, "g", 1, errors.New("boom"))}
 }
 
 // TestReplayAllSkipMissingRoute proves a bulk replay stops at a record with no
@@ -188,9 +188,9 @@ func TestReplayAllAllowTopics(t *testing.T) {
 }
 
 // TestStripReservedLastSet proves stripReserved removes only the last set of
-// the five offsetkeeper.* headers and every other offsetkeeper.* header, and
-// keeps an earlier set of the five: a dead letter of a dead letter carries the
-// route the next replay needs.
+// the offsetkeeper.* headers and every other offsetkeeper.* header, and keeps
+// an earlier complete set (five, plus the reserved extras right behind them):
+// a dead letter of a dead letter carries the route the next replay needs.
 func TestStripReservedLastSet(t *testing.T) {
 	h := func(k, v string) kgo.RecordHeader { return kgo.RecordHeader{Key: k, Value: []byte(v)} }
 	set := func(topic string, off int64, err string) []kgo.RecordHeader {
@@ -199,6 +199,14 @@ func TestStripReservedLastSet(t *testing.T) {
 			h(HeaderSourceOffset, strconv.FormatInt(off, 10)), h(HeaderError, err), h(HeaderAttempts, "1"),
 		}
 	}
+	// The set as the current writer appends it: the five, then the two extras.
+	newSet := func(topic string, off int64, err, ts, group string) []kgo.RecordHeader {
+		return append(set(topic, off, err), h(HeaderSourceTimestamp, ts), h(HeaderGroup, group))
+	}
+	old5 := set("src", 7, "one")
+	new7 := newSet("src", 7, "one", "1700000000123", "g")
+	oldOuter := set("dlq1", 3, "two")
+	newOuter := newSet("dlq1", 3, "two", "1700000000456", "g")
 	cases := []struct {
 		name string
 		in   []kgo.RecordHeader
@@ -231,6 +239,46 @@ func TestStripReservedLastSet(t *testing.T) {
 			in:   []kgo.RecordHeader{h("user", "1")},
 			want: []string{"user=1"},
 		},
+		{
+			name: "an old record of the five alone strips entirely",
+			in:   append([]kgo.RecordHeader{h("user", "1")}, old5...),
+			want: []string{"user=1"},
+		},
+		{
+			name: "a new set strips entirely, extras included",
+			in:   append([]kgo.RecordHeader{h("user", "1")}, new7...),
+			want: []string{"user=1"},
+		},
+		{
+			name: "chained old,old keeps the earlier five",
+			in:   append(append([]kgo.RecordHeader{h("user", "1")}, old5...), oldOuter...),
+			want: []string{"user=1", "offsetkeeper.source.topic=src", "offsetkeeper.source.partition=0", "offsetkeeper.source.offset=7", "offsetkeeper.error=one", "offsetkeeper.attempts=1"},
+		},
+		{
+			name: "chained old,new keeps the earlier five",
+			in:   append(append([]kgo.RecordHeader{h("user", "1")}, old5...), newOuter...),
+			want: []string{"user=1", "offsetkeeper.source.topic=src", "offsetkeeper.source.partition=0", "offsetkeeper.source.offset=7", "offsetkeeper.error=one", "offsetkeeper.attempts=1"},
+		},
+		{
+			name: "chained new,old keeps the earlier seven",
+			in:   append(append([]kgo.RecordHeader{h("user", "1")}, new7...), oldOuter...),
+			want: []string{"user=1", "offsetkeeper.source.topic=src", "offsetkeeper.source.partition=0", "offsetkeeper.source.offset=7", "offsetkeeper.error=one", "offsetkeeper.attempts=1", "offsetkeeper.source.timestamp=1700000000123", "offsetkeeper.group=g"},
+		},
+		{
+			name: "chained new,new keeps the earlier seven",
+			in:   append(append([]kgo.RecordHeader{h("user", "1")}, new7...), newOuter...),
+			want: []string{"user=1", "offsetkeeper.source.topic=src", "offsetkeeper.source.partition=0", "offsetkeeper.source.offset=7", "offsetkeeper.error=one", "offsetkeeper.attempts=1", "offsetkeeper.source.timestamp=1700000000123", "offsetkeeper.group=g"},
+		},
+		{
+			name: "chained, the earlier set keeps a header a later release appended",
+			in:   append(append(new7[:7:7], h("offsetkeeper.later", "z")), newOuter...),
+			want: []string{"offsetkeeper.source.topic=src", "offsetkeeper.source.partition=0", "offsetkeeper.source.offset=7", "offsetkeeper.error=one", "offsetkeeper.attempts=1", "offsetkeeper.source.timestamp=1700000000123", "offsetkeeper.group=g", "offsetkeeper.later=z"},
+		},
+		{
+			name: "a reserved header behind the last set is stripped with it",
+			in:   append(append([]kgo.RecordHeader{h("user", "1")}, new7...), h("offsetkeeper.custom", "y")),
+			want: []string{"user=1"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -261,8 +309,8 @@ func TestReplayChainedDLQStripsOnlyLastSet(t *testing.T) {
 	orig := &kgo.Record{Topic: src, Key: []byte("k"), Value: []byte("v"), Headers: []kgo.RecordHeader{{Key: "user", Value: []byte("1")}}}
 	// What DLQ1 holds: orig dead-lettered once. What DLQ2 holds: that record
 	// dead-lettered again, so it carries both sets.
-	inner := &kgo.Record{Topic: d1, Key: orig.Key, Value: orig.Value, Headers: Headers(orig, 1, errors.New("one"))}
-	outer := &kgo.Record{Topic: d2, Key: inner.Key, Value: inner.Value, Headers: Headers(inner, 2, errors.New("two"))}
+	inner := &kgo.Record{Topic: d1, Key: orig.Key, Value: orig.Value, Headers: Headers(orig, "g", 1, errors.New("one"))}
+	outer := &kgo.Record{Topic: d2, Key: inner.Key, Value: inner.Value, Headers: Headers(inner, "g", 2, errors.New("two"))}
 	testenv.Produce(t, brokers, outer)
 
 	ctx, cancel := testCtx(t)
@@ -298,5 +346,40 @@ func TestReplayChainedDLQStripsOnlyLastSet(t *testing.T) {
 	}
 	if len(srcRecs[0].Headers) != 1 || srcRecs[0].Headers[0].Key != "user" {
 		t.Errorf("src record headers = %v, want only the original user header", srcRecs[0].Headers)
+	}
+}
+
+// TestReplayOldFiveHeaderRecord proves a record written before the two extras
+// (the five headers alone) replays: the five are stripped and the user header
+// is the only survivor. Literal names: such records are on brokers already.
+func TestReplayOldFiveHeaderRecord(t *testing.T) {
+	brokers := testenv.Brokers(t)
+	src, dlqTopic := testenv.Topic(t, brokers, 1), testenv.Topic(t, brokers, 1)
+	cl := newClient(t, brokers)
+	h := func(k, v string) kgo.RecordHeader { return kgo.RecordHeader{Key: k, Value: []byte(v)} }
+	old := &kgo.Record{
+		Topic: dlqTopic, Key: []byte("k"), Value: []byte("v"),
+		Headers: []kgo.RecordHeader{
+			h("user", "1"),
+			h("offsetkeeper.source.topic", src), h("offsetkeeper.source.partition", "0"), h("offsetkeeper.source.offset", "7"),
+			h("offsetkeeper.error", "boom"), h("offsetkeeper.attempts", "1"),
+		},
+	}
+	testenv.Produce(t, brokers, old)
+
+	ctx, cancel := testCtx(t)
+	defer cancel()
+	if n, err := ReplayAllOpts(ctx, cl, dlqTopic, ReplayOpts{}); err != nil || n != 1 {
+		t.Fatalf("ReplayAllOpts = %d, %v; want 1, nil", n, err)
+	}
+	srcRecs := testenv.Records(t, brokers, src)
+	if len(srcRecs) != 1 {
+		t.Fatalf("src has %d record(s), want 1", len(srcRecs))
+	}
+	if len(srcRecs[0].Headers) != 1 || srcRecs[0].Headers[0].Key != "user" || string(srcRecs[0].Headers[0].Value) != "1" {
+		t.Errorf("src record headers = %v, want only the original user header", srcRecs[0].Headers)
+	}
+	if string(srcRecs[0].Value) != "v" || string(srcRecs[0].Key) != "k" {
+		t.Errorf("src record key/value = %q/%q, want k/v", srcRecs[0].Key, srcRecs[0].Value)
 	}
 }

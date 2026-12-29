@@ -215,18 +215,33 @@ cluster, Apache Kafka and Redpanda.
    only). Where the consumer streams, guarantee 18 replaces the time bound and the
    commit rules of this one; the cancel rules and the join and sync exclusion
    stand.
-7. **DLQ record.** Same key, value and headers as the source, plus
-   `offsetkeeper.source.topic`, `offsetkeeper.source.partition`,
-   `offsetkeeper.source.offset`, `offsetkeeper.error` (capped at 4 KiB) and
-   `offsetkeeper.attempts`. Mutating topic or offset in the handler does not
-   alter these headers. The DLQ write is confirmed before the source offset is
+7. **DLQ record.** Same key, value and headers as the source, followed by one
+   set of seven headers in this order: `offsetkeeper.source.topic`,
+   `offsetkeeper.source.partition`, `offsetkeeper.source.offset`,
+   `offsetkeeper.error` (capped at 4 KiB), `offsetkeeper.attempts`,
+   `offsetkeeper.source.timestamp` (the source record's timestamp in Unix ms,
+   `-1` when it has none) and `offsetkeeper.group` (the consumer group).
+   Partition, offset, attempts and timestamp are decimal text; topic, error and
+   group are the text itself. The names, order and encoding of the seven are
+   frozen: new headers only go after them, and readers ignore unknown
+   `offsetkeeper.*` headers. The error's wording is not stable. Records written
+   by older releases have only the first five. A reader takes the set from the
+   **last** `offsetkeeper.source.topic` on, not the last value per key: what
+   comes before it is an earlier set or a header the source's producer wrote,
+   and last value per key would pair an older release's set with that group or
+   timestamp. Mutating topic, partition, offset or timestamp in the handler does
+   not alter these headers. The DLQ write is confirmed before the source offset is
    committed, and a replayed record is processed once more. On replay, records
    are produced to their original source topic with the partition chosen by the
    broker partitioner, and all headers prefixed with `offsetkeeper.` are
    reserved and stripped before replaying, with one exception: in a dead letter
-   of a dead letter, each complete earlier set (the five headers in a row, as
-   the dead-letter write appends them) survives, so the record's next replay
-   still finds its route. Replay is subject to topic retention
+   of a dead letter, each complete earlier set (the five headers in a row plus
+   the reserved headers right behind them, up to the next
+   `offsetkeeper.source.topic`, as the dead-letter write appends them)
+   survives, so the record's next replay
+   still finds its route. A complete set the source's producer wrote itself
+   looks the same and survives too; it never routes this replay, which reads the
+   last set. Replay is subject to topic retention
    (expired records cannot be replayed) and consumer group offset expiry (an
    expired `offsetkeeper-replay.<topic>` group offset may duplicate a retained
    queue). `offsetkeeper dlq replay`
@@ -289,6 +304,7 @@ cluster, Apache Kafka and Redpanda.
    `TestReplayAllSkipMissingRoute`, `TestReplayAllSkipIsNotPaced`,
    `TestReplayAllAllowTopics`, `TestEdgeRecordShapes_ReservedHeaders`,
    `TestReplayChainedDLQStripsOnlyLastSet`, `TestStripReservedLastSet`,
+   `TestReplayOldFiveHeaderRecord`, `TestHeaders`,
    `TestSkipMissingRouteFlag`, `TestAllowTopicFlag`.
    `ReplayOne` is independent of `ReplayAll`'s tracking (group
    `offsetkeeper-replay.<topic>`): it does not move that group's offset, so a

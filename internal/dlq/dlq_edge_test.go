@@ -53,7 +53,7 @@ func TestEdgeDLQFourPartitions(t *testing.T) {
 				Partition: p,
 				Key:       []byte(k),
 				Value:     []byte(v),
-				Headers:   Headers(src, i+1, fmt.Errorf("failure %d-%d", p, i)),
+				Headers:   Headers(src, "g", i+1, fmt.Errorf("failure %d-%d", p, i)),
 			})
 		}
 	}
@@ -236,7 +236,7 @@ func TestEdgeReplayOneInvalidOffsets(t *testing.T) {
 			Partition: 0,
 			Key:       fmt.Appendf(nil, "k-%d", i),
 			Value:     fmt.Appendf(nil, "v-%d", i),
-			Headers:   Headers(src, 1, errors.New("err")),
+			Headers:   Headers(src, "g", 1, errors.New("err")),
 		})
 	}
 
@@ -296,7 +296,7 @@ func TestEdgeDLQRecordsWithoutHeadersAndMalformed(t *testing.T) {
 		Partition: 0,
 		Key:       []byte("k0"),
 		Value:     []byte("v0"),
-		Headers:   Headers(src0, 1, errors.New("first-err")),
+		Headers:   Headers(src0, "g", 1, errors.New("first-err")),
 	}
 
 	// 2. Record 1: DLQ record WITHOUT offsetkeeper headers (hand-produced)
@@ -332,7 +332,7 @@ func TestEdgeDLQRecordsWithoutHeadersAndMalformed(t *testing.T) {
 		Partition: 0,
 		Key:       []byte("k3"),
 		Value:     []byte("v3"),
-		Headers:   Headers(src3, 2, errors.New("third-err")),
+		Headers:   Headers(src3, "g", 2, errors.New("third-err")),
 	}
 
 	testenv.Produce(t, brokers, r0, r1, r2, r3)
@@ -414,7 +414,7 @@ func TestEdgeReplaySourceTopicDeleted(t *testing.T) {
 		Topic:   dlqTopic,
 		Key:     []byte("k0"),
 		Value:   []byte("v0"),
-		Headers: Headers(srcRecord, 1, errors.New("err0")),
+		Headers: Headers(srcRecord, "g", 1, errors.New("err0")),
 	})
 
 	// The replay's produce goes to srcTopic's partition leader, so capture that
@@ -536,7 +536,7 @@ func TestEdgeReplayAllContextCancelResumed(t *testing.T) {
 			Partition: 0,
 			Key:       fmt.Appendf(nil, "key-%d", i),
 			Value:     fmt.Appendf(nil, "val-%d", i),
-			Headers:   Headers(src, 1, fmt.Errorf("err-%d", i)),
+			Headers:   Headers(src, "g", 1, fmt.Errorf("err-%d", i)),
 		})
 	}
 	testenv.Produce(t, brokers, dlqRecs...)
@@ -662,7 +662,7 @@ func TestEdgeDLQTerminalTransactionMarker(t *testing.T) {
 		Partition: 0,
 		Key:       []byte("visible-key"),
 		Value:     []byte("visible-val"),
-		Headers:   Headers(src, 1, errors.New("visible-err")),
+		Headers:   Headers(src, "g", 1, errors.New("visible-err")),
 	}).FirstErr(); err != nil {
 		t.Fatalf("ProduceSync in transaction failed: %v", err)
 	}
@@ -757,7 +757,7 @@ func TestEdgeReplayRetentionPastCheckpoint(t *testing.T) {
 			Partition: 0,
 			Key:       fmt.Appendf(nil, "key-%d", i),
 			Value:     fmt.Appendf(nil, "val-%d", i),
-			Headers:   Headers(src, 1, fmt.Errorf("err-%d", i)),
+			Headers:   Headers(src, "g", 1, fmt.Errorf("err-%d", i)),
 		})
 	}
 
@@ -840,7 +840,7 @@ func TestReplayAllRefusesImpossibleCheckpoint(t *testing.T) {
 					Topic: dlqTopic, Partition: 0,
 					Key:     []byte(fmt.Sprintf("k%d", i)),
 					Value:   []byte(fmt.Sprintf("v%d", i)),
-					Headers: Headers(&kgo.Record{Topic: src, Partition: 0, Offset: int64(i)}, 1, errors.New("kaboom")),
+					Headers: Headers(&kgo.Record{Topic: src, Partition: 0, Offset: int64(i)}, "g", 1, errors.New("kaboom")),
 				})
 			}
 			makeImpossible(t, cl, dlqTopic)
@@ -873,7 +873,7 @@ func TestReplayAllRefusesImpossibleCheckpoint(t *testing.T) {
 		t.Helper()
 		testenv.Produce(t, brokers, &kgo.Record{
 			Topic: dlqTopic, Partition: 1,
-			Headers: Headers(&kgo.Record{Topic: "src", Partition: 0, Offset: 9}, 1, errors.New("kaboom")),
+			Headers: Headers(&kgo.Record{Topic: "src", Partition: 0, Offset: 9}, "g", 1, errors.New("kaboom")),
 		})
 		commitTo(t, cl, "offsetkeeper-replay."+dlqTopic, dlqTopic, 1, 5) // end is 1
 	}
@@ -890,7 +890,7 @@ func TestReplayAllRefusesImpossibleCheckpoint(t *testing.T) {
 		for p := range 2 {
 			testenv.Produce(t, brokers, &kgo.Record{
 				Topic: dlqTopic, Partition: int32(p),
-				Headers: Headers(&kgo.Record{Topic: src, Partition: 0, Offset: 0}, 1, errors.New("kaboom")),
+				Headers: Headers(&kgo.Record{Topic: src, Partition: 0, Offset: 0}, "g", 1, errors.New("kaboom")),
 			})
 			commitTo(t, cl, "offsetkeeper-replay."+dlqTopic, dlqTopic, int32(p), 1) // each at its end
 		}
@@ -942,7 +942,7 @@ func FuzzHeadersDecodeRoundTrip(f *testing.F) {
 			inputErr = errors.New(errMsg)
 		}
 
-		hs := Headers(src, attempts, inputErr)
+		hs := Headers(src, "g", attempts, inputErr)
 		e := decode(&kgo.Record{Headers: hs})
 
 		if e.SourceTopic != topic {

@@ -106,7 +106,7 @@ loop:
 			Value: src.Value,
 			// Headers reads the handler error's Error(): caller code, kept on
 			// this goroutine.
-			Headers: dlq.Headers(src, attempts, herr),
+			Headers: dlq.Headers(src, w.cfg.Group, attempts, herr),
 		}
 		if timer == nil {
 			err = w.cl.ProduceSync(pctx, rec).FirstErr()
@@ -228,7 +228,7 @@ func (w *worker) deadLetterHold(ctx context.Context, it *item, attempts int, her
 	// and one produce is out at a time. A caller's kgo produce hook may
 	// therefore run shortly after Run returns.
 	produce := func() {
-		rec := &kgo.Record{Topic: w.dlqTopic(), Key: src.Key, Value: src.Value, Headers: dlq.Headers(src, attempts, herr)}
+		rec := &kgo.Record{Topic: w.dlqTopic(), Key: src.Key, Value: src.Value, Headers: dlq.Headers(src, w.cfg.Group, attempts, herr)}
 		go func() {
 			// Stands in for the answer a kgo hook of the caller's that ends in
 			// runtime.Goexit never sends.
