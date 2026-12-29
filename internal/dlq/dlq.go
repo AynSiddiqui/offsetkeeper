@@ -294,28 +294,63 @@ func List(ctx context.Context, cl *kgo.Client, topic string, fn func(Entry) erro
 }
 
 // replay re-produces e's record to its source topic with the original key,
-// value and headers, and returns only once the broker acked it.
-func replay(ctx context.Context, cl *kgo.Client, e Entry) error {
+// value and headers, and returns only once the broker acked it. allow, when
+// non-empty, restricts the destination: a record whose route names a topic
+// outside it stops the replay before it is published.
+func replay(ctx context.Context, cl *kgo.Client, e Entry, allow []string) error {
 	r := e.Record
 	if e.SourceTopic == "" {
 		return fmt.Errorf("dlq: %s/%d offset %d has no %s header, cannot tell where to replay it", r.Topic, r.Partition, r.Offset, HeaderSourceTopic)
 	}
-	out := &kgo.Record{Topic: e.SourceTopic, Key: r.Key, Value: r.Value}
-	for _, h := range r.Headers {
-		if !strings.HasPrefix(h.Key, headerPrefix) {
-			out.Headers = append(out.Headers, h)
-		}
+	if len(allow) > 0 && !slices.Contains(allow, e.SourceTopic) {
+		return fmt.Errorf("dlq: %s/%d offset %d names destination %q, which the allow-list does not permit", r.Topic, r.Partition, r.Offset, e.SourceTopic)
 	}
+	out := &kgo.Record{Topic: e.SourceTopic, Key: r.Key, Value: r.Value, Headers: stripReserved(r.Headers)}
 	if err := cl.ProduceSync(ctx, out).FirstErr(); err != nil {
 		return fmt.Errorf("dlq: replay %s/%d offset %d to %s: %w", r.Topic, r.Partition, r.Offset, e.SourceTopic, err)
 	}
 	return nil
 }
 
-// ReplayOne re-produces one DLQ record to its source topic. It is independent of
+// setKeys are the headers Headers appends, in its order: one dead-letter set.
+var setKeys = []string{HeaderSourceTopic, HeaderSourcePartition, HeaderSourceOffset, HeaderError, HeaderAttempts}
+
+// stripReserved returns hs without its last dead-letter set and without any
+// other offsetkeeper.* header. A complete earlier set (the five in a row, as
+// Headers writes them) marks a dead letter of a dead letter and survives, so
+// the record's next replay still finds its route. A header a producer put on
+// the source record under a reserved name is not one, and is stripped.
+func stripReserved(hs []kgo.RecordHeader) []kgo.RecordHeader {
+	var out []kgo.RecordHeader
+	last := -1 // where the last set starts in out; -1 when it is incomplete
+	for len(hs) > 0 {
+		n := len(setKeys)
+		if len(hs) >= n && slices.EqualFunc(hs[:n], setKeys, func(h kgo.RecordHeader, k string) bool { return h.Key == k }) {
+			last = len(out)
+			out = append(out, hs[:n]...)
+			hs = hs[n:]
+			continue
+		}
+		if hs[0].Key == HeaderSourceTopic {
+			last = -1 // decode routes by this one: the sets before it are earlier
+		}
+		if !strings.HasPrefix(hs[0].Key, headerPrefix) {
+			out = append(out, hs[0])
+		}
+		hs = hs[1:]
+	}
+	if last >= 0 {
+		out = slices.Delete(out, last, last+len(setKeys))
+	}
+	return out
+}
+
+// ReplayOne re-produces one DLQ record to its source topic. allow, when
+// non-empty, restricts the destination: a record whose route names a topic
+// outside it is refused before it is published. It is independent of
 // ReplayAll's tracking: it neither reads nor moves the replay group's offset, so
 // a later ReplayAll replays that record again.
-func ReplayOne(ctx context.Context, cl *kgo.Client, topic string, partition int32, offset int64) error {
+func ReplayOne(ctx context.Context, cl *kgo.Client, topic string, partition int32, offset int64, allow ...string) error {
 	start, end, err := bounds(ctx, cl, topic)
 	if err != nil {
 		return err
@@ -326,7 +361,7 @@ func ReplayOne(ctx context.Context, cl *kgo.Client, topic string, partition int3
 	found := false
 	err = read(ctx, cl, topic, map[int32]int64{partition: offset}, map[int32]int64{partition: offset + 1}, nil, func(r *kgo.Record) error {
 		found = true
-		return replay(ctx, cl, decode(r))
+		return replay(ctx, cl, decode(r), allow)
 	})
 	if err == nil && !found {
 		err = fmt.Errorf("dlq: %s/%d offset %d no longer exists", topic, partition, offset)
@@ -410,6 +445,18 @@ type ReplayOpts struct {
 	// reached the end of the range: everything left above the read was
 	// deleted mid-run.
 	WarnLost func(partition int32, next, start int64)
+	// AllowTopics, when non-empty, restricts the replay destinations: a
+	// record whose route names a topic outside the list stops the replay
+	// with an error before that record is published, on every path. Nil
+	// allows every topic a route names.
+	AllowTopics []string
+	// SkipMissingRoute, when set, is called for every record whose route
+	// cannot be resolved — it has no offsetkeeper.source.topic header —
+	// instead of stopping the replay: the record is not published, its
+	// checkpoint moves past it, and the run goes on. Skipped records do not
+	// count towards Limit and Rate does not pace them. A record the
+	// allow-list refuses is not skipped.
+	SkipMissingRoute func(entry Entry)
 }
 
 // warnRetentionLost calls fn once per partition, in partition order, whose
@@ -472,7 +519,9 @@ func ReplayAll(ctx context.Context, cl *kgo.Client, topic string) (int, error) {
 
 // ReplayAllOpts is ReplayAll bounded by opts: it stops after Limit records
 // when Limit is above 0, and spaces the record publishes to at most Rate
-// per second when Rate is above 0. Stopping at the limit is not an error: the checkpoint of
+// per second when Rate is above 0. AllowTopics restricts the destinations and
+// SkipMissingRoute decides what a record with no offsetkeeper.source.topic
+// header does. Stopping at the limit is not an error: the checkpoint of
 // every replayed record has moved, so the next call resumes at the following
 // record. It refuses the run before publishing or committing anything on any
 // partition when [checkReplayRanges] finds a past-end or inconsistent range —
@@ -500,25 +549,32 @@ func ReplayAllOpts(ctx context.Context, cl *kgo.Client, topic string, opts Repla
 	var last time.Time // when the previous publish started; the zero value paces nothing
 	n := 0
 	err = read(ctx, cl, topic, rr.from, rr.end, opts.WarnLost, func(r *kgo.Record) error {
-		// Pace from just before the previous publish, so the produce and
-		// commit round trips do not stretch the interval. The first record
-		// publishes at once and nothing waits after the last.
-		if interval > 0 && n > 0 {
-			if wait := time.Until(last.Add(interval)); wait > 0 {
-				timer := time.NewTimer(wait)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return ctx.Err()
-				case <-timer.C:
+		e := decode(r)
+		if e.SourceTopic == "" && opts.SkipMissingRoute != nil {
+			// Nothing to publish, so nothing to pace; the checkpoint below
+			// still moves past the record.
+			opts.SkipMissingRoute(e)
+		} else {
+			// Pace from just before the previous publish, so the produce and
+			// commit round trips do not stretch the interval. The first record
+			// publishes at once and nothing waits after the last.
+			if interval > 0 && n > 0 {
+				if wait := time.Until(last.Add(interval)); wait > 0 {
+					timer := time.NewTimer(wait)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return ctx.Err()
+					case <-timer.C:
+					}
 				}
 			}
+			last = time.Now()
+			if err := replay(ctx, cl, e, opts.AllowTopics); err != nil {
+				return err
+			}
+			n++
 		}
-		last = time.Now()
-		if err := replay(ctx, cl, decode(r)); err != nil {
-			return err
-		}
-		n++
 		// Per record, not per batch: a crash replays at most the one record
 		// that was acked but not yet committed.
 		if err := commitCheckpoint(ctx, cl, adm, group, topic, r.Partition, r.Offset+1); err != nil {

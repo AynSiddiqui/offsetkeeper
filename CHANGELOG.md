@@ -4,6 +4,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ## [Unreleased]
 
+### Added
+
+- **`dlq replay -allow-topic topic`.** A repeatable, comma-separated allow-list of the destinations a live replay may publish to: a record whose route names a topic outside the list stops the replay with an error before that record is published — even with `-skip-missing-route` — on the bulk and the single-record path. It refuses `-dry-run`, and an empty name or a swallowed spelling exits 2 before connecting. Without it the behaviour is unchanged: a replay writes to whatever topic the record names.
+
+- **`dlq replay -skip-missing-route`.** A bulk replay passes a record with no `offsetkeeper.source.topic` header instead of stopping at the first: it prints a stderr line naming the record, moves the checkpoint past it and goes on, and the run exits 1 when it skipped any. Skipped records do not count towards `-limit` and `-rate` does not pace them. Bulk only: it refuses `-partition`/`-offset` and `-dry-run`. Without it the behaviour is unchanged: the replay stops at the first such record and the checkpoint stays before it.
+
+### Fixed
+
+- **Replaying a dead letter of a dead letter keeps its route.** A replay still strips the reserved `offsetkeeper.` headers, but a complete earlier set of the five now survives, so replaying DLQ2 into DLQ1 no longer strips the headers DLQ1's own replay needs. Proof: `TestReplayChainedDLQStripsOnlyLastSet`, `TestStripReservedLastSet`.
+
+### Security
+
+- **`dlq replay` destinations can now be restricted.** Whoever can write to the DLQ topic could choose where a replay's credentials write, by forging `offsetkeeper.source.topic`; `-allow-topic` restricts the destinations to the topics you name. Restricting write access to the DLQ topic as you do for its source topics is still the defence that needs no flag.
+
 ## [v0.7.0] - 2026-12-29
 
 **Upgrade note.** No existing exported identifier changed. `Config` gained the fields `HoldDLQ`, `PartitionWindowBytes` and `Progress`, and `RetryEvent` gained `Unavailable`: a literal of either without field names no longer compiles, so name the fields. A configuration that `Run` still accepts at start keeps its path: `ByPartition` streams only when you set `Config.PartitionWindow`, which v0.6.0 rejected there. These things change for a `Run` you do not reconfigure:
