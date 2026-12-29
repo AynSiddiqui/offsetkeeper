@@ -700,8 +700,9 @@ is guarantee 21.
     one the client retried inside a commit that then succeeded, may reach the
     broker after a newer commit of the same member and generation; the committed
     offset then moves **back**. Records are then handled again, possibly more
-    than `PartitionWindow` of them; none is skipped, and a former owner still
-    cannot rewind a new one.
+    than `PartitionWindow` of them, and a former owner still cannot rewind a new
+    one. None is skipped while the log still holds the offset moved back to; if
+    retention has passed it, a reset that can skip resumes later (Not promised).
     A fetched topic id that differs from a partition's stops that partition until
     it is assigned again. `UNKNOWN_TOPIC_ID` alone may be transient and stops
     nothing. If fresh metadata shows a different id for a consumed topic, it was
@@ -963,6 +964,14 @@ is guarantee 21.
 ## Not promised
 
 - **Exactly-once side effects.** Make handlers idempotent.
+- **A received record behind a gap the log start reaches.** A commit is one past
+  the last settled record. Offsets that are never delivered (aborted records,
+  transaction markers, compacted records) can lie between it and the next record
+  received. If that record is unsettled and retention or `DeleteRecords` moves
+  the log start past the committed offset, a reset that can skip resumes later
+  and skips the record, with no error. The same follows a late commit that moves
+  the offset back (guarantee 17). The pin and the mid-run gap commit
+  (guarantee 1) narrow this case; they do not close it.
 - **Order across partitions.**
 - **Skipping records settled beyond an unsettled one after a crash.** The commit
   is the contiguous prefix, so a restart handles those records again.
