@@ -1,5 +1,5 @@
-github.com/AynSiddiqui/offsetkeeper v0.5.0 h1:2VHhYATjrijI7LMXTFY3zoipq0IxHw5OEuMkHWAkOqk=
-github.com/AynSiddiqui/offsetkeeper v0.5.0/go.mod h1:n/xaTcCjEDBAkkO0IYxd6zYFnxpkZ/Jd+ACFQcbRd+I=
+github.com/AynSiddiqui/offsetkeeper v0.7.0 h1:SbrXXilSjFvwLoovJ/KHFF3i3GWaMXrbxcXB/Ardxxs=
+github.com/AynSiddiqui/offsetkeeper v0.7.0/go.mod h1:qkVUxZZkpoDys4chEau+9pXBFcx7Vw0XTl6Wap1cXQI=
 github.com/klauspost/compress v1.20.5 h1:rJj5VjH4xQxbnLphg6eqUcDxRFCw1jpMdDY9qXlrwSs=
 github.com/klauspost/compress v1.20.5/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/pierrec/lz4/v4 v4.1.34 h1:5cPY8+z/ffHDpF6Pvv5FffjtZOJJQEiG75267Ol3QtU=
