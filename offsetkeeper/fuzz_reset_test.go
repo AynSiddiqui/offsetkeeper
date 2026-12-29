@@ -10,8 +10,10 @@
 // of the AtEnd reset; then every record must be settled, polled before or not.
 //
 // It is skipped unless OFFSETKEEPER_RANDOM_N is set, so ordinary test runs
-// never see it. To run one schedule, and to replay a failure (the test prints
-// its seed):
+// never see it. A failure prints its seed, its first violation and the whole
+// trace. The seed fixes the random numbers, but not the timing of the goroutines
+// and the broker, which changes what the numbers are used for: a replay can get
+// another workload and pass, so the trace is the evidence. To run one seed:
 //
 //	OFFSETKEEPER_RANDOM_N=1 OFFSETKEEPER_RANDOM_FROM=<seed> go test -race -run 'TestRandomReset$' ./offsetkeeper/
 //
@@ -27,6 +29,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -90,6 +93,48 @@ func (l *sfLink) set(down bool) {
 	}
 }
 
+// sfTrace is what one schedule did, and the first thing that went wrong: a later
+// line can be the harmless end of the run. mu also guards the test's own books;
+// the methods ending in L want it held.
+type sfTrace struct {
+	mu    sync.Mutex
+	t0    time.Time
+	lines []string
+	first string
+}
+
+// newTrace prints its trace once t, and with it every Run, has ended in failure.
+func newTrace(t *testing.T, seed int64) *sfTrace {
+	l := &sfTrace{t0: time.Now()}
+	t.Cleanup(func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.first != "" || t.Failed() {
+			t.Errorf("seed %d: first violation: %s\n%s", seed, l.first, strings.Join(l.lines, "\n"))
+		}
+	})
+	return l
+}
+
+func (l *sfTrace) noteL(f string, a ...any) {
+	l.lines = append(l.lines, fmt.Sprintf("%5dms ", time.Since(l.t0).Milliseconds())+fmt.Sprintf(f, a...))
+}
+
+func (l *sfTrace) note(f string, a ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.noteL(f, a...)
+}
+
+// badL notes a violation and counts it in n.
+func (l *sfTrace) badL(n *atomic.Int64, f string, a ...any) {
+	n.Add(1)
+	l.noteL(f, a...)
+	if l.first == "" {
+		l.first = l.lines[len(l.lines)-1]
+	}
+}
+
 // sfCuts: OFFSETKEEPER_RANDOM_CUTS=1 cuts members' networks, under the default
 // start and reset policy; then every record must be settled, polled before or not.
 var sfCuts = os.Getenv("OFFSETKEEPER_RANDOM_CUTS") == "1"
@@ -126,20 +171,14 @@ func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
 	brokers := c.ListenAddrs()
 	topic := testenv.Topic(t, brokers, parts)
 	group := testenv.Group(t)
+	log := newTrace(t, seed)
+	mu, note, noteL := &log.mu, log.note, log.noteL
 	var (
-		mu      sync.Mutex
-		trace   []string
 		data    = map[int32][]int64{}
 		polled  = map[sfKey]bool{}
 		settled = map[sfKey]bool{}
-		bad     bool
-		t0      = time.Now()
 		final   atomic.Bool
 	)
-	noteL := func(f string, a ...any) {
-		trace = append(trace, fmt.Sprintf("%5dms ", time.Since(t0).Milliseconds())+fmt.Sprintf(f, a...))
-	}
-	note := func(f string, a ...any) { mu.Lock(); noteL(f, a...); mu.Unlock() }
 	c.ControlKey(int16(kmsg.OffsetCommit), func(r kmsg.Request) (kmsg.Response, error, bool) {
 		c.KeepControl()
 		req := r.(*kmsg.OffsetCommitRequest)
@@ -151,9 +190,7 @@ func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
 				noteL("commit p%d -> %d (gen %d)", p.Partition, p.Offset, req.Generation)
 				for k := range polled {
 					if k.p == p.Partition && k.o < p.Offset && !settled[k] {
-						bad = true
-						sfTotal.passed.Add(1)
-						noteL("PASSED p%d: commit %d over the unsettled %d", p.Partition, p.Offset, k.o)
+						log.badL(&sfTotal.passed, "PASSED p%d: commit %d over the unsettled %d", p.Partition, p.Offset, k.o)
 					}
 				}
 			}
@@ -436,9 +473,9 @@ func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
 			break
 		}
 		if time.Now().After(deadline) {
-			bad = true
-			sfTotal.stuck.Add(1)
-			note("STUCK: %d partitions handled nothing in the final phase", left)
+			mu.Lock()
+			log.badL(&sfTotal.stuck, "STUCK: %d partitions handled nothing in the final phase", left)
+			mu.Unlock()
 			break
 		}
 		for p := range int32(parts) {
@@ -486,12 +523,7 @@ func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
 			}
 		}
 	}
-	if len(lost) > 0 {
-		bad = true
-		sfTotal.lost.Add(int64(len(lost)))
-		noteL("LOST: polled, never settled: %v", lost)
-	}
-	if bad {
-		t.Errorf("seed %d: %s", seed, trace[len(trace)-1])
+	for _, k := range lost {
+		log.badL(&sfTotal.lost, "LOST: p%d/%d, polled %v, never settled", k.p, k.o, polled[k])
 	}
 }

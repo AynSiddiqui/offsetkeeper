@@ -814,9 +814,6 @@ func TestEdgeReplayRetentionPastCheckpoint(t *testing.T) {
 	}
 }
 
-// FuzzHeadersDecodeRoundTrip fuzzes Headers and decode to verify round-trip integrity:
-// Headers then decode returns the same source fields for arbitrary inputs.
-// Exact retained prefix plus marker is verified for errors exceeding maxErrorBytes.
 // TestReplayAllRefusesImpossibleCheckpoint proves the bulk replay refuses a
 // checkpoint past the log end before publishing or committing anything: a
 // healthy partition listed first gets zero writes while the impossible
@@ -908,6 +905,9 @@ func TestReplayAllRefusesImpossibleCheckpoint(t *testing.T) {
 }
 
 // Doc ref: internal/dlq/dlq.go Headers and decode; docs/CONTRACT.md §7.
+// FuzzHeadersDecodeRoundTrip fuzzes Headers and decode to verify round-trip integrity:
+// Headers then decode returns the same source fields for arbitrary inputs.
+// Exact retained prefix plus marker is verified for errors exceeding maxErrorBytes.
 func FuzzHeadersDecodeRoundTrip(f *testing.F) {
 	seeds := []struct {
 		topic     string

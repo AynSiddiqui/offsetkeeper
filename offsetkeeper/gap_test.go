@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -160,47 +161,58 @@ func gapRedelivers(t *testing.T, shape string, atEnd bool, set func(*Config)) {
 // TestGapLeaderEpoch: the leader changes inside the gap, so the last settled
 // record's epoch ends below the offset committed past the gap. The commit carries
 // the next record's epoch: with the older one the restart would report data loss
-// and stop, and with none a truncated log would go unnoticed.
+// and stop, and with none a truncated log would go unnoticed. OffsetCommit has
+// the field from v6 on: a Run capped below it commits none.
 func TestGapLeaderEpoch(t *testing.T) {
 	for _, m := range staleModes {
-		t.Run(m.name, func(t *testing.T) {
-			t.Parallel()
-			c, brokers, topic := faults(t, 1)
-			var sent wireCommit
-			sent.install(c)
-			testenv.Produce(t, brokers, records(topic, 1)...) // 0
-			if err := c.MoveTopicPartition(topic, 0, 0); err != nil {
-				t.Fatal(err)
-			}
-			abortOne(t, brokers, topic)                       // 1, marker 2
-			testenv.Produce(t, brokers, records(topic, 1)...) // 3
-			cfg := streamConfig(brokers, topic, testenv.Group(t), kgo.FetchIsolationLevel(kgo.ReadCommitted()),
-				kgo.ConsumeStartOffset(kgo.NewOffset().AtStart()), kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
-			m.set(&cfg)
-			cfg.MaxAttempts = 1
-			var epoch atomic.Int64
-			cfg.Handler = func(_ context.Context, r *kgo.Record) error {
-				if r.Offset == 0 {
-					return nil
-				}
-				epoch.Store(int64(r.LeaderEpoch))
-				return errDown
-			}
-			wait, _ := ending(t, cfg)
-			if err := wait(); !errors.Is(err, errDown) {
-				t.Fatalf("Run one = %v, want the handler error of 3", err)
-			}
-			if o, e := sent.offset.Load(), sent.epoch.Load(); o != 3 || e != epoch.Load() {
-				t.Errorf("committed offset %d epoch %d, want 3 and its own epoch %d", o, e, epoch.Load())
-			}
-			last := newSkipHandler(-1)
-			cfg.Handler = last.handle
-			stop := run(t, cfg)
-			eventually(t, "the restart to handle 3", func() bool { return last.saw(3) })
-			if err := stop(); err != nil {
-				t.Errorf("the restart = %v, want nil: nothing was lost", err)
-			}
-		})
+		for _, v := range []int16{5, 6, math.MaxInt16} {
+			t.Run(fmt.Sprintf("%s/v%d", m.name, v), func(t *testing.T) {
+				t.Parallel()
+				gapLeaderEpoch(t, v, m.set)
+			})
+		}
+	}
+}
+
+func gapLeaderEpoch(t *testing.T, version int16, set func(*Config)) {
+	c, brokers, topic := faults(t, 1)
+	var sent wireCommit
+	sent.install(c)
+	testenv.Produce(t, brokers, records(topic, 1)...) // 0
+	if err := c.MoveTopicPartition(topic, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	abortOne(t, brokers, topic)                       // 1, marker 2
+	testenv.Produce(t, brokers, records(topic, 1)...) // 3
+	cfg := streamConfig(brokers, topic, testenv.Group(t), kgo.FetchIsolationLevel(kgo.ReadCommitted()),
+		kgo.ConsumeStartOffset(kgo.NewOffset().AtStart()), kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()), kgo.MaxVersions(capped(version)))
+	set(&cfg)
+	cfg.MaxAttempts = 1
+	var epoch atomic.Int64
+	cfg.Handler = func(_ context.Context, r *kgo.Record) error {
+		if r.Offset == 0 {
+			return nil
+		}
+		epoch.Store(int64(r.LeaderEpoch))
+		return errDown
+	}
+	wait, _ := ending(t, cfg)
+	if err := wait(); !errors.Is(err, errDown) {
+		t.Fatalf("Run one = %v, want the handler error of 3", err)
+	}
+	want := epoch.Load()
+	if version < 6 {
+		want = -1
+	}
+	if o, e := sent.offset.Load(), sent.epoch.Load(); o != 3 || e != want || epoch.Load() < 1 {
+		t.Errorf("committed offset %d epoch %d, want 3 and epoch %d; its record has %d", o, e, want, epoch.Load())
+	}
+	last := newSkipHandler(-1)
+	cfg.Handler = last.handle
+	stop := run(t, cfg)
+	eventually(t, "the restart to handle 3", func() bool { return last.saw(3) })
+	if err := stop(); err != nil {
+		t.Errorf("the restart = %v, want nil: nothing was lost", err)
 	}
 }
 
@@ -218,15 +230,21 @@ func TestGapHeldAtStop(t *testing.T) {
 				kgo.ConsumeStartOffset(kgo.NewOffset().AtStart()), kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
 			m.set(&cfg)
 			cfg.PartitionWindow, cfg.Progress = 1, new(Progress)
+			entered := make(chan struct{}, 1)
 			cfg.Handler = func(ctx context.Context, _ *kgo.Record) error {
+				entered <- struct{}{}
 				<-ctx.Done() // settles while the shutdown drains
 				return nil
 			}
 			stop := run(t, cfg)
+			select {
+			case <-entered: // a cancel could beat the start of 0
+			case <-time.After(10 * time.Second):
+				t.Fatal("the handler of 0 never ran")
+			}
 			eventually(t, "3 to be held", func() bool {
 				s := cfg.Progress.Snapshot()
-				// 0 must be in its handler too: a cancel could beat its start.
-				return len(s) == 1 && s[0].OverflowRecords == 1 && s[0].State == ProgressHandling
+				return len(s) == 1 && s[0].OverflowRecords == 1
 			})
 			if err := stop(); err != nil {
 				t.Fatalf("Run = %v", err)
@@ -326,59 +344,141 @@ func oneKey(topic string, n int) []*kgo.Record {
 }
 
 // TestGapLaneOutlivesPop: a lane still inside OnSettled when its record's commit
-// pops must not start a record that arrives after a gap before its pin, or the
-// partition can be left with a pin nothing clears.
+// pops must not start a record that arrives after a gap before the broker
+// confirms its pin, or the partition can be left with a pin nothing clears. The
+// broker's answer to the pin is parked until the lane has stopped for it.
 func TestGapLaneOutlivesPop(t *testing.T) {
 	for _, m := range staleModes[:2] {
 		t.Run(m.name, func(t *testing.T) {
 			t.Parallel()
 			c, brokers, topic := faults(t, 1)
-			var sent wireCommit
-			sent.install(c)
+			parked, answer := make(chan struct{}, 1), make(chan struct{})
+			confirm := sync.OnceFunc(func() { close(answer) })
+			c.ControlKey(int16(kmsg.OffsetCommit), func(r kmsg.Request) (kmsg.Response, error, bool) {
+				c.KeepControl()
+				if r.(*kmsg.OffsetCommitRequest).Topics[0].Partitions[0].Offset == 3 {
+					select {
+					case parked <- struct{}{}:
+						c.SleepControl(func() { <-answer })
+					default:
+					}
+				}
+				return nil, nil, false
+			})
 			testenv.Produce(t, brokers, oneKey(topic, 1)...) // 0
 			cfg := streamConfig(brokers, topic, testenv.Group(t), kgo.FetchIsolationLevel(kgo.ReadCommitted()),
 				kgo.ConsumeStartOffset(kgo.NewOffset().AtStart()), kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
 			m.set(&cfg)
 			cfg.Progress = new(Progress)
 			hold := make(chan struct{})
-			var once sync.Once
+			settled := sync.OnceFunc(func() { close(hold) })
 			cfg.Hooks.OnSettled = func(e SettleEvent) {
 				if e.Offset == 0 {
 					<-hold
 				}
 			}
-			t.Cleanup(func() { once.Do(func() { close(hold) }) })
-			var at3 atomic.Int64
 			h := newSkipHandler(-1)
-			cfg.Handler = func(ctx context.Context, r *kgo.Record) error {
-				if r.Offset == 3 {
-					at3.Store(sent.offset.Load())
-				}
-				return h.handle(ctx, r)
-			}
+			cfg.Handler = h.handle
 			stop := run(t, cfg)
+			t.Cleanup(func() { settled(); confirm() }) // runs before run's own cleanup, which waits for Run
 			eventually(t, "0 committed and popped", func() bool {
 				s := cfg.Progress.Snapshot()
 				return len(s) == 1 && s[0].ConfirmedNextOffset == 1 && s[0].WindowRecords == 0
 			})
+			cfg.Progress.mu.Lock()
+			w := cfg.Progress.w
+			cfg.Progress.mu.Unlock()
+			// lane is whether the partition's one lane runs, and its queued records.
+			lane := func() (running bool, queued int) {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				for _, l := range w.parts[topicPart{topic, 0}].lanes {
+					running, queued = l.running, len(l.q)
+				}
+				return running, queued
+			}
 			abortOne(t, brokers, topic)                      // 1, marker 2
 			testenv.Produce(t, brokers, oneKey(topic, 1)...) // 3
-			eventually(t, "3 admitted", func() bool {
-				s := cfg.Progress.Snapshot()
-				return len(s) == 1 && s[0].WindowRecords == 1
-			})
-			once.Do(func() { close(hold) })
-			eventually(t, "3 handled", func() bool { return h.saw(3) })
-			if got := at3.Load(); got != 3 {
-				t.Errorf("last commit sent before the handler of 3 = %d, want 3: it is pinned first", got)
+			select {
+			case <-parked: // 3 is admitted and its pin sent, not confirmed
+			case <-time.After(10 * time.Second):
+				t.Fatal("no pin for 3 reached the broker")
 			}
+			if running, queued := lane(); !running || queued != 1 {
+				t.Fatalf("lane running %v with %d queued, want it still inside OnSettled of 0 with 3 queued", running, queued)
+			}
+			settled()
+			eventually(t, "the lane to stop or to take 3", func() bool {
+				running, queued := lane()
+				return !running || queued == 0
+			})
+			if _, queued := lane(); queued != 1 || h.saw(3) {
+				t.Fatalf("%d queued, 3 handled %v before its pin was confirmed; want 3 to wait", queued, h.saw(3))
+			}
+			confirm()
 			eventually(t, "3 committed", func() bool {
 				s := cfg.Progress.Snapshot()
 				return len(s) == 1 && s[0].ConfirmedNextOffset == 4
 			})
 			testenv.Produce(t, brokers, oneKey(topic, 5)...) // 4..8, no gap
-			eventually(t, "4..8 handled", func() bool { return h.saw(4, 5, 6, 7, 8) })
-			_ = stop()
+			eventually(t, "3..8 handled", func() bool { return h.saw(3, 4, 5, 6, 7, 8) })
+			if err := stop(); err != nil {
+				t.Errorf("Run = %v", err)
+			}
 		})
+	}
+}
+
+// TestNextWaitsForPin: a running lane takes nothing while its partition waits
+// for a pin; it stops, keeping its queue for the dispatch the pin's answer makes.
+func TestNextWaitsForPin(t *testing.T) {
+	w := newWorker(Config{}, nil)
+	w.ctx = context.Background()
+	it := &item{rec: &kgo.Record{Topic: "t", Offset: 3}}
+	l := &lane{q: []*item{it}, running: true}
+	p := &part{pin: true, lanes: map[laneKey]*lane{{}: l}}
+	if got := w.next(p, laneKey{}, l); got != nil || l.running || len(l.q) != 1 || p.active != 0 || p.lanes[laneKey{}] != l {
+		t.Errorf("pinned: took %v, running %v, %d queued, %d active; want the record left in a stopped lane", got, l.running, len(l.q), p.active)
+	}
+	p.pin, l.running = false, true
+	if got := w.next(p, laneKey{}, l); got != it || !l.running || len(l.q) != 0 || p.active != 1 {
+		t.Errorf("confirmed: took %v, running %v, %d queued, %d active; want the record", got, l.running, len(l.q), p.active)
+	}
+}
+
+// TestPinSkipsCommitFloor: handlers wait for a pin, so admitting a record that
+// needs one tells the committer not to wait out the commit floor. A record that
+// needs none, or whose pin the commit of the window will carry, does not.
+func TestPinSkipsCommitFloor(t *testing.T) {
+	end := kgo.NewOffset().AtEnd()
+	for name, opts := range map[string][]kgo.Opt{
+		"no checkpoint": {kgo.ConsumeStartOffset(end)},
+		"after a gap":   {kgo.ConsumeStartOffset(kgo.NewOffset().AtStart()), kgo.ConsumeResetOffset(end)},
+		"default":       nil,
+	} {
+		for _, m := range staleModes[:2] {
+			t.Run(name+"/"+m.name, func(t *testing.T) {
+				w := engine(t, nil, func(c *Config) { m.set(c); c.ClientOpts = opts })
+				assign(w, 0)
+				feed(w, 0, 0, "a0")
+				if got, want := urgentToken(w), name == "no checkpoint"; got != want {
+					t.Errorf("first record: urgent %v, want %v", got, want)
+				}
+				if name == "no checkpoint" {
+					return
+				}
+				eventually(t, "a0 to settle", func() bool { return prefix(w, 0) == 1 })
+				feed(w, 0, 3, "a3") // a0 is uncommitted: its commit carries 3
+				if urgentToken(w) {
+					t.Error("a gap with an uncommitted record before it signalled urgent")
+				}
+				eventually(t, "a3 to settle", func() bool { return prefix(w, 0) == 2 })
+				commit(w, 0)
+				feed(w, 0, 6, "a6")
+				if got, want := urgentToken(w), name == "after a gap"; got != want {
+					t.Errorf("a gap after an empty window: urgent %v, want %v", got, want)
+				}
+			})
+		}
 	}
 }

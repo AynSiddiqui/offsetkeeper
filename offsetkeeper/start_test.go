@@ -1,21 +1,28 @@
 package offsetkeeper
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"math"
 	"net"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
+	"github.com/twmb/franz-go/pkg/kversion"
 
 	"github.com/AynSiddiqui/offsetkeeper/internal/testenv"
 )
@@ -61,6 +68,9 @@ func TestDLQSubscriptionRejected(t *testing.T) {
 		"part of the name":  {[]string{s, regexp.QuoteMeta(dlq[3 : len(dlq)-1])}, []kgo.Opt{kgo.ConsumeRegex()}, loops},
 		"another exclude":   {[]string{s, d}, []kgo.Opt{kgo.ConsumeRegex(), kgo.ConsumeExcludeTopics("^other$")}, loops},
 		"broker-side regex": {[]string{s, d}, []kgo.Opt{kgo.ConsumeRegex(), kgo.ServerSideBalancer()}, loops},
+		// An exact entry is refused before ClientOpts are read.
+		"literal, excluded":   {[]string{src, dlq}, []kgo.Opt{kgo.ConsumeRegex(), kgo.ConsumeExcludeTopics(d)}, "must not be in Config.Topics"},
+		"literal, redirected": {[]string{src, dlq}, []kgo.Opt{kgo.DefaultProduceTopic("other"), kgo.DefaultProduceTopicAlways()}, "must not be in Config.Topics"},
 		// Every produce goes to the source topic, the dead letters included.
 		"redirected produce": {[]string{src}, []kgo.Opt{kgo.DefaultProduceTopic(src), kgo.DefaultProduceTopicAlways()}, loops},
 		// kgo refuses these beside a group; should it stop, Run must check them.
@@ -129,18 +139,22 @@ func TestClientOptsRejected(t *testing.T) {
 	testenv.Produce(t, brokers, records(topic, 1)...)
 	parent, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	dlq := testenv.Topic(t, brokers, 1)
 	for name, tc := range map[string]struct {
 		opt  kgo.Opt
+		dlq  string
 		want string // "" starts
 	}{
-		"transactional id":  {kgo.TransactionalID("tx"), "kgo.TransactionalID"},
-		"cancellable ctx":   {kgo.WithContext(parent), "kgo.WithContext"},
-		"uncancellable ctx": {kgo.WithContext(context.WithoutCancel(parent)), ""},
+		"transactional id":         {kgo.TransactionalID("tx"), dlq, "kgo.TransactionalID"},
+		"transactional id, no DLQ": {kgo.TransactionalID("tx"), "", ""}, // Run then produces nothing
+		"cancellable ctx":          {kgo.WithContext(parent), "", "kgo.WithContext"},
+		"uncancellable ctx":        {kgo.WithContext(context.WithoutCancel(parent)), "", ""},
 	} {
 		for _, m := range staleModes {
 			t.Run(name+"/"+m.name, func(t *testing.T) {
 				cfg := streamConfig(brokers, topic, testenv.Group(t), tc.opt)
 				m.set(&cfg)
+				cfg.DLQTopic = tc.dlq
 				if tc.want != "" {
 					if err := rejected(t, cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
 						t.Errorf("Run = %v, want an error naming %s", err, tc.want)
@@ -248,10 +262,28 @@ func TestDLQCheckInconclusiveStarts(t *testing.T) {
 		}, nil, 5},
 		"not authorized":     {answerCode(kerr.TopicAuthorizationFailed), nil, 1},
 		"connection dropped": {func(int64, *kmsg.MetadataRequest) (kmsg.Response, error) { return nil, errDown }, nil, -1},
-		"no answer":          {nil, nil, -1},
-		"auto creation":      {unknown, kgo.AllowAutoTopicCreation(), 0},
-		"unlimited retries":  {unknown, kgo.UnknownTopicRetries(-1), 0},
-		"countless retries":  {unknown, kgo.UnknownTopicRetries(math.MaxInt), -1},
+		"empty answer": {func(_ int64, req *kmsg.MetadataRequest) (kmsg.Response, error) {
+			return req.ResponseKind(), nil
+		}, nil, 1},
+		"errors of others only": {func(_ int64, req *kmsg.MetadataRequest) (kmsg.Response, error) {
+			resp := req.ResponseKind().(*kmsg.MetadataResponse)
+			for _, name := range []*string{kmsg.StringPtr("other"), nil} {
+				rt := kmsg.NewMetadataResponseTopic()
+				rt.Topic, rt.ErrorCode = name, kerr.UnknownTopicOrPartition.Code
+				resp.Topics = append(resp.Topics, rt)
+			}
+			return resp, nil
+		}, nil, 1},
+		"no answer":         {nil, nil, -1},
+		"auto creation":     {unknown, kgo.AllowAutoTopicCreation(), 0},
+		"unlimited retries": {unknown, kgo.UnknownTopicRetries(-1), 0},
+		// One answer that is not "unknown" leaves it open, whatever came before.
+		"countless retries, another answer": {func(ask int64, req *kmsg.MetadataRequest) (kmsg.Response, error) {
+			if ask <= 2 {
+				return unknown(ask, req)
+			}
+			return answerCode(kerr.TopicAuthorizationFailed)(ask, req)
+		}, kgo.UnknownTopicRetries(math.MaxInt), 3},
 	} {
 		for _, m := range staleModes {
 			t.Run(name+"/"+m.name, func(t *testing.T) {
@@ -282,6 +314,231 @@ func TestDLQCheckInconclusiveStarts(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A retry budget that outlasts the check changes nothing: every answer until the
+// limit was "no such topic", so Run stops. An ask still open then is no answer.
+func TestMissingDLQStopsAtLimit(t *testing.T) {
+	unknown := answerCode(kerr.UnknownTopicOrPartition)
+	for name, tc := range map[string]struct {
+		retries int
+		silent  bool // from the third ask on
+	}{
+		"one ask too many":  {5, false},
+		"countless":         {math.MaxInt, false},
+		"last ask is open":  {math.MaxInt, true},
+		"open, few retries": {4, true},
+	} {
+		for _, m := range staleModes {
+			t.Run(name+"/"+m.name, func(t *testing.T) {
+				t.Parallel()
+				c, brokers, topic := faults(t, 1)
+				testenv.Produce(t, brokers, records(topic, 1)...)
+				never := answerNever(t, c)
+				answerDLQ(t, c, "dlq", func(ask int64, req *kmsg.MetadataRequest) (kmsg.Response, error) {
+					if tc.silent && ask > 2 {
+						return never(ask, req)
+					}
+					return unknown(ask, req)
+				})
+				cfg := streamConfig(brokers, topic, testenv.Group(t), kgo.UnknownTopicRetries(tc.retries))
+				m.set(&cfg)
+				cfg.DLQTopic = "dlq"
+				if err := rejected(t, cfg); !errors.Is(err, kerr.UnknownTopicOrPartition) {
+					t.Errorf("Run = %v, want %v", err, kerr.UnknownTopicOrPartition)
+				}
+			})
+		}
+	}
+}
+
+// metadataUpTo caps Metadata requests alone.
+func metadataUpTo(max int16) *kversion.Versions {
+	v := kversion.Stable()
+	v.SetMaxKeyVersion(int16(kmsg.Metadata), max)
+	return v
+}
+
+// The check must never create the topic it asks for. Metadata below v4 cannot
+// say so and a broker with auto creation then makes every topic a request names,
+// so the check must not name it there: it is inconclusive and Run starts.
+func TestDLQCheckNeverCreates(t *testing.T) {
+	for _, side := range []string{"client", "broker"} {
+		for _, max := range []int16{0, 1, 3, 4} {
+			if side == "broker" && max == 0 {
+				continue // the test's own topic setup needs v1
+			}
+			for _, m := range staleModes {
+				t.Run(fmt.Sprintf("%s v%d/%s", side, max, m.name), func(t *testing.T) {
+					t.Parallel()
+					broker := []kfake.Opt{kfake.AllowAutoTopicCreation()}
+					var client []kgo.Opt
+					if side == "broker" {
+						broker = append(broker, kfake.MaxVersions(metadataUpTo(max)))
+					} else {
+						client = append(client, kgo.MaxVersions(metadataUpTo(max)))
+					}
+					brokers := kfakeOnly(t, broker...).ListenAddrs()
+					topic := testenv.Topic(t, brokers, 1)
+					testenv.Produce(t, brokers, records(topic, 1)...)
+					cfg := streamConfig(brokers, topic, testenv.Group(t), client...)
+					m.set(&cfg)
+					cfg.DLQTopic = topic + ".dlq"
+					if max >= 4 { // the bool is on the wire: a definite answer
+						if err := rejected(t, cfg); !errors.Is(err, kerr.UnknownTopicOrPartition) {
+							t.Errorf("Run = %v, want %v", err, kerr.UnknownTopicOrPartition)
+						}
+					} else {
+						r := launch(t, cfg, nil)
+						eventually(t, "the commit", func() bool { return committedAt(t, brokers, cfg.Group, topic, 0) == 1 })
+						if _, err := r.stop(t); err != nil {
+							t.Errorf("Run = %v", err)
+						}
+					}
+					if names := topicNames(t, brokers); slices.Contains(names, cfg.DLQTopic) || !slices.Contains(names, topic) {
+						t.Errorf("topics %v, want %q and never %q", names, topic, cfg.DLQTopic)
+					}
+				})
+			}
+		}
+	}
+}
+
+// At Metadata v0 the check's answer lists every topic: another topic's error is
+// not one of the DLQ topic, which exists here.
+func TestDLQCheckIgnoresOtherTopics(t *testing.T) {
+	for _, m := range staleModes {
+		t.Run(m.name, func(t *testing.T) {
+			t.Parallel()
+			c, brokers, topic := faults(t, 1)
+			dlq, other := testenv.Topic(t, brokers, 1), testenv.Topic(t, brokers, 1)
+			testenv.Produce(t, brokers, records(topic, 1)...)
+			f := c.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.Metadata}, Topic: other, Count: -1, Err: kerr.UnknownTopicOrPartition})
+			cfg := streamConfig(brokers, topic, testenv.Group(t), kgo.MaxVersions(metadataUpTo(0)))
+			m.set(&cfg)
+			cfg.DLQTopic = dlq
+			r := launch(t, cfg, nil)
+			eventually(t, "the commit", func() bool { return committedAt(t, brokers, cfg.Group, topic, 0) == 1 })
+			if _, err := r.stop(t); err != nil {
+				t.Errorf("Run = %v", err)
+			}
+			if f.Hits() == 0 {
+				t.Error("no answer carried the other topic's error")
+			}
+		})
+	}
+}
+
+// kgo picks a version per connection, so a retry can meet an older broker, or a
+// newer one after it: below v4 the topic is never named again.
+func TestDLQQuestionNamesNoTopicBelowV4(t *testing.T) {
+	q := dlqQuestion{kmsg.NewPtrMetadataRequest()}
+	rt := kmsg.NewMetadataRequestTopic()
+	rt.Topic = kmsg.StringPtr("the-dlq")
+	q.Topics = append(q.Topics, rt)
+	for _, step := range []struct {
+		version int16
+		named   bool
+	}{{12, true}, {4, true}, {3, false}, {12, false}, {0, false}} {
+		q.SetVersion(step.version)
+		if got := bytes.Contains(q.AppendTo(nil), []byte("the-dlq")); got != step.named {
+			t.Errorf("v%d names the topic: %v, want %v", step.version, got, step.named)
+		}
+	}
+}
+
+// topicNames lists every topic without naming one, which creates none.
+func topicNames(t *testing.T, brokers []string) []string {
+	t.Helper()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ts, err := kadm.NewClient(cl).ListTopics(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ts.Names()
+}
+
+// With kgo.DefaultProduceTopicAlways a dead letter reaches another topic than
+// Config.DLQTopic: every line and error about it names the one it reaches.
+func TestDeadLetterNamesRealTopic(t *testing.T) {
+	t.Cleanup(SetDLQTimeout(200 * time.Millisecond))
+	shortCommits(t, 300*time.Millisecond)
+	const unused = "configured-dlq"
+	for name, tc := range map[string]struct {
+		hold  bool
+		modes int                                              // the first ones of staleModes
+		reply func(*kmsg.ProduceRequest) *kmsg.ProduceResponse // nil: the broker's own
+		park  bool                                             // no answer until the line is logged
+		line  string                                           // "" none
+		fails bool
+	}{
+		"written":          {modes: 3, line: "offsetkeeper: dead-lettered"},
+		"refused":          {modes: 3, reply: dlqFatal, fails: true},
+		"refused, held":    {hold: true, modes: 2, reply: dlqFatal, fails: true},
+		"unanswered":       {modes: 2, park: true, line: "unanswered at its deadline"},
+		"unanswered, held": {hold: true, modes: 2, park: true, line: "dead letter held"},
+	} {
+		for _, m := range staleModes[:tc.modes] {
+			t.Run(name+"/"+m.name, func(t *testing.T) {
+				realTopicNamed(t, unused, tc.hold, tc.reply, tc.park, tc.line, tc.fails, m.set)
+			})
+		}
+	}
+	t.Run("unanswered/"+staleModes[2].name, func(t *testing.T) {
+		realTopicNamed(t, unused, false, nil, true, "dead letter unanswered, no ack", true, staleModes[2].set)
+	})
+}
+
+func realTopicNamed(t *testing.T, unused string, hold bool, reply func(*kmsg.ProduceRequest) *kmsg.ProduceResponse, park bool, line string, fails bool, set func(*Config)) {
+	c, brokers, topic := faults(t, 1)
+	reached := testenv.Topic(t, brokers, 1)
+	testenv.Produce(t, brokers, records(topic, 1)...)
+	answer := make(chan struct{})
+	release := sync.OnceFunc(func() { close(answer) })
+	t.Cleanup(release)
+	c.ControlKey(int16(kmsg.Produce), func(r kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		if park {
+			c.SleepControl(func() { <-answer })
+		}
+		if reply != nil {
+			return reply(r.(*kmsg.ProduceRequest)), nil, true
+		}
+		return nil, nil, false
+	})
+	var out syncBuf
+	cfg := streamConfig(brokers, topic, testenv.Group(t), kgo.DefaultProduceTopic(reached), kgo.DefaultProduceTopicAlways())
+	set(&cfg)
+	cfg.DLQTopic, cfg.MaxAttempts, cfg.HoldDLQ = unused, 1, hold
+	cfg.Logger = slog.New(slog.NewTextHandler(&out, nil))
+	cfg.Handler = func(context.Context, *kgo.Record) error { return errDown }
+	wait, stop := ending(t, cfg)
+	if line != "" {
+		eventually(t, "the line "+line, func() bool { return strings.Contains(out.String(), line) })
+	}
+	release()
+	if fails {
+		if err := wait(); err == nil || !strings.Contains(err.Error(), reached) || strings.Contains(err.Error(), unused) {
+			t.Errorf("Run = %v, want an error naming %q and not %q", err, reached, unused)
+		}
+	} else {
+		eventually(t, "the source commit", func() bool { return committedAt(t, brokers, cfg.Group, topic, 0) == 1 })
+		if err := stop(); err != nil {
+			t.Errorf("Run = %v", err)
+		}
+		if n := testenv.End(t, brokers, reached)[0]; n != 1 {
+			t.Errorf("%d dead letters in %q, want 1", n, reached)
+		}
+	}
+	if s := out.String(); line != "" && !strings.Contains(s, "dlq_topic="+reached) || strings.Contains(s, unused) {
+		t.Errorf("the log must name %q and not %q:\n%s", reached, unused, s)
 	}
 }
 

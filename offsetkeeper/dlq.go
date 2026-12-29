@@ -67,7 +67,7 @@ func (w *worker) deadLetterDeadline(ctx context.Context, src *kgo.Record, attemp
 	warn := time.AfterFunc(dlqTimeout, func() {
 		defer close(logged)
 		w.cfg.Logger.Warn("offsetkeeper: dead letter unanswered at its deadline, no acknowledgement has arrived and the dead letter may still be written",
-			"topic", src.Topic, "partition", src.Partition, "offset", src.Offset, "dlq_topic", w.cfg.DLQTopic)
+			"topic", src.Topic, "partition", src.Partition, "offset", src.Offset, "dlq_topic", w.dlqTopic())
 	})
 	defer func() {
 		if !warn.Stop() {
@@ -101,7 +101,7 @@ func (w *worker) deadLetterLoop(ctx context.Context, src *kgo.Record, attempts i
 loop:
 	for try := 0; ; try++ {
 		rec := &kgo.Record{
-			Topic: w.cfg.DLQTopic,
+			Topic: w.dlqTopic(),
 			Key:   src.Key,
 			Value: src.Value,
 			// Headers reads the handler error's Error(): caller code, kept on
@@ -164,7 +164,7 @@ loop:
 			break
 		}
 	}
-	return fmt.Errorf("offsetkeeper: dead-letter %s/%d offset %d to %q: %w", src.Topic, src.Partition, src.Offset, w.cfg.DLQTopic, err)
+	return fmt.Errorf("offsetkeeper: dead-letter %s/%d offset %d to %q: %w", src.Topic, src.Partition, src.Offset, w.dlqTopic(), err)
 }
 
 // deadLetterBatch is the batch path's deadLetter: deadLetterLoop with the wait
@@ -193,7 +193,7 @@ func (w *worker) deadLetterBatch(ctx context.Context, src *kgo.Record, attempts 
 	if errors.Is(err, errNoDeadLetterReply) {
 		// Run's own error can be a sibling lane's, or nil at a shutdown: this
 		// line, on the lane and before Run returns, names the dead letter.
-		w.cfg.Logger.Warn("offsetkeeper: dead letter unanswered, no acknowledgement arrived and the dead letter may still be written", "topic", src.Topic, "partition", src.Partition, "offset", src.Offset, "dlq_topic", w.cfg.DLQTopic)
+		w.cfg.Logger.Warn("offsetkeeper: dead letter unanswered, no acknowledgement arrived and the dead letter may still be written", "topic", src.Topic, "partition", src.Partition, "offset", src.Offset, "dlq_topic", w.dlqTopic())
 	}
 	return err
 }
@@ -228,7 +228,7 @@ func (w *worker) deadLetterHold(ctx context.Context, it *item, attempts int, her
 	// and one produce is out at a time. A caller's kgo produce hook may
 	// therefore run shortly after Run returns.
 	produce := func() {
-		rec := &kgo.Record{Topic: w.cfg.DLQTopic, Key: src.Key, Value: src.Value, Headers: dlq.Headers(src, attempts, herr)}
+		rec := &kgo.Record{Topic: w.dlqTopic(), Key: src.Key, Value: src.Value, Headers: dlq.Headers(src, attempts, herr)}
 		go func() {
 			// Stands in for the answer a kgo hook of the caller's that ends in
 			// runtime.Goexit never sends.
@@ -238,7 +238,7 @@ func (w *worker) deadLetterHold(ctx context.Context, it *item, attempts int, her
 		}()
 	}
 	fail := func(err error) error {
-		return fmt.Errorf("offsetkeeper: dead-letter %s/%d offset %d to %q: %w", src.Topic, src.Partition, src.Offset, w.cfg.DLQTopic, err)
+		return fmt.Errorf("offsetkeeper: dead-letter %s/%d offset %d to %q: %w", src.Topic, src.Partition, src.Offset, w.dlqTopic(), err)
 	}
 	var (
 		again <-chan time.Time // the backoff wait before a fresh record
@@ -288,7 +288,7 @@ func (w *worker) deadLetterHold(ctx context.Context, it *item, attempts int, her
 			if due {
 				// The DLQ's refusal to answer is kgo's to keep: err names only
 				// what the hold itself saw, and is left out when it saw none.
-				attrs := []any{"topic", src.Topic, "partition", src.Partition, "offset", src.Offset, "dlq_topic", w.cfg.DLQTopic}
+				attrs := []any{"topic", src.Topic, "partition", src.Partition, "offset", src.Offset, "dlq_topic", w.dlqTopic()}
 				if last != nil {
 					attrs = append(attrs, "err", last)
 				}

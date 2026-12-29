@@ -1,11 +1,13 @@
 // TestRandomDLQ fuzzes the confirmed DLQ under the default reset policy:
 // poison records, DLQ refusals, late and lost DLQ acks, commit faults with
 // lost replies, member networks cut past the session timeout, clean stops. A
-// dead letter counts as durable only when its produce request reaches the
-// broker unrefused, decoded from the wire. Checks:
+// dead letter counts as confirmed only once the client of the member that wrote it
+// got the broker's ack: while the answer is held back, or once it is lost, the
+// record must stay unsettled. Checks:
 //   PASSED   a member's commit passes a record it polled that it neither
-//            handled nor made durable, unless another member committed past it
-//   EARLY    OnSettled reports a dead letter that is not durable
+//            handled nor had confirmed in the DLQ, unless the broker already
+//            holds a checkpoint past it: a refused commit moves none
+//   EARLY    OnSettled reports a dead letter that is not confirmed
 //   LOST     at the end a good record is unhandled, or a poison record has no
 //            copy with the right headers and value in the DLQ log
 //   WRONG    a good record in the DLQ
@@ -14,8 +16,8 @@
 // OFFSETKEEPER_RANDOM_848=1 runs it on the KIP-848 batch path instead.
 //
 // It is skipped unless OFFSETKEEPER_RANDOM_N is set, so ordinary test runs
-// never see it. To run one schedule, and to replay a failure (the test prints
-// its seed):
+// never see it. A failure prints its seed, its first violation and the whole
+// trace; a replay can pass, see TestRandomReset. To run one seed:
 //
 //	OFFSETKEEPER_RANDOM_N=1 OFFSETKEEPER_RANDOM_FROM=<seed> go test -race -run 'TestRandomDLQ$' ./offsetkeeper/
 //
@@ -27,6 +29,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"maps"
 	"math/rand"
 	"os"
 	"slices"
@@ -45,19 +49,6 @@ import (
 
 	"github.com/AynSiddiqui/offsetkeeper/internal/testenv"
 )
-
-// Scan fuzz for the confirmed DLQ, default reset policy: poison records, DLQ
-// refusals, late and lost DLQ acks, commit faults with lost replies, member
-// networks cut past the session timeout, clean stops. A dead letter counts as
-// durable only when its produce request reaches the broker unrefused, decoded
-// from the wire. Checks:
-//   PASSED   a member's commit passes a record it polled that it neither
-//            handled nor made durable, unless another member committed past it
-//   EARLY    OnSettled reports a dead letter that is not durable
-//   LOST     at the end a good record is unhandled, or a poison record has no
-//            copy with the right headers and value in the DLQ log
-//   WRONG    a good record in the DLQ
-//   STUCK    the healthy final phase does not finish the backlog
 
 var sdTotal struct {
 	runs, starts, records, poison, tries, refused, lostAcks, commits, commitFaults, cuts, copies, runErr atomic.Int64
@@ -88,7 +79,25 @@ func TestRandomDLQ(t *testing.T) {
 		s.passed.Load(), s.early.Load(), s.lost.Load(), s.wrong.Load(), s.stuck.Load())
 }
 
-func sdSource(hs []kmsg.Header) (k sfKey, ok bool) {
+// sdAcked sees each dead letter the member's client was told is written, before
+// Run is.
+type sdAcked func(sfKey)
+
+func (f sdAcked) OnProduceRecordUnbuffered(r *kgo.Record, err error) {
+	if k, ok := sdSource(r.Headers); ok && err == nil {
+		f(k)
+	}
+}
+
+// sdRand makes one handler call's choices from the seed, the member, the record
+// and the try alone.
+func sdRand(seed int64, member int, k sfKey, try int) *rand.Rand {
+	h := fnv.New64a()
+	fmt.Fprint(h, seed, member, k, try)
+	return rand.New(rand.NewSource(int64(h.Sum64())))
+}
+
+func sdSource(hs []kgo.RecordHeader) (k sfKey, ok bool) {
 	var p, o int64
 	e1, e2 := errors.New("none"), errors.New("none")
 	for _, h := range hs {
@@ -117,7 +126,11 @@ func sdDecode(req *kmsg.ProduceRequest) (ks []sfKey, err error) {
 					return nil, err
 				}
 				in = in[n+int(l):]
-				k, ok := sdSource(r.Headers)
+				var hs []kgo.RecordHeader
+				for _, h := range r.Headers {
+					hs = append(hs, kgo.RecordHeader{Key: h.Key, Value: h.Value})
+				}
+				k, ok := sdSource(hs)
 				if !ok {
 					return nil, fmt.Errorf("no source headers in %v", r.Headers)
 				}
@@ -150,29 +163,37 @@ func scanDLQ(t *testing.T, seed int64, batch bool, set func(*Config)) {
 		link *sfLink
 		over *atomic.Bool
 	}
+	log := newTrace(t, seed)
+	mu, note, noteL := &log.mu, log.note, log.noteL
 	var (
-		mu       sync.Mutex
-		trace    []string
-		values   = map[sfKey]string{}
-		poison   = map[sfKey]bool{}
-		polledBy = map[int]map[sfKey]bool{}
-		okBy     = map[int]map[sfKey]bool{}
-		okAny    = map[sfKey]bool{}
-		durable  = map[sfKey]int{}
-		sent     = map[int32]map[int]int64{} // partition, member: highest commit on the wire
-		links    []*sfLink
-		racks    = map[string]int{} // KIP-848 member id to member
-		bad      bool
-		t0       = time.Now()
-		chaos    atomic.Bool
-		dlqOff   atomic.Bool
-		frng     = rand.New(rand.NewSource(seed + 1)) // broker loop only
+		values  = map[sfKey]string{}
+		poison  = map[sfKey]bool{}
+		openBy  = map[int]map[sfKey]bool{} // polled and neither handled nor confirmed by the member, nor below the checkpoint
+		ackedBy = map[int]map[sfKey]bool{} // dead letters the member's client was told are written
+		closed  = map[sfKey]bool{}         // handled or confirmed by any member
+		links   []*sfLink
+		racks   = map[string]int{} // KIP-848 member id to member
+		chaos   atomic.Bool
+		dlqOff  atomic.Bool
+		frng    = rand.New(rand.NewSource(seed + 1)) // control functions only: one draws at a time
 	)
 	chaos.Store(true)
-	noteL := func(f string, a ...any) {
-		trace = append(trace, fmt.Sprintf("%5dms ", time.Since(t0).Milliseconds())+fmt.Sprintf(f, a...))
+	// passed drops the records below the broker's own checkpoint: whoever owns the
+	// partition next starts above them. Not called with mu held, see TestRandomReset.
+	passed := func() {
+		info := c.GroupInfo(group)
+		if info == nil {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, open := range openBy {
+			maps.DeleteFunc(open, func(k sfKey, _ bool) bool {
+				at, ok := info.Commits[topic][k.p]
+				return ok && k.o < at.Offset
+			})
+		}
 	}
-	note := func(f string, a ...any) { mu.Lock(); noteL(f, a...); mu.Unlock() }
 	flap := func() { // every member's connections die: a reply still to be written is lost
 		mu.Lock()
 		ls := slices.Clone(links)
@@ -201,34 +222,21 @@ func scanDLQ(t *testing.T, seed int64, batch bool, set func(*Config)) {
 				who = v
 			}
 		}
+		passed()
 		mu.Lock()
 		sdTotal.commits.Add(1)
 		for _, rt := range req.Topics {
 			for _, p := range rt.Partitions {
 				noteL("run%d commit p%d -> %d (gen %d)", who, p.Partition, p.Offset, req.Generation)
-				for k := range polledBy[who] {
-					if k.p != p.Partition || k.o >= p.Offset || okBy[who][k] || durable[k] > 0 {
-						continue
-					}
-					covered := false
-					for m, at := range sent[p.Partition] {
-						covered = covered || m != who && at > k.o
-					}
-					if !covered {
-						bad = true
-						sdTotal.passed.Add(1)
-						noteL("PASSED p%d: run%d commits %d over its open %d (poison %v)", p.Partition, who, p.Offset, k.o, poison[k])
+				for k := range openBy[who] {
+					if k.p == p.Partition && k.o < p.Offset {
+						log.badL(&sdTotal.passed, "PASSED p%d: run%d commits %d over its open %d (poison %v)", p.Partition, who, p.Offset, k.o, poison[k])
 					}
 				}
-				if sent[p.Partition] == nil {
-					sent[p.Partition] = map[int]int64{}
-				}
-				sent[p.Partition][who] = max(sent[p.Partition][who], p.Offset)
 			}
 		}
 		if who < 0 {
-			bad = true
-			noteL("PASSED? commit from an unknown member %q", req.MemberID)
+			log.badL(&sdTotal.passed, "PASSED? commit from an unknown member %q", req.MemberID)
 		}
 		mu.Unlock()
 		if !chaos.Load() {
@@ -256,6 +264,7 @@ func scanDLQ(t *testing.T, seed int64, batch bool, set func(*Config)) {
 		case n < 24:
 			d := time.Duration(frng.Intn(500)) * time.Millisecond
 			c.SleepControl(func() { time.Sleep(d) })
+			passed() // this commit can move the checkpoint back below one applied meanwhile
 		case n < 27:
 			return nil, errors.New("cut"), true
 		case n < 36: // applied, the reply is lost
@@ -305,12 +314,7 @@ func scanDLQ(t *testing.T, seed int64, batch bool, set func(*Config)) {
 				lose = true
 			}
 		}
-		mu.Lock()
-		for _, k := range ks {
-			durable[k]++
-		}
-		noteL("DLQ stores %v (ack lost %v)", ks, lose)
-		mu.Unlock()
+		note("DLQ stores %v (ack lost %v)", ks, lose)
 		if lose {
 			sdTotal.lostAcks.Add(1)
 			flap()
@@ -318,7 +322,7 @@ func scanDLQ(t *testing.T, seed int64, batch bool, set func(*Config)) {
 		return nil, nil, false
 	})
 	base := streamConfig(brokers, topic, group, kgo.HeartbeatInterval(100*time.Millisecond), kgo.SessionTimeout(700*time.Millisecond),
-		kgo.RetryBackoffFn(func(int) time.Duration { return 30 * time.Millisecond }), kgo.ProducerBatchCompression(kgo.NoCompression()), kgo.FetchMaxWait(50*time.Millisecond))
+		kgo.RetryBackoffFn(func(int) time.Duration { return 30 * time.Millisecond }), kgo.FetchMaxWait(50*time.Millisecond))
 	set(&base)
 	base.DLQTopic, base.MaxAttempts, base.Backoff = dlq, 1+rng.Intn(2), 5*time.Millisecond
 	if !batch {
@@ -332,18 +336,6 @@ func scanDLQ(t *testing.T, seed int64, batch bool, set func(*Config)) {
 		base.PartitionWindow = 0
 		base.ClientOpts = append(base.ClientOpts, kgo.ServerSideBalancer())
 	}
-	base.Hooks.OnSettled = func(e SettleEvent) {
-		if !e.DeadLettered {
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		if k := (sfKey{e.Partition, e.Offset}); durable[k] == 0 {
-			bad = true
-			sdTotal.early.Add(1)
-			noteL("EARLY: p%d/%d reported dead-lettered, not durable", e.Partition, e.Offset)
-		}
-	}
 	id := 0
 	var runs []member
 	launch := func() {
@@ -355,18 +347,36 @@ func scanDLQ(t *testing.T, seed int64, batch bool, set func(*Config)) {
 		link, over := new(sfLink), new(atomic.Bool)
 		mu.Lock()
 		links = append(links, link)
-		polledBy[me], okBy[me] = map[sfKey]bool{}, map[sfKey]bool{}
+		openBy[me], ackedBy[me] = map[sfKey]bool{}, map[sfKey]bool{}
 		mu.Unlock()
-		cfg.ClientOpts = append(slices.Clone(base.ClientOpts), kgo.ClientID(fmt.Sprintf("m%d", me)), kgo.Rack(fmt.Sprintf("m%d", me)), kgo.Dialer(link.dial), kgo.WithHooks(sfPolled(func(r *kgo.Record) {
-			if ctx.Err() == nil {
-				mu.Lock()
-				polledBy[me][sfKey{r.Partition, r.Offset}] = true
-				mu.Unlock()
+		done, tries := map[sfKey]bool{}, map[sfKey]int{} // this member's handled records and calls
+		cfg.Hooks.OnSettled = func(e SettleEvent) {
+			mu.Lock()
+			defer mu.Unlock()
+			if k := (sfKey{e.Partition, e.Offset}); e.DeadLettered && !ackedBy[me][k] {
+				log.badL(&sdTotal.early, "EARLY: run%d reports p%d/%d dead-lettered with no ack", me, k.p, k.o)
+			}
+		}
+		// The compression option is this member's own: kgo.NewClient writes to the
+		// slice in it, so clients created at once must not share one.
+		cfg.ClientOpts = append(slices.Clone(base.ClientOpts), kgo.ProducerBatchCompression(kgo.NoCompression()), kgo.WithHooks(sdAcked(func(k sfKey) {
+			mu.Lock()
+			defer mu.Unlock()
+			ackedBy[me][k], closed[k] = true, true
+			delete(openBy[me], k)
+		})), kgo.ClientID(fmt.Sprintf("m%d", me)), kgo.Rack(fmt.Sprintf("m%d", me)), kgo.Dialer(link.dial), kgo.WithHooks(sfPolled(func(r *kgo.Record) {
+			mu.Lock()
+			defer mu.Unlock()
+			if k := (sfKey{r.Partition, r.Offset}); ctx.Err() == nil && !done[k] && !ackedBy[me][k] {
+				openBy[me][k] = true
 			}
 		})))
 		cfg.Handler = func(ctx context.Context, r *kgo.Record) error {
 			k := sfKey{r.Partition, r.Offset}
-			h := rand.New(rand.NewSource(seed*100000 + int64(r.Partition)*1000 + r.Offset + time.Now().UnixNano()))
+			mu.Lock()
+			tries[k]++
+			h := sdRand(seed, me, k, tries[k])
+			mu.Unlock()
 			if chaos.Load() {
 				d := time.Duration(0)
 				switch v := h.Intn(20); {
@@ -393,10 +403,11 @@ func scanDLQ(t *testing.T, seed int64, batch bool, set func(*Config)) {
 				}
 				return errors.New("poison")
 			}
-			okBy[me][k], okAny[k] = true, true
+			done[k], closed[k] = true, true
+			delete(openBy[me], k)
 			return nil
 		}
-		done := make(chan error, 1)
+		ended := make(chan error, 1)
 		go func() {
 			err := Run(ctx, cfg)
 			note("run%d ended: %v", me, err)
@@ -404,10 +415,10 @@ func scanDLQ(t *testing.T, seed int64, batch bool, set func(*Config)) {
 			if err != nil {
 				sdTotal.runErr.Add(1)
 			}
-			done <- err
+			ended <- err
 		}()
 		t.Cleanup(cancel)
-		runs = append(runs, member{me, sync.OnceValue(func() error { cancel(); return <-done }), link, over})
+		runs = append(runs, member{me, sync.OnceValue(func() error { cancel(); return <-ended }), link, over})
 		note("run%d starts (hold %v, window %d, attempts %d)", me, cfg.HoldDLQ, cfg.PartitionWindow, cfg.MaxAttempts)
 	}
 	halt := func(i int) {
@@ -489,7 +500,7 @@ func scanDLQ(t *testing.T, seed int64, batch bool, set func(*Config)) {
 		mu.Lock()
 		open := 0
 		for k := range values {
-			if poison[k] && durable[k] == 0 || !poison[k] && !okAny[k] {
+			if !closed[k] {
 				open++
 			}
 		}
@@ -499,9 +510,7 @@ func scanDLQ(t *testing.T, seed int64, batch bool, set func(*Config)) {
 		}
 		if time.Now().After(end) || runs[0].over.Load() {
 			mu.Lock()
-			bad = true
-			sdTotal.stuck.Add(1)
-			noteL("STUCK: %d records open, final Run over %v", open, runs[0].over.Load())
+			log.badL(&sdTotal.stuck, "STUCK: %d records open, final Run over %v", open, runs[0].over.Load())
 			mu.Unlock()
 			break
 		}
@@ -525,27 +534,21 @@ func scanDLQ(t *testing.T, seed int64, batch bool, set func(*Config)) {
 		quiet = 0
 		fs.EachRecord(func(r *kgo.Record) {
 			sdTotal.copies.Add(1)
-			var hs []kmsg.Header
 			srcTopic := ""
 			for _, h := range r.Headers {
-				hs = append(hs, kmsg.Header{Key: h.Key, Value: h.Value})
 				if h.Key == "offsetkeeper.source.topic" {
 					srcTopic = string(h.Value)
 				}
 			}
-			k, ok := sdSource(hs)
+			k, ok := sdSource(r.Headers)
 			mu.Lock()
 			defer mu.Unlock()
 			if !ok || srcTopic != topic || values[k] != string(r.Value) {
-				bad = true
-				sdTotal.wrong.Add(1)
-				noteL("WRONG copy: %v %q value %q", k, srcTopic, r.Value)
+				log.badL(&sdTotal.wrong, "WRONG copy: %v %q value %q", k, srcTopic, r.Value)
 				return
 			}
 			if !poison[k] {
-				bad = true
-				sdTotal.wrong.Add(1)
-				noteL("WRONG: the good record %v is in the DLQ", k)
+				log.badL(&sdTotal.wrong, "WRONG: the good record %v is in the DLQ", k)
 			}
 			inLog[k]++
 		})
@@ -553,13 +556,8 @@ func scanDLQ(t *testing.T, seed int64, batch bool, set func(*Config)) {
 	mu.Lock()
 	defer mu.Unlock()
 	for k := range values {
-		if poison[k] && inLog[k] == 0 || !poison[k] && !okAny[k] {
-			bad = true
-			sdTotal.lost.Add(1)
-			noteL("LOST: %v poison %v", k, poison[k])
+		if poison[k] && inLog[k] == 0 || !closed[k] {
+			log.badL(&sdTotal.lost, "LOST: %v poison %v", k, poison[k])
 		}
-	}
-	if bad {
-		t.Errorf("seed %d: %s", seed, trace[len(trace)-1])
 	}
 }
