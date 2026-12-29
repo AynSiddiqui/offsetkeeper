@@ -2,12 +2,20 @@
 // partitions, up to two members joining, leaving and restarting, transactions,
 // retention that never deletes a record at or above the checkpoint, clean
 // stops only, no refused commit. Invariants: no commit on the wire passes a
-// record that was polled and never settled; no such record is left out by the
-// runs that follow; nothing sticks.
+// record that is owed and never settled; the runs that follow settle every such
+// record; nothing sticks.
+//
+// Owed is what guarantee 1 protects under the AtEnd reset. A Run owes each record
+// it polled until the partition is assigned again. From then on a polled record is
+// owed if its handler ever started, since a pin is confirmed first, or if the
+// checkpoint leads to it: there is none, and Run starts at the log's start, or it
+// names a record at or below it, which this test's retention keeps. Any other may
+// be skipped: Run was cancelled, or lost the partition, between the poll and the
+// pin, and retention then passed a checkpoint that named no record.
 //
 // OFFSETKEEPER_RANDOM_CUTS=1 runs the same schedules with the default start
 // and reset policy and members' networks cut past the session timeout instead
-// of the AtEnd reset; then every record must be settled, polled before or not.
+// of the AtEnd reset; then every record produced is owed, polled before or not.
 //
 // It is skipped unless OFFSETKEEPER_RANDOM_N is set, so ordinary test runs
 // never see it. A failure prints its seed, its first violation and the whole
@@ -136,10 +144,10 @@ func (l *sfTrace) badL(n *atomic.Int64, f string, a ...any) {
 }
 
 // sfCuts: OFFSETKEEPER_RANDOM_CUTS=1 cuts members' networks, under the default
-// start and reset policy; then every record must be settled, polled before or not.
+// start and reset policy; then every record produced is owed, polled before or not.
 var sfCuts = os.Getenv("OFFSETKEEPER_RANDOM_CUTS") == "1"
 
-var sfTotal struct{ runs, commits, passed, lost, stuck, starts, deletes, polled, cuts, eraLost, eraRevoked, runErr atomic.Int64 }
+var sfTotal struct{ runs, commits, passed, lost, stuck, starts, deletes, polled, excused, cuts, eraLost, eraRevoked, runErr atomic.Int64 }
 
 func TestRandomReset(t *testing.T) {
 	from, _ := strconv.ParseInt(os.Getenv("OFFSETKEEPER_RANDOM_FROM"), 10, 64)
@@ -156,7 +164,7 @@ func TestRandomReset(t *testing.T) {
 			})
 		}
 	})
-	t.Logf("RESULT partitions lost %d, revoked %d, Run errors %d, cuts %d, seeds %d, member starts %d, records polled %d, log deletions %d, commits %d: PASSED %d LOST %d STUCK %d", sfTotal.eraLost.Load(), sfTotal.eraRevoked.Load(), sfTotal.runErr.Load(), sfTotal.cuts.Load(), sfTotal.runs.Load(), sfTotal.starts.Load(), sfTotal.polled.Load(), sfTotal.deletes.Load(), sfTotal.commits.Load(), sfTotal.passed.Load(), sfTotal.lost.Load(), sfTotal.stuck.Load())
+	t.Logf("RESULT partitions lost %d, revoked %d, Run errors %d, cuts %d, seeds %d, member starts %d, records polled %d (%d not owed later), log deletions %d, commits %d: PASSED %d LOST %d STUCK %d", sfTotal.eraLost.Load(), sfTotal.eraRevoked.Load(), sfTotal.runErr.Load(), sfTotal.cuts.Load(), sfTotal.runs.Load(), sfTotal.starts.Load(), sfTotal.polled.Load(), sfTotal.excused.Load(), sfTotal.deletes.Load(), sfTotal.commits.Load(), sfTotal.passed.Load(), sfTotal.lost.Load(), sfTotal.stuck.Load())
 }
 
 func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
@@ -176,9 +184,45 @@ func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
 	var (
 		data    = map[int32][]int64{}
 		polled  = map[sfKey]bool{}
+		started = map[sfKey]bool{} // a handler ran for it
+		owed    = map[sfKey]bool{} // see the top of this file
 		settled = map[sfKey]bool{}
 		final   atomic.Bool
 	)
+	if !sfCuts {
+		// A member fetches a partition's checkpoint when it is assigned, before it reads
+		// it. A Fault, since its When can ask kfake for the checkpoint; it may run
+		// several times per request, always with the same result.
+		c.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.OffsetFetch}, Count: -1, Observe: true, When: func(r kmsg.Request) bool {
+			for _, g := range r.(*kmsg.OffsetFetchRequest).Groups {
+				if g.MemberID == nil { // retain asks too
+					continue
+				}
+				var saved map[int32]kfake.GroupCommit
+				if info := c.GroupInfo(group); info != nil {
+					saved = info.Commits[topic]
+				}
+				mu.Lock()
+				for _, t := range g.Topics {
+					for k := range polled {
+						if !slices.Contains(t.Partitions, k.p) || settled[k] {
+							continue
+						}
+						at, ok := saved[k.p]
+						leads := !ok || at.Offset <= k.o && (polled[sfKey{k.p, at.Offset}] || slices.Contains(data[k.p], at.Offset))
+						was := owed[k]
+						owed[k] = started[k] || leads
+						if was && !owed[k] {
+							sfTotal.excused.Add(1)
+							noteL("p%d/%d no longer owed: checkpoint %d, no handler started", k.p, k.o, at.Offset)
+						}
+					}
+				}
+				mu.Unlock()
+			}
+			return false
+		}})
+	}
 	c.ControlKey(int16(kmsg.OffsetCommit), func(r kmsg.Request) (kmsg.Response, error, bool) {
 		c.KeepControl()
 		req := r.(*kmsg.OffsetCommitRequest)
@@ -188,8 +232,8 @@ func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
 		for _, rt := range req.Topics {
 			for _, p := range rt.Partitions {
 				noteL("commit p%d -> %d (gen %d)", p.Partition, p.Offset, req.Generation)
-				for k := range polled {
-					if k.p == p.Partition && k.o < p.Offset && !settled[k] {
+				for k := range owed {
+					if k.p == p.Partition && k.o < p.Offset && owed[k] && !settled[k] {
 						log.badL(&sfTotal.passed, "PASSED p%d: commit %d over the unsettled %d", p.Partition, p.Offset, k.o)
 					}
 				}
@@ -242,7 +286,9 @@ func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
 				return // the poll the cancel ended: Run admits none of it
 			}
 			mu.Lock()
-			if k := (sfKey{r.Partition, r.Offset}); !polled[k] {
+			k := sfKey{r.Partition, r.Offset}
+			owed[k] = true
+			if !polled[k] {
 				polled[k] = true
 				sfTotal.polled.Add(1)
 				noteL("run%d polled p%d/%d", me, r.Partition, r.Offset)
@@ -250,6 +296,10 @@ func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
 			mu.Unlock()
 		})))
 		cfg.Handler = func(ctx context.Context, r *kgo.Record) error {
+			k := sfKey{r.Partition, r.Offset}
+			mu.Lock()
+			started[k], owed[k] = true, true
+			mu.Unlock()
 			h := rand.New(rand.NewSource(seed*100000 + int64(r.Partition)*1000 + r.Offset + int64(me)*7))
 			if !final.Load() {
 				d := time.Duration(0)
@@ -270,7 +320,7 @@ func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
 				}
 			}
 			mu.Lock()
-			if k := (sfKey{r.Partition, r.Offset}); !settled[k] {
+			if !settled[k] {
 				noteL("run%d settles p%d/%d", me, r.Partition, r.Offset)
 				settled[k] = true
 			}
@@ -333,6 +383,9 @@ func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
 		defer mu.Unlock()
 		for _, r := range rs {
 			data[p] = append(data[p], r.Offset)
+			if sfCuts {
+				owed[sfKey{p, r.Offset}] = true
+			}
 		}
 		noteL("produced p%d %d..%d", p, rs[0].Offset, rs[n-1].Offset)
 	}
@@ -353,6 +406,9 @@ func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
 		if how == kgo.TryCommit {
 			for _, r := range rs {
 				data[p] = append(data[p], r.Offset)
+				if sfCuts {
+					owed[sfKey{p, r.Offset}] = true
+				}
 			}
 		}
 		noteL("tx p%d %d..%d commit=%v", p, rs[0].Offset, rs[n-1].Offset, bool(how))
@@ -489,41 +545,26 @@ func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
 		time.Sleep(300 * time.Millisecond)
 	}
 	// A resumed partition can wait a whole FetchMaxWait for its next fetch, so
-	// give the tail far more than that; under cuts every record must settle.
-	for end := time.Now().Add(6 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+	// give the tail far more than that. Judge before the last Run stops: it would
+	// have settled what it still polls.
+	for end := time.Now().Add(6 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		mu.Lock()
-		open := 0
-		for p, os := range data {
-			for _, o := range os {
-				if k := (sfKey{p, o}); !settled[k] && (sfCuts || polled[k]) {
-					open++
-				}
+		var open []sfKey
+		for k := range owed {
+			if owed[k] && !settled[k] {
+				open = append(open, k)
+			}
+		}
+		late := time.Now().After(end)
+		if late {
+			for _, k := range open {
+				log.badL(&sfTotal.lost, "LOST: p%d/%d, polled %v, never settled", k.p, k.o, polled[k])
 			}
 		}
 		mu.Unlock()
-		if open == 0 {
+		if late || len(open) == 0 {
 			break
 		}
 	}
 	halt(0)
-	mu.Lock()
-	defer mu.Unlock()
-	var lost []sfKey
-	for k := range polled {
-		if !settled[k] {
-			lost = append(lost, k)
-		}
-	}
-	if sfCuts { // the default policy never skips: every record counts
-		for p, os := range data {
-			for _, o := range os {
-				if k := (sfKey{p, o}); !settled[k] && !polled[k] {
-					lost = append(lost, k)
-				}
-			}
-		}
-	}
-	for _, k := range lost {
-		log.badL(&sfTotal.lost, "LOST: p%d/%d, polled %v, never settled", k.p, k.o, polled[k])
-	}
 }

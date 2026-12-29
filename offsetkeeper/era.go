@@ -244,7 +244,8 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	defer w.mu.Unlock()
 	done := w.ctx.Err() != nil
 	for tp, err := range unread {
-		if p := w.parts[tp]; p != nil && p.unread == nil && !done {
+		// Kept also when this very poll ended Run: kgo reports the batch only once.
+		if p := w.parts[tp]; p != nil && p.unread == nil && !over {
 			p.unread = err
 			w.wg.Go(func() { w.failUnread(p) })
 		}

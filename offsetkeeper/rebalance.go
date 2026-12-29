@@ -11,15 +11,21 @@ import (
 )
 
 // The group callbacks of a streaming client. They can run inside kgo.NewClient, so
-// they use their cl argument, never w.cl. Each does nothing off the streaming
-// path. While one runs, kgo lets no poll return.
+// they use their cl argument, never w.cl. Off the streaming path each does nothing,
+// but onAssigned still counts a session. While one runs, kgo lets no poll return.
 
 // onAssigned starts a new era for each partition and opens the commit gate for
 // this generation: kgo calls it after every join, also with nothing new. It
 // never waits: an era whose partition still has an older one running only queues
 // until that one is done. A closing Run takes no new partition.
 func (w *worker) onAssigned(ctx context.Context, cl *kgo.Client, assigned map[string][]int32) {
-	if w.asked(ctx) || !w.streams(cl) || w.parts == nil {
+	if w.asked(ctx) {
+		return
+	}
+	if len(assigned) == 0 && cl == w.owner.Load() {
+		w.sessions.Add(1) // on every path: there are no offsets to fetch
+	}
+	if !w.streams(cl) || w.parts == nil {
 		return
 	}
 	w.mu.Lock()

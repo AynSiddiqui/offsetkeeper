@@ -415,6 +415,7 @@ type worker struct {
 
 	created    atomic.Bool  // cl is set; selectHook can run earlier, for a client built from ours
 	generation atomic.Int32 // the group's last one this client joined; 0 before the first
+	sessions   atomic.Int32 // how often a join of this client also got the offsets it needed, if any
 
 	// What polls reported (polls.go); only the poll loop, on Run's goroutine, uses it.
 	faults     map[topicPart]pollFault // by scope, see pollScope
@@ -694,6 +695,7 @@ func Run(ctx context.Context, cfg Config) (err error) {
 		if fetches.IsClientClosed() {
 			return w.failure()
 		}
+		over := w.ctx.Err() != nil // now: the log sink or a hook may cancel Run on what it is told
 		// Before the ctx check: a reset in the poll a cancel ended still counts.
 		err := resetErr(fetches)
 		fatal := map[*kgo.ErrDataLoss]bool{}
@@ -705,11 +707,10 @@ func Run(ctx context.Context, cfg Config) (err error) {
 				cfg.Logger.Error("offsetkeeper: log reset", "err", e)
 			}
 		}
-		w.logFetchErrors(fetches, w.ctx.Err() != nil, fatal)
+		w.logFetchErrors(fetches, over, fatal)
 		w.warnSkips(fetches, nil)
-		// Before the hook, which may cancel Run on what it is told.
 		var stop error
-		if w.ctx.Err() == nil {
+		if !over {
 			stop = w.pollErr(fetches)
 			for _, err := range unreadable(fetches) {
 				stop = errors.Join(stop, err)

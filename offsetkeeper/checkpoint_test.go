@@ -260,6 +260,65 @@ func TestCheckpointInRangeStarts(t *testing.T) {
 	}
 }
 
+// endCheck's rules, one partition with the offset 5.
+func TestEndCheck(t *testing.T) {
+	const refused, none = -1, -2 // none: a reply without the partition
+	for name, tc := range map[string]struct {
+		replies []int64
+		settled int   // after so many replies; 0 for never
+		low     int64 // the end Run stops on; -1 for none
+	}{
+		"no reply":                    {nil, 0, -1},
+		"at the end":                  {[]int64{5}, 1, -1},
+		"below the end":               {[]int64{9}, 1, -1},
+		"low once":                    {[]int64{3}, 0, 3},
+		"low three times":             {[]int64{3, 3, 3}, 3, 3},
+		"an empty log":                {[]int64{0, 0, 0}, 3, 0},
+		"the last low end is named":   {[]int64{3, 4, 2}, 3, 2},
+		"low, then fine":              {[]int64{3, 5}, 2, -1},
+		"low twice, then fine":        {[]int64{3, 3, 5}, 3, -1},
+		"fine, then low":              {[]int64{5, 3, 3, 3}, 1, -1},
+		"refused once":                {[]int64{refused}, 0, -1},
+		"refused three times":         {[]int64{refused, refused, refused}, 3, -1},
+		"low, then refused":           {[]int64{3, refused, refused}, 3, 3},
+		"refused, then low":           {[]int64{refused, refused, 3}, 3, 3},
+		"refused, then fine":          {[]int64{refused, 5}, 2, -1},
+		"no answers":                  {[]int64{none, none, none, none}, 0, -1},
+		"low, then no answers":        {[]int64{3, none, none, none}, 0, 3},
+		"low among no answers":        {[]int64{none, 3, none, 3, none, 3}, 6, 3},
+		"a late low after refusals":   {[]int64{refused, refused, refused, 3}, 3, 3},
+		"a late fine after refusals":  {[]int64{refused, refused, refused, 5}, 3, -1},
+		"a late fine after low ends":  {[]int64{3, 3, 3, 5}, 3, -1},
+		"a late low, fine in between": {[]int64{3, refused, 5, 3}, 3, -1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tp, other := topicPart{"t", 0}, topicPart{"t", 1}
+			c := newEndCheck(map[topicPart]int64{tp: 5, other: 5})
+			settled := 0
+			for i, end := range tc.replies {
+				ends := map[topicPart]int64{other: 5}
+				if end != none {
+					ends[tp] = end
+				}
+				c.judge(ends)
+				if settled == 0 && c.settled(tp) {
+					settled = i + 1
+				}
+			}
+			if settled != tc.settled {
+				t.Errorf("settled after reply %d, want %d", settled, tc.settled)
+			}
+			errs := c.errs()
+			if want := fmt.Sprintf("offsetkeeper: t/0: the group's committed offset 5 is above the log end %d ", tc.low); tc.low >= 0 && (len(errs) != 1 || !errors.Is(errs[0], ErrLogReset) || !strings.HasPrefix(errs[0].Error(), want)) {
+				t.Errorf("errors %v, want one with %q", errs, want)
+			}
+			if tc.low < 0 && len(errs) > 0 {
+				t.Errorf("errors %v, want none", errs)
+			}
+		})
+	}
+}
+
 // endsAnswer answers ListOffsets(latest) of c: answer gets the ask's number, from
 // 1, and the partition, and returns its end, a code, or false to leave the
 // partition out. asks counts them.
@@ -399,6 +458,93 @@ func TestCheckpointAnswers(t *testing.T) {
 	}
 }
 
+// Two partitions of one leader, or of two, do not share a fate: what one answered
+// counts at once, whatever the other makes the client ask again. Every log ends at 3.
+func TestCheckpointMixedAnswers(t *testing.T) {
+	t.Parallel()
+	refused, moved := kerr.TopicAuthorizationFailed, kerr.NotLeaderForPartition
+	type script func(nth int32) (int64, *kerr.Error) // the partition's nth answer, from 1
+	for name, tc := range map[string]struct {
+		leaders int
+		at      int64         // partition 0's checkpoint; partition 1's is 3
+		backoff time.Duration // between franz-go's own retries
+		p0, p1  script
+		stops   bool
+	}{
+		// The one low end is lost if the leader change of partition 1 repeats the request.
+		"low beside a leader change": {1, 5, 250 * time.Millisecond, func(n int32) (int64, *kerr.Error) {
+			if n <= 3 {
+				return 3, nil
+			}
+			return -1, kerr.OffsetNotAvailable
+		}, func(n int32) (int64, *kerr.Error) {
+			if n <= 3 {
+				return -1, moved
+			}
+			return 3, nil
+		}, true},
+		// The good end is lost the same way, and the low one after it then stops Run.
+		"fine beside a leader change": {1, 3, 250 * time.Millisecond, func(n int32) (int64, *kerr.Error) {
+			switch n {
+			case 1:
+				return 3, nil
+			case 2:
+				return 2, nil
+			}
+			return -1, refused
+		}, func(n int32) (int64, *kerr.Error) {
+			if n == 1 {
+				return -1, moved
+			}
+			return 3, nil
+		}, false},
+		// The low end must not wait for the other leader's retry, nor be dropped after
+		// the refusals that follow it.
+		"low beside a slow leader": {2, 5, 4 * time.Second, func(n int32) (int64, *kerr.Error) {
+			if n == 1 {
+				return 3, nil
+			}
+			return -1, refused
+		}, func(n int32) (int64, *kerr.Error) {
+			if n == 1 {
+				return -1, moved
+			}
+			return 3, nil
+		}, true},
+	} {
+		for _, m := range pollModes {
+			t.Run(name+"/"+m.name, func(t *testing.T) {
+				t.Parallel()
+				c := kfakeOnly(t, kfake.NumBrokers(tc.leaders))
+				b := c.ListenAddrs()
+				topic, group := testenv.Topic(t, b, 2), testenv.Group(t)
+				for p := range int32(2) {
+					if err := c.MoveTopicPartition(topic, p, p%int32(tc.leaders)); err != nil {
+						t.Fatal(err)
+					}
+					for range 3 {
+						testenv.Produce(t, b, &kgo.Record{Topic: topic, Partition: p})
+					}
+				}
+				checkpoint(t, b, group, topic, 0, tc.at, -1)
+				checkpoint(t, b, group, topic, 1, 3, -1)
+				var nth [2]atomic.Int32
+				endsAnswer(c, func(_, p int32) (int64, *kerr.Error, bool) {
+					end, code := []script{tc.p0, tc.p1}[p](nth[p].Add(1))
+					return end, code, true
+				})
+				cfg := streamConfig(b, topic, group, resetTo(kgo.NewOffset().AtEnd()),
+					kgo.RetryBackoffFn(func(int) time.Duration { return tc.backoff }))
+				m.set(&cfg)
+				alone, err := endsAlone(t, cfg, checkpointTimeout+3*time.Second)
+				if alone != tc.stops || errors.Is(err, ErrLogReset) != tc.stops {
+					t.Errorf("Run ended by itself = %v with %v after %d and %d answers, want ErrLogReset = %v", alone, err, nth[0].Load(), nth[1].Load(), tc.stops)
+				}
+			})
+		}
+	}
+}
+
 // A leader that does not answer costs the partitions of the others none of their
 // asks: one low end, put right at the next ask, stops nobody.
 func TestCheckpointSilentNeighbour(t *testing.T) {
@@ -462,6 +608,70 @@ func TestCheckpointSilentNeighbour(t *testing.T) {
 					t.Errorf("Run = %v, want it to start", err)
 				}
 			})
+		}
+	}
+}
+
+// The leader the client knows is not the leader any more, and says so or nothing at
+// all: the new one is found and decides.
+func TestCheckpointLeaderMoves(t *testing.T) {
+	t.Parallel()
+	for _, silent := range []bool{false, true} {
+		for at, stops := range map[int64]bool{3: false, 5: true} {
+			for _, m := range pollModes {
+				t.Run(fmt.Sprintf("silent=%v/checkpoint %d/%s", silent, at, m.name), func(t *testing.T) {
+					t.Parallel()
+					group := testenv.Group(t)
+					c := kfakeOnly(t, kfake.NumBrokers(3))
+					b, co := c.ListenAddrs(), c.CoordinatorFor(group)
+					topic, old := testenv.Topic(t, b, 1), (co+1)%3
+					if err := c.MoveTopicPartition(topic, 0, old); err != nil {
+						t.Fatal(err)
+					}
+					testenv.Produce(t, b, records(topic, 3)...)
+					checkpoint(t, b, group, topic, 0, at, -1)
+					free := make(chan struct{})
+					release := sync.OnceFunc(func() { close(free) })
+					t.Cleanup(release)
+					var moved, asked atomic.Bool
+					c.ControlKey(int16(kmsg.OffsetFetch), func(kmsg.Request) (kmsg.Response, error, bool) {
+						c.KeepControl()
+						if moved.CompareAndSwap(false, true) { // after the client learned of the old leader
+							go func() { _ = c.MoveTopicPartition(topic, 0, (co+2)%3) }()
+						}
+						return nil, nil, false
+					})
+					c.ControlKey(int16(kmsg.ListOffsets), func(kmsg.Request) (kmsg.Response, error, bool) {
+						c.KeepControl()
+						if c.CurrentNode() == old {
+							asked.Store(true)
+							if silent {
+								c.SleepControl(func() { <-free })
+							}
+						}
+						return nil, nil, false
+					})
+					h := newSkipHandler(-1)
+					cfg := streamConfig(b, topic, group, resetTo(kgo.NewOffset().AtEnd()))
+					m.set(&cfg)
+					cfg.Handler = h.handle
+					wait, stop := ending(t, cfg)
+					if stops {
+						if err := wait(); !errors.Is(err, ErrLogReset) {
+							t.Errorf("Run = %v, want ErrLogReset", err)
+						}
+					} else {
+						testenv.Produce(t, b, records(topic, 1)...)
+						eventually(t, "the new record", func() bool { return h.saw(3) })
+						if err := stop(); err != nil {
+							t.Errorf("Run = %v, want it to start", err)
+						}
+					}
+					if !asked.Load() {
+						t.Log("the client learned of the new leader first: the old one was not asked")
+					}
+				})
+			}
 		}
 	}
 }

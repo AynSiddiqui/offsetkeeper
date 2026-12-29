@@ -43,9 +43,9 @@ var permanentCodes = []*kerr.Error{
 
 // pollFault is one permanent cause that polls keep reporting for one scope.
 type pollFault struct {
-	cause       string
-	gen         int32 // the one this client had last joined, as of the last report
-	first, last time.Time
+	cause         string
+	gen, sessions int32 // worker.generation and worker.sessions at first
+	first, last   time.Time
 }
 
 // pollCause names the permanent cause of a poll's error, "" for any other error.
@@ -93,6 +93,7 @@ func (w *worker) pollStop(now time.Time, gen int32, fetches kgo.Fetches) error {
 		}
 	})
 	var errs []error
+	sessions := w.sessions.Load()
 	for _, fe := range fetches.Errors() {
 		scope := pollScope(fe)
 		cause := pollCause(fe.Err, gen > 0)
@@ -101,14 +102,19 @@ func (w *worker) pollStop(now time.Time, gen int32, fetches kgo.Fetches) error {
 			continue
 		}
 		f, ok := w.faults[scope]
-		// A join between two reports proves that what refused the client or its
-		// group was over, and a partition may have been another member's meanwhile,
-		// and working. It says nothing about a topic.
-		topicWide := scope.topic != "" && scope.partition < 0
-		if !ok || f.cause != cause || f.gen != gen && !topicWide {
-			f = pollFault{cause: cause, first: now}
+		// After a join a partition may have been another member's meanwhile, and
+		// working. What refuses the client or its group was over only if the join
+		// also got its offsets: they can be refused after every join. And only in a
+		// new generation: two members of one kgo.InstanceID take turns in the same.
+		// Neither says anything about a topic.
+		healed := f.gen != gen
+		if scope.partition < 0 {
+			healed = healed && scope.topic == "" && f.sessions != sessions
 		}
-		f.gen, f.last = gen, now
+		if !ok || f.cause != cause || healed {
+			f = pollFault{cause: cause, gen: gen, sessions: sessions, first: now}
+		}
+		f.last = now
 		if before.Sub(f.first) >= pollGrace {
 			errs = append(errs, fmt.Errorf("offsetkeeper: %s: a permanent error for %s: %w", w.scopeName(scope), now.Sub(f.first).Round(time.Second), fe.Err))
 			f.first = now // named once, though a poll may repeat it

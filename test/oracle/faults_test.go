@@ -481,8 +481,10 @@ var crashOpts = []kgo.Opt{
 }
 
 // TestCrashChild is the consumer TestCrashAfterDLQAck kills. It prints its
-// history and holds, unsent, the first commit request after the DLQ ack reached
-// it: the parent kills it there.
+// history and holds, unsent, the first commit request past the acked dead letter:
+// the parent kills it there. A commit of only the record before it goes through,
+// though on a slow host it can come after the ack: streaming sends the next commit
+// only once that one is answered.
 func TestCrashChild(t *testing.T) {
 	env := os.Getenv("ORACLE_CHILD")
 	if env == "" {
@@ -499,7 +501,8 @@ func TestCrashChild(t *testing.T) {
 		switch {
 		case f.key == int16(kmsg.Produce) && f.reply:
 			acked.Store(true)
-		case f.key == int16(kmsg.OffsetCommit) && !f.reply && acked.Load():
+		case f.key == int16(kmsg.OffsetCommit) && !f.reply && acked.Load() &&
+			f.req.(*kmsg.OffsetCommitRequest).Topics[0].Partitions[0].Offset > 1:
 			<-ctx.Done()
 		}
 		return false

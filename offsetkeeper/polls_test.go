@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http/httptest"
 	"runtime"
@@ -336,39 +337,73 @@ func TestOversizedBatchOfAnotherOwner(t *testing.T) {
 	})
 }
 
-// A hook that ends Run on what it is told, or a deploy within the grace, does not
-// hide the batch from Run's caller, and starts no record of the poll.
+// A hook or a log sink that ends Run on what it is told, or a deploy within the
+// grace, does not hide the batch from Run's caller, and starts no record of the poll.
 func TestCancelKeepsTheOversizedBatch(t *testing.T) {
-	for _, m := range pollModes {
-		t.Run(m.name, func(t *testing.T) {
-			t.Parallel()
-			b := testenv.Brokers(t)
-			topic, group := testenv.Topic(t, b, 2), testenv.Group(t)
-			testenv.Produce(t, b, big(topic, 0))
-			testenv.Produce(t, b, big(topic, 1))
-			cfg := streamConfig(b, topic, group, eager(kgo.MaxDecompressBatchBytes(64<<10))...)
-			m.set(&cfg)
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			var told atomic.Int32
-			var from time.Time
-			cfg.Hooks.OnPollError = func(e PollErrorEvent) {
-				if _, ok := errors.AsType[*kgo.ErrDecompressTooLarge](e.Err); ok {
-					if told.Add(1) == 1 {
-						from = time.Now()
+	for _, by := range []string{"the hook", "the log sink"} {
+		for _, m := range pollModes {
+			t.Run(by+"/"+m.name, func(t *testing.T) {
+				t.Parallel()
+				b := testenv.Brokers(t)
+				topic, group := testenv.Topic(t, b, 2), testenv.Group(t)
+				testenv.Produce(t, b, big(topic, 0))
+				testenv.Produce(t, b, big(topic, 1))
+				cfg := streamConfig(b, topic, group, eager(kgo.MaxDecompressBatchBytes(64<<10))...)
+				m.set(&cfg)
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				var told atomic.Int32
+				var from time.Time
+				cfg.Hooks.OnPollError = func(e PollErrorEvent) {
+					if _, ok := errors.AsType[*kgo.ErrDecompressTooLarge](e.Err); ok {
+						if told.Add(1) == 1 {
+							from = time.Now()
+						}
+						cancel()
 					}
-					cancel()
 				}
-			}
-			err := Run(ctx, cfg)
-			if told.Load() == 0 {
-				t.Fatalf("the hook was not told; Run = %v", err)
-			}
-			if took := time.Since(from); took >= pollGrace {
-				t.Errorf("Run ended %s after the cancel: it waited for the grace", took)
-			}
-			if n := strings.Count(fmt.Sprint(err), "nothing past this batch can be read"); n != int(told.Load()) {
-				t.Errorf("Run = %v names %d batches, the hook was told of %d", err, n, told.Load())
+				if by == "the log sink" { // which hears of it before the hook
+					cfg.Logger = slog.New(logHook(func(msg string) {
+						if msg == "offsetkeeper: fetch error" {
+							cancel()
+						}
+					}))
+				}
+				err := Run(ctx, cfg)
+				if told.Load() == 0 {
+					t.Fatalf("the hook was not told; Run = %v", err)
+				}
+				if took := time.Since(from); took >= pollGrace {
+					t.Errorf("Run ended %s after the cancel: it waited for the grace", took)
+				}
+				if n := strings.Count(fmt.Sprint(err), "nothing past this batch can be read"); n != int(told.Load()) {
+					t.Errorf("Run = %v names %d batches, the hook was told of %d", err, n, told.Load())
+				}
+			})
+		}
+	}
+}
+
+// Another failure of the same poll ends Run at once, and the batch is in the error.
+func TestOversizedBatchBesideAnotherFailure(t *testing.T) {
+	acl := error(kerr.TopicAuthorizationFailed)
+	for name, tc := range map[string]struct {
+		other kgo.Fetches
+		want  error
+	}{
+		"a permanent error past the grace": {errOn("t", -1, acl), acl},
+		"a log reset":                      {errOn("t", 1, &kgo.ErrDataLoss{Topic: "t", Partition: 1, ConsumedTo: 5, ResetTo: 3}), ErrLogReset},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := engine(t, newGated(), nil)
+			assign(w, 0, 1)
+			now := time.Now()
+			w.polledAt = now
+			w.faults = map[topicPart]pollFault{{"t", -1}: {cause: kerr.TopicAuthorizationFailed.Message, first: now.Add(-2 * pollGrace), last: now}}
+			w.admit(append(errOn("t", 0, &kgo.ErrDecompressTooLarge{Topic: "t", Offset: 7}), tc.other...))
+			err := w.shutdown()
+			if _, ok := errors.AsType[*kgo.ErrDecompressTooLarge](err); !ok || !errors.Is(err, tc.want) {
+				t.Errorf("Run's error %v, want the batch and %v", err, tc.want)
 			}
 		})
 	}
@@ -642,6 +677,39 @@ func TestGroupFull(t *testing.T) {
 			}
 			if n := len(log.lines("fetch error")); alone || err != nil || n != 0 {
 				t.Errorf("Run = %v with %d fetch errors: franz-go reports it now", err, n)
+			}
+		})
+	}
+}
+
+// Every join works and every offset fetch is refused, as with a Deny on the group's
+// Describe added while Run is up. franz-go then joins again and again, each time
+// into a new generation, and none of it is a session that works.
+func TestJoinThenRefused(t *testing.T) {
+	t.Parallel()
+	for _, m := range pollModes {
+		t.Run(m.name, func(t *testing.T) {
+			t.Parallel()
+			c, b, topic := faults(t, 1)
+			testenv.Produce(t, b, records(topic, 1)...)
+			var refused atomic.Int32
+			c.ControlKey(int16(kmsg.OffsetFetch), func(r kmsg.Request) (kmsg.Response, error, bool) {
+				c.KeepControl()
+				refused.Add(1)
+				req := r.(*kmsg.OffsetFetchRequest)
+				resp := req.ResponseKind().(*kmsg.OffsetFetchResponse)
+				resp.ErrorCode = kerr.GroupAuthorizationFailed.Code
+				for _, g := range req.Groups {
+					rg := kmsg.NewOffsetFetchResponseGroup()
+					rg.Group, rg.ErrorCode = g.Group, resp.ErrorCode
+					resp.Groups = append(resp.Groups, rg)
+				}
+				return resp, nil, true
+			})
+			cfg := streamConfig(b, topic, testenv.Group(t), eager()...)
+			m.set(&cfg)
+			if alone, err := endsAlone(t, cfg, 5*pollGrace); !alone || !errors.Is(err, kerr.GroupAuthorizationFailed) {
+				t.Errorf("Run ended by itself = %v with %v after %d refusals, want GROUP_AUTHORIZATION_FAILED", alone, err, refused.Load())
 			}
 		})
 	}
@@ -922,20 +990,23 @@ func TestPollStopPolicy(t *testing.T) {
 	for name, tc := range map[string]struct {
 		cause, mid kgo.Fetches
 		gen        int32 // from the middle on
+		offsets    int32 // sessions that got them in the middle
 		clears     bool
 	}{
-		"another cause":                 {errOn("t", 0, acl), errOn("t", 0, kerr.OffsetOutOfRange), 1, true},
-		"a transient error":             {errOn("t", 0, acl), errOn("t", 0, kerr.UnknownServerError), 1, true},
-		"a record of the partition":     {errOn("t", 0, acl), got(0), 1, true},
-		"a record beside the error":     {errOn("t", 0, acl), append(got(0), errOn("t", 0, acl)...), 1, true},
-		"a record of another partition": {errOn("t", 0, acl), got(1), 1, false},
-		"a record of the topic":         {errOn("t", -1, acl), got(1), 1, true},
-		"a record of any topic":         {group(sasl), got(1), 1, true},
-		"another partition's error":     {errOn("t", 0, acl), errOn("t", 1, kerr.UnknownServerError), 1, false},
-		"an empty poll":                 {errOn("t", 0, acl), nil, 1, false},
-		"a rebalance, partition":        {errOn("t", 0, acl), errOn("t", 0, acl), 2, true},
-		"a rebalance, topic":            {errOn("t", -1, acl), errOn("t", -1, acl), 2, false},
-		"a rebalance, client or group":  {group(kerr.GroupMaxSizeReached), group(kerr.GroupMaxSizeReached), 2, true}, // it joined
+		"another cause":                 {errOn("t", 0, acl), errOn("t", 0, kerr.OffsetOutOfRange), 1, 0, true},
+		"a transient error":             {errOn("t", 0, acl), errOn("t", 0, kerr.UnknownServerError), 1, 0, true},
+		"a record of the partition":     {errOn("t", 0, acl), got(0), 1, 0, true},
+		"a record beside the error":     {errOn("t", 0, acl), append(got(0), errOn("t", 0, acl)...), 1, 0, true},
+		"a record of another partition": {errOn("t", 0, acl), got(1), 1, 0, false},
+		"a record of the topic":         {errOn("t", -1, acl), got(1), 1, 0, true},
+		"a record of any topic":         {group(sasl), got(1), 1, 0, true},
+		"another partition's error":     {errOn("t", 0, acl), errOn("t", 1, kerr.UnknownServerError), 1, 0, false},
+		"an empty poll":                 {errOn("t", 0, acl), nil, 1, 0, false},
+		"a rebalance, partition":        {errOn("t", 0, acl), errOn("t", 0, acl), 2, 1, true},
+		"a rebalance, topic":            {errOn("t", -1, acl), errOn("t", -1, acl), 2, 1, false},
+		"a rebalance, client or group":  {group(kerr.GroupMaxSizeReached), group(kerr.GroupMaxSizeReached), 2, 1, true},
+		"a join refused its offsets":    {group(kerr.GroupAuthorizationFailed), group(kerr.GroupAuthorizationFailed), 2, 0, false},
+		"a turn in one generation":      {group(kerr.FencedInstanceID), group(kerr.FencedInstanceID), 1, 1, false},
 	} {
 		t.Run("mid/"+name, func(t *testing.T) {
 			stop := pollGrace + s
@@ -949,6 +1020,7 @@ func TestPollStopPolicy(t *testing.T) {
 				at, f, gen := time.Duration(i)*s, tc.cause, int32(1)
 				if at == half {
 					f = tc.mid
+					w.sessions.Add(tc.offsets)
 				}
 				if at >= half {
 					gen = tc.gen
@@ -962,6 +1034,20 @@ func TestPollStopPolicy(t *testing.T) {
 			at := time.Duration(i) * s
 			return at, w.pollStop(start.Add(at), -1, errOn("", -1, &kgo.ErrFirstReadEOF{}))
 		})
+	})
+	t.Run("a join that assigns nothing", func(t *testing.T) { // works, with no offsets to get
+		cl, err := kgo.NewClient()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cl.Close()
+		w := newWorker(Config{Logger: quietLogger()}, nil)
+		w.owner.Store(cl)
+		w.onAssigned(context.Background(), cl, nil)
+		w.onAssigned(context.Background(), cl, tpMap([]int32{0})) // its offsets come later
+		if n := w.sessions.Load(); n != 1 {
+			t.Errorf("%d sessions counted, want 1", n)
+		}
 	})
 	t.Run("old entries go", func(t *testing.T) { // a regex that keeps matching new topics
 		w, start := newWorker(Config{Logger: quietLogger()}, nil), time.Now()

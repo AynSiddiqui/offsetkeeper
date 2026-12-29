@@ -36,7 +36,7 @@ The headers `Run` writes to a dead letter are the same five as in v0.7.0.
 
 ### Changed
 
-- **A permanent consumer error stops `Run`.** With a wrong SASL password, a missing ACL on the group or a source topic, or a `kgo.InstanceID` another member holds, `Run` used to log a `Warn` every few seconds, stay alive and handle nothing. It now returns an error that wraps the cause, on every path, once polls have reported the same cause for the same partition, topic or group for 60s: about 70s after the first report with default options. A batch above `kgo.MaxDecompressBatchBytes` stops it too, because franz-go never reads past one: at once on the batch paths, and where the consumer streams 60s after the report, so that a group restarted on it still gets through its other records. A `Run` you cancel within those 60s returns that error, not nil. Errors that can heal by themselves, an unreachable broker among them, are still retried without end. Contract guarantee 23 lists the causes, and *Not promised* the errors franz-go does not report to a poll. What to check before you upgrade:
+- **A permanent consumer error stops `Run`.** With a wrong SASL password, a missing ACL on the group or a source topic, or a `kgo.InstanceID` another member holds, `Run` used to log a `Warn` every few seconds, stay alive and handle nothing. It now returns an error that wraps the cause, on every path, once polls have reported the same cause for the same partition, topic or group for 60s: about 70s after the first report with default options. A batch above `kgo.MaxDecompressBatchBytes` stops it too, because franz-go never reads past one: at once on the batch paths, and where the consumer streams 60s after the report, so that a group restarted on it still gets through its other records. A `Run` you cancel within those 60s, also from its logger or `OnPollError`, returns that error, not nil. Errors that can heal by themselves, an unreachable broker among them, are still retried without end. Contract guarantee 23 lists the causes, and *Not promised* the errors franz-go does not report to a poll. What to check before you upgrade:
   - a `kgo.ConsumeRegex` that matches a topic the client may not read stops `Run`, if the broker reports that topic: exclude it or grant the ACL;
   - a member that a full group (`group.max.size`) refuses stops instead of waiting for a place;
   - of two Runs with one `kgo.InstanceID`, one stops: the older one, or with KIP-848 the newer one;
@@ -45,7 +45,7 @@ The headers `Run` writes to a dead letter are the same five as in v0.7.0.
 
 - The examples `otel` and `stall` use v0.7.0 (#91). A compiled binary that came with that change is removed again (#94).
 
-- Tests only, with no effect on users: the settlement oracle now also judges the streaming engine (#93), and `TestCancelDuringDLQCheck` no longer depends on whether the group join or the DLQ check comes first.
+- Tests only, with no effect on users: the settlement oracle now also judges the streaming engine (#93), and `TestCancelDuringDLQCheck` no longer depends on whether the group join or the DLQ check comes first. `TestCrashAfterDLQAck` no longer hangs when the commit before the dead letter reaches the broker after the DLQ ack, and `TestRandomReset` no longer calls a record lost that guarantee 1 does not protect.
 
 ### Fixed
 
