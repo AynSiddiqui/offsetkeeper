@@ -88,7 +88,8 @@ cluster, Apache Kafka and Redpanda.
    `TestStreamCrossPollProgress`, `TestStreamingPartitionSerial` (internal).
 3. **Settlement.** A handler returning nil settles the record. An error is
    retried for at most `MaxAttempts` total attempts with doubling backoff,
-   unless wrapped in `Permanent`; a recovered panic counts as an error. An error
+   unless wrapped in `Permanent`; a recovered panic counts as an error,
+   `panic(nil)` under `GODEBUG=panicnil=1` included. An error
    wrapped in `Unavailable` marks an outage of something the handler needs, not
    a fault of the record, and wins over `Permanent` when an error carries both.
    Where the consumer streams, the record is repeated with doubling backoff
@@ -117,6 +118,7 @@ cluster, Apache Kafka and Redpanda.
    records stay committed.
    Proof: `TestNoCommitPastFailedRecord`, `TestFailedDLQPublishDoesNotSettleSource`,
    `TestPermanentSkipsRetries`, `TestHandlerPanicIsAnError`,
+   `TestHandlerPanicNilCompat`,
    `TestHandlerReturnOwnsSettlement`, `TestHandlerGoexitStopsRun`,
    `TestDLQProduceTimeoutStopsRun`, `TestLostPartitionDeadLetterKeepsOthers`,
    `TestDeadLetterFirstReadEOF` (kfake only), `TestUnavailableWraps`,
@@ -660,7 +662,9 @@ is guarantee 21.
     bounded by bytes (a streaming `ByPartition` at 4 MiB, either ordering with
     `Config.PartitionWindowBytes`), half its byte bound settled at the head, so
     a full window is freed as soon as its settled half is, not one 100ms floor
-    later. One
+    later. A pin (guarantee 1) that a partition's handlers wait for goes out at
+    once too: at the first record of an ownership, or at the first record after
+    a gap when nothing received before it is uncommitted. One
     background commit may be two concurrent requests, one for topics with an id
     and one for topics without. A commit is bounded at 10s; one that times out may or may not have
     been applied and advances nothing in `Run`.
@@ -919,6 +923,42 @@ is guarantee 21.
     `TestProgressRecreatedPaused`, `TestProgressSealedResetStopsPhase`,
     `TestBatchPathLogsIgnoredProgress`,
     `TestPinProgressConfirmedZero` (kfake only), `TestProgressIDMismatchResumes`.
+
+22. **Start checks.** On every path `Run` returns an error at start, before it
+    handles anything or writes a commit, for a configuration whose harm would
+    show only later. It reads the effective client options:
+    - **A subscription that would consume its own dead letters**, each of which
+      could fail again and be dead-lettered again without end: an entry of
+      `Config.Topics` equal to `DLQTopic`, or with `kgo.ConsumeRegex` a pattern
+      that matches it anywhere in the name, as franz-go and a KIP-848 broker
+      match, while no `kgo.ConsumeExcludeTopics` pattern does. With
+      `kgo.DefaultProduceTopicAlways` dead letters go to
+      `kgo.DefaultProduceTopic`, so that topic is the one checked.
+      `Config.Topics` replaces a `kgo.ConsumeTopics` in `ClientOpts`, and franz-go
+      refuses `kgo.ConsumePartitions` and `kgo.ShareGroup` beside a group. A
+      subscription your code changes later, through a `*kgo.Client` one of your
+      hooks or callbacks kept, is not checked.
+    - **`kgo.TransactionalID`**: dead letters are produced outside a transaction,
+      so the first one would fail.
+    - **A `kgo.WithContext` context that can be cancelled**: its cancel closes the
+      client before the final commit. Cancel the ctx given to `Run`.
+    - **A DLQ topic that does not exist.** `Run` asks the broker for the topic, and
+      stops if every answer is that it is unknown, or that its name is invalid. It
+      asks as often as franz-go does before it fails a record for an unknown topic
+      (`kgo.UnknownTopicRetries`, by default 5 times in about 3s), which gives a
+      topic just created time to reach every broker. It asks with topic creation
+      off. The check is skipped with `kgo.AllowAutoTopicCreation`, where the first
+      dead letter creates the topic, and with `kgo.UnknownTopicRetries(-1)`. Any other
+      outcome lets `Run` start, and the first dead letter then decides
+      (guarantee 3): an authorization error, an unreachable broker, no answer
+      within 5s. An unanswered request delays the start by those 5s, and by up to
+      `kgo.RequestTimeoutOverhead` (10s) if the broker answers nothing behind it
+      on the same connection. A cancel ends the check like any shutdown.
+
+    Proof: `TestDLQSubscriptionRejected`, `TestDLQSubscriptionAccepted`,
+    `TestClientOptsRejected`, `TestMissingDLQStopsStart`, and on kfake only:
+    `TestDLQCheckInconclusiveStarts`, `TestMissingDLQAutoCreated`,
+    `TestCancelDuringDLQCheck`.
 
 ## Not promised
 

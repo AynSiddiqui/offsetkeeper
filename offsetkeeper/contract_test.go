@@ -368,16 +368,25 @@ func TestFailedDLQPublishDoesNotSettleSource(t *testing.T) {
 	e, ctx := harness.NewEnv(t, 1), harness.Ctx(t)
 	e.Produce(t, "r", 3)
 	var c harness.Calls
+	deleted := make(chan struct{})
 	cfg := e.Cfg(func(_ context.Context, rec *kgo.Record) error {
 		c.Add(rec, "")
+		select {
+		case <-deleted:
+		case <-ctx.Done():
+		}
 		if rec.Offset == 1 {
 			return harness.ErrBoom
 		}
 		return nil
 	})
-	cfg.DLQTopic = e.Topic + ".dlq-missing" // never created
+	cfg.DLQTopic = testenv.Topic(t, e.Brokers, 1) // there at the start, gone by the first dead letter
 	cfg.ClientOpts = append(cfg.ClientOpts, kgo.UnknownTopicRetries(1))
-	err := harness.Start(t, ctx, cfg).Wait(t, harness.WaitFor)
+	run := harness.Start(t, ctx, cfg)
+	run.Until(t, "the first handler call", func() bool { return c.Total() > 0 })
+	testenv.DeleteTopic(t, e.Brokers, cfg.DLQTopic)
+	close(deleted)
+	err := run.Wait(t, harness.WaitFor)
 	if err == nil {
 		t.Fatal("Run returned nil though the DLQ write failed")
 	}

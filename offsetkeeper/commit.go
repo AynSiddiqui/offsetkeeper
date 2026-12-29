@@ -374,7 +374,9 @@ func (w *worker) wake() {
 // commitLoop is the committer goroutine: a background attempt per wake, at most
 // one per commitFloor and one per commitRetry while a prefix stays uncommitted,
 // and at once when w.urgent says a window just reached half full of settled
-// records. It ends with the Run's ctx.
+// records, or that a partition's handlers wait for a pin: at the first record of
+// an ownership, or after a gap that nothing uncommitted precedes. It ends with
+// the Run's ctx.
 func (w *worker) commitLoop() {
 	retry := time.NewTimer(commitRetry)
 	retry.Stop()

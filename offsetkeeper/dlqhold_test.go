@@ -557,9 +557,20 @@ func TestDLQHoldUnknownTopicStops(t *testing.T) {
 	_, brokers, topic := faults(t, 1)
 	testenv.Produce(t, brokers, keyed(topic, 0, "x0")...)
 	cfg := streamConfig(brokers, topic, testenv.Group(t), kgo.UnknownTopicRetries(1), kgo.MetadataMinAge(10*time.Millisecond))
-	cfg.DLQTopic, cfg.MaxAttempts, cfg.HoldDLQ = "no-such-dlq", 1, true
-	cfg.Handler = func(context.Context, *kgo.Record) error { return errors.New("boom") }
+	cfg.DLQTopic, cfg.MaxAttempts, cfg.HoldDLQ = testenv.Topic(t, brokers, 1), 1, true
+	started, deleted := make(chan struct{}), make(chan struct{})
+	cfg.Handler = func(ctx context.Context, _ *kgo.Record) error {
+		close(started) // one record, one attempt
+		select {
+		case <-deleted:
+		case <-ctx.Done():
+		}
+		return errors.New("boom")
+	}
 	r := launch(t, cfg, nil)
+	eventually(t, "the handler", func() bool { return isClosed(started) })
+	testenv.DeleteTopic(t, brokers, cfg.DLQTopic) // after the start check
+	close(deleted)
 	select {
 	case <-r.done:
 		if err := r.err; err == nil || !strings.Contains(err.Error(), "dead-letter") || !errors.Is(err, kerr.UnknownTopicOrPartition) {

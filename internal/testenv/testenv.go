@@ -159,6 +159,25 @@ func Topic(t testing.TB, brokers []string, partitions int32) string {
 	return topic
 }
 
+// DeleteTopic deletes topic and waits until the broker no longer knows it.
+func DeleteTopic(t testing.TB, brokers []string, topic string) {
+	t.Helper()
+	adm := kadm.NewClient(client(t, brokers))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	resp, err := adm.DeleteTopic(ctx, topic)
+	if err == nil {
+		err = resp.Err
+	}
+	if err != nil {
+		t.Fatalf("delete topic %s: %v", topic, err)
+	}
+	Eventually(t, 30*time.Second, func() bool {
+		have, err := adm.ListTopics(ctx, topic)
+		return err == nil && !have.Has(topic)
+	}, "topic "+topic+" to be gone")
+}
+
 // AwaitPartitions waits until the broker lists a leader for each of topic's
 // partitions partitions. Call it after kadm.CreatePartitions: that returns once
 // the controller accepts, so a producer may still see the old partition count.
