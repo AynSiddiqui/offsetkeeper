@@ -978,7 +978,7 @@ is guarantee 21.
       name is valid. Any other outcome lets `Run` start, and the first dead letter
       then decides (guarantee 3): an authorization error, an unreachable broker, no
       answer within 5s. The client can join the group before the check ends, and a
-      refused `Run` then takes partitions from the other members until it leaves. An
+      refused `Run` can then take partitions from the other members until it leaves. An
       unanswered request delays the start by those 5s, and by up to
       `kgo.RequestTimeoutOverhead` (10s) if the broker answers nothing behind it
       on the same connection. A cancel ends the check like any shutdown.
