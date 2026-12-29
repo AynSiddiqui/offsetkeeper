@@ -311,3 +311,73 @@ func TestReplayAllConflictingCheckpointReply(t *testing.T) {
 		})
 	}
 }
+
+// TestCheckReplayRanges covers the refusal a bulk replay makes before it
+// publishes anything: the preview's own classification decides. Past-end and
+// inconsistent ranges are refused, naming the topic and the partition; unset,
+// resume, equal-end and retention-past ranges pass.
+func TestCheckReplayRanges(t *testing.T) {
+	cases := []struct {
+		name string
+		rr   replayRanges
+		want string // substring the error must contain; empty passes
+	}{
+		{
+			name: "no checkpoint",
+			rr:   replayRanges{start: map[int32]int64{0: 0}, end: map[int32]int64{0: 3}, from: map[int32]int64{0: 0}},
+		},
+		{
+			name: "checkpoint within the range",
+			rr:   replayRanges{start: map[int32]int64{0: 0}, end: map[int32]int64{0: 6}, saved: map[int32]int64{0: 3}, from: map[int32]int64{0: 3}},
+		},
+		{
+			// A checkpoint at End is caught up, not an anomaly.
+			name: "checkpoint at the end",
+			rr:   replayRanges{start: map[int32]int64{0: 0}, end: map[int32]int64{0: 3}, saved: map[int32]int64{0: 3}, from: map[int32]int64{0: 3}},
+		},
+		{
+			// Retention moved the start past the checkpoint: the run proceeds
+			// with the retention warning and starts at Start.
+			name: "retention past the checkpoint",
+			rr:   replayRanges{start: map[int32]int64{0: 4}, end: map[int32]int64{0: 6}, saved: map[int32]int64{0: 2}, from: map[int32]int64{0: 4}},
+		},
+		{
+			name: "checkpoint past the end",
+			rr:   replayRanges{start: map[int32]int64{0: 0}, end: map[int32]int64{0: 3}, saved: map[int32]int64{0: 9}, from: map[int32]int64{0: 9}},
+			want: "partition 0: replay checkpoint 9 is past the log end 3",
+		},
+		{
+			name: "checkpoint for a partition the bounds do not know",
+			rr: replayRanges{
+				start: map[int32]int64{0: 0}, end: map[int32]int64{0: 2},
+				saved: map[int32]int64{0: 1, 1: 5}, from: map[int32]int64{0: 1},
+			},
+			want: "partition 1: the replay range is inconsistent",
+		},
+		{
+			name: "end below start",
+			rr:   replayRanges{start: map[int32]int64{0: 5}, end: map[int32]int64{0: 3}, from: map[int32]int64{0: 5}},
+			want: "partition 0: the replay range is inconsistent",
+		},
+		{
+			// The first anomaly in partition order is the one named.
+			name: "first anomaly in partition order",
+			rr: replayRanges{
+				start: map[int32]int64{0: 0, 2: 0}, end: map[int32]int64{0: 1, 2: 1},
+				saved: map[int32]int64{0: 4, 2: 5}, from: map[int32]int64{0: 4, 2: 5},
+			},
+			want: "partition 0: replay checkpoint 4 is past the log end 1",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkReplayRanges(tc.rr, "dlq")
+			switch {
+			case tc.want == "" && err != nil:
+				t.Errorf("checkReplayRanges(%+v) = %v, want nil", tc.rr, err)
+			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+				t.Errorf("checkReplayRanges(%+v) = %v, want an error containing %q", tc.rr, err, tc.want)
+			}
+		})
+	}
+}
