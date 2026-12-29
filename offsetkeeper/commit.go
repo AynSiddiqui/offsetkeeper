@@ -60,32 +60,42 @@ func (c claim) route() int {
 func claimsOf(parts []*part) (cs []claim) {
 	for _, p := range parts {
 		if k := prefixLen(p.window); k > 0 && !p.sealed {
-			c := claim{p: p, topicID: p.topicID, epoch: p.window[k-1].rec.LeaderEpoch, ev: commitEvent(p.window, k, nil)}
-			if p.atGap(k) { // one past the last settled record is below the log start
-				c.epoch, c.ev.Offset = -1, p.gap
-			}
+			at := commitRecord(p.window, p.held, k, p.skips)
+			c := claim{p: p, topicID: p.topicID, epoch: at.LeaderEpoch, ev: commitEvent(p.window, k, nil)}
+			c.ev.Offset = at.Offset + 1
 			cs = append(cs, c)
-		} else if (p.pin || p.atGap(0)) && !p.sealed && len(p.window) > 0 {
-			// The pin: the group has no checkpoint for this partition, so commit the
-			// offset of the first record received before any handler runs. It settles
+		} else if !p.sealed && len(p.window) > 0 && (p.pin || p.skips && p.confirmed && p.committed < p.window[0].rec.Offset) {
+			// The pin: the group's checkpoint, if any, does not reach the first
+			// record received that is not settled, so commit its offset. It settles
 			// no record: Records stays 0.
 			r := p.window[0].rec
-			cs = append(cs, claim{p: p, topicID: p.topicID, epoch: -1, ev: CommitEvent{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset}})
+			cs = append(cs, claim{p: p, topicID: p.topicID, epoch: r.LeaderEpoch, ev: CommitEvent{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset}})
 		}
 	}
 	return cs
 }
 
-// atGap reports whether the first record of p past its k settled ones is the one
-// received after a gap that no commit of this era has crossed. mu is held.
-func (p *part) atGap(k int) bool {
-	if p.gap <= p.committed {
-		return false
+// commitRecord returns the record a commit of items[:k], k > 0, goes one past: the
+// last of them, or under a reset that can skip the offset just before the next
+// record received, in items or held. Run never receives the offsets between the
+// two (transaction markers, aborted, compacted or deleted records), and once the
+// log start passes a checkpoint there, the next start skips that record.
+func commitRecord(items, held []*item, k int, skips bool) *kgo.Record {
+	last, rest := items[k-1].rec, items[k:]
+	if len(rest) == 0 {
+		rest = held
 	}
-	if k < len(p.window) {
-		return p.window[k].rec.Offset == p.gap
+	if !skips || len(rest) == 0 || rest[0].rec.Offset == last.Offset+1 {
+		return last
 	}
-	return len(p.held) > 0 && p.held[0].rec.Offset == p.gap
+	return before(rest[0].rec)
+}
+
+// before returns a record to commit r's own offset by, as a commit goes one past
+// the record it is given. It keeps r's leader epoch: the one before a gap can end
+// inside it, and the next start would then take the checkpoint for data loss.
+func before(r *kgo.Record) *kgo.Record {
+	return &kgo.Record{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset - 1, LeaderEpoch: r.LeaderEpoch}
 }
 
 // current returns the current era of every owned partition. mu is held.

@@ -79,13 +79,13 @@ func (w *worker) onRevoked(ctx context.Context, cl *kgo.Client, revoked map[stri
 }
 
 // takeLocked tears down the current eras of partitions, to be drained and then
-// committed. Their held records are never admitted. mu is held.
+// committed. Their held records are never admitted; the final commit reads the
+// first one's offset. mu is held.
 func (w *worker) takeLocked(partitions map[string][]int32) (parts []*part) {
 	for topic, ns := range partitions {
 		for _, n := range ns {
 			if p := w.parts[topicPart{topic, n}]; p != nil {
 				w.teardown(p)
-				p.held = nil
 				parts = append(parts, p)
 			}
 		}

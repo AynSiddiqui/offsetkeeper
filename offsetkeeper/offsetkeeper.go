@@ -188,9 +188,10 @@ type Config struct {
 	// restart redelivers from it (Not promised). Only records at or after a
 	// confirmed pin are protected, per partition, so until the confirmation a
 	// latest-offset policy can still skip, and retention moving the log start
-	// past the checkpoint can still skip. A checkpoint the log start has passed
-	// counts as none under every reset but AtStart and RewindOffset, at a
-	// restart or mid-run (docs/CONTRACT.md, guarantee 1). An
+	// past the checkpoint can still skip. Under every reset but AtStart and
+	// RewindOffset a checkpoint below the first record received counts as none,
+	// and a commit goes over a gap to the next record received, at a restart or
+	// mid-run (docs/CONTRACT.md, guarantee 1). An
 	// AdjustFetchOffsetsFn decides the
 	// start itself and sends no pin. The default policy resumes at or before
 	// the unsettled record and sends no pin.
@@ -906,11 +907,10 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 		w.cfg.Logger.Warn("offsetkeeper: Config.MaxConcurrency is below the partitions of one poll", "max_concurrency", w.cfg.MaxConcurrency, "partitions", len(byPart))
 	}
 
-	if pins := w.unpinned(byPart, logStarts(fetches)); len(pins) > 0 {
+	if pins := w.unpinned(byPart); len(pins) > 0 {
 		first := make([]*kgo.Record, 0, len(pins))
 		for tp := range pins {
-			// commitConfirmed commits one past the record it is given.
-			first = append(first, &kgo.Record{Topic: tp.topic, Partition: tp.partition, Offset: byPart[tp][0].Offset - 1, LeaderEpoch: -1})
+			first = append(first, before(byPart[tp][0]))
 		}
 		if err := w.commitBatch(ctx, first, false); err != nil {
 			return fmt.Errorf("offsetkeeper: commit: %w", err)
@@ -964,7 +964,7 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 	for i, pb := range parts {
 		prefix[i] = prefixLen(pb.items)
 		if k := prefix[i]; k > 0 {
-			toCommit = append(toCommit, pb.items[k-1].rec)
+			toCommit = append(toCommit, commitRecord(pb.items, nil, k, w.pinsStale))
 		}
 		for _, l := range pb.lanes {
 			if l.err != nil {
@@ -982,7 +982,9 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 		if w.cfg.Hooks.OnCommit != nil {
 			for i, pb := range parts {
 				if k := prefix[i]; k > 0 {
-					safeHook(w, "OnCommit", w.cfg.Hooks.OnCommit, commitEvent(pb.items, k, cerr))
+					ev := commitEvent(pb.items, k, cerr)
+					ev.Offset = commitRecord(pb.items, nil, k, w.pinsStale).Offset + 1
+					safeHook(w, "OnCommit", w.cfg.Hooks.OnCommit, ev)
 				}
 			}
 		}
@@ -992,30 +994,21 @@ func (w *worker) batch(ctx context.Context, fetches kgo.Fetches) error {
 
 // unpinned returns the partitions of byPart whose restart could skip what this
 // poll brought: no checkpoint and a start policy that can skip, or a checkpoint
-// below the log start, out of range again at the next start, and such a reset.
-func (w *worker) unpinned(byPart map[topicPart][]*kgo.Record, starts map[topicPart]int64) map[topicPart]bool {
+// below the first record, out of range once the log start passes it, and such a
+// reset.
+func (w *worker) unpinned(byPart map[topicPart][]*kgo.Record) map[topicPart]bool {
 	if !w.pins && !w.pinsStale || len(byPart) == 0 {
 		return nil
 	}
 	known := w.cl.CommittedOffsets()
 	out := map[topicPart]bool{}
-	for tp := range byPart {
+	for tp, recs := range byPart {
 		at, ok := known[tp.topic][tp.partition]
-		if !ok && w.pins || ok && w.pinsStale && at.Offset < starts[tp] {
+		if !ok && w.pins || ok && w.pinsStale && at.Offset < recs[0].Offset {
 			out[tp] = true
 		}
 	}
 	return out
-}
-
-// logStarts is each polled partition's highest log start.
-func logStarts(fetches kgo.Fetches) map[topicPart]int64 {
-	starts := map[topicPart]int64{}
-	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
-		tp := topicPart{fp.Topic, fp.Partition}
-		starts[tp] = max(starts[tp], fp.LogStartOffset)
-	})
-	return starts
 }
 
 // commitBatch gives a live batch a separate, bounded wait for kgo to finish
