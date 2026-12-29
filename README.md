@@ -17,7 +17,7 @@
 - **Key-ordered concurrency, opt in.** With `Ordering: ByKey`, distinct keys of a partition run concurrently and each key stays in order. See [Key-ordered concurrency](#key-ordered-concurrency).
 - **Redrive from the command line.** `offsetkeeper dlq list` and `dlq replay`. Apache-2.0, built on [franz-go](https://github.com/twmb/franz-go).
 
-**Status:** v0.7.0. Before v1.0.0 the API may change in a minor release; the [changelog](CHANGELOG.md) says when.
+**Status:** v0.8.0. Before v1.0.0 the API may change in a minor release; the [changelog](CHANGELOG.md) says when.
 
 ```bash
 go get github.com/AynSiddiqui/offsetkeeper/offsetkeeper
@@ -135,7 +135,7 @@ Both are Java; notes checked 2026-12-02.
 
 **Plan for these limits.** `ByKey` streams by default; `ByPartition` streams only when you set `Config.PartitionWindow`, and otherwise keeps the batch behaviour of v0.6.0 and before. Where the consumer streams, `Run` returns an error when a commit fails with an error franz-go would not retry, or when a shutdown's final commit fails — a refusal because ownership moved is only logged; run it under a supervisor. A streaming revoke's final commit that fails transiently — a retriable code, no answer by the deadline, or a dropped connection — does not stop `Run`: it is logged, up to `PartitionWindow` records per revoked partition run again under the next owner — though a successor with no checkpoint and a log-end reset can skip the revoked records — and a fatal code still stops `Run`. What survives a broker outage in a committed streaming Run is transient background commit errors and fetch outages, not a pending dead letter: on the batch paths a dead letter still unanswered 10s after the 30s DLQ deadline ends its wait with an error, and where the consumer streams `Run` waits until the DLQ answers, franz-go fails the record or the drain abandons it — unless you set `Config.HoldDLQ`, where the consumer streams it is held instead: `Run` goes on, the record stays unsettled and its partition's commit waits for the DLQ ack, `Progress` shows dead-letter and a `Warn` logs when the hold starts, at the 30s deadline, then about every 30s per held record, at most one per 10s per partition ownership, naming err only when the hold saw one; the DLQ's own refusal is franz-go's to keep, so set `kgo.WithLogger` to see the cause; the hold ends with the era, an ack already in when the try ends may still settle the record and one arriving later settles nothing, and a lost or revoked era's held dead letters can stay in franz-go's buffer until the DLQ answers and land later as duplicates. If the Run loses its group session, up to `PartitionWindow` records per partition run again, with an intact checkpoint and a retained log. A DLQ produce that fails transiently is retried with a fresh record within its 30s deadline, so a dead letter can be written twice; `kgo.RecordRetries` can be outlasted by up to 30s, or longer while franz-go cannot safely fail the record. The dead-letter retry also applies to the batch path: every transient error is retried there, and a first-read EOF joins them once franz-go retries it itself — once any broker of this client has answered, and for at most a minute per broker; `kgo.AlwaysRetryEOF` extends the retry. Commit retry and tolerance are streaming-only: the batch path (the default for `ByPartition`, and the fallback for `ByKey` under an eager or `kgo.ServerSideBalancer` balancer, or a partition callback of yours in `ClientOpts`) finishes one poll before the next and still returns an error when a commit fails or times out. An outage hold has the same split: where the consumer streams, an `Unavailable` record is repeated until it works, returns an ordinary error or its era ends. It blocks its own lane, and its whole partition once `PartitionWindow` fills behind it. Each held key of a `ByKey` Run probes on its own, behind its share of `max(1, MaxConcurrency/4)` probe tokens and with waits randomized in `[d/2, d]` of the doubling, so many held keys neither take every `MaxConcurrency` slot (first tries take no token, and at `MaxConcurrency` 1 the cap gains nothing) nor probe a down service in lockstep; the cap covers live eras only, so an abandoned handler that ignores the cancel can overlap a new probe; the held-try "handler reports an outage" line goes at most once per 10s per partition ownership, naming how many tries it suppressed. A handler whose outage timeout is slow still holds its slot while probing, so handlers need short timeouts, and a recovered key can wait behind the slow probes of others, up to about (held keys ahead / tokens) × one probe; a record wrongly marked unavailable blocks its lane until someone sees `RetryEvent.Unavailable` or the lag. On the batch paths an `Unavailable` error is counted like any other and `Run` returns it after the last attempt. `Run` logs one warning per partition, ownership and log start when it resumes a partition above the offsets already known for it: "log start is past the last known checkpoint, possible replay gap". A streaming era compares with the last offset it received, a fresh one with the group's committed offset, so a rebalance onto a partition another member advanced does not warn, and records already held in memory are not reported. It stays silent for a compaction gap, a first start and a normal resume. The warning is an offset comparison that cannot see inside the gap: a transactional topic whose gap held only control markers or aborted records can warn falsely, and a partition whose unread records were all deleted (the log is empty and kgo strips it) stays silent. A topic that does not exist or a broker unreachable at the start can still be silent, and no dedicated alert is guaranteed. On brokers without `OffsetCommit` v10 (Apache Kafka 3.9, Redpanda v26.2), stop consumers before you delete and recreate a topic: a late commit can skip records of the new one. With v10 too, before the coordinator applies a recreation, guarantee 17 does not establish whether a commit can move the recreated topic's offset.
 
-Also plan for these:
+Also plan for these ([known issues](CHANGELOG.md#known-issues) of v0.8.0):
 
 - **A permanent consumer error stops the whole `Run`.** A wrong SASL password, a missing ACL or a `kgo.InstanceID` another member holds does after about a minute, and a batch above `kgo.MaxDecompressBatchBytes` at once, even if only one topic or partition is affected ([guarantee 23](docs/CONTRACT.md)). A restart meets the same error until you fix it, so restart with a delay (but see `ErrLogReset` below). `Config.Hooks.OnPollError` reports each error a poll returns before that.
 - **Not every permanent error reaches `Run`.** franz-go does not report some of them, or only once ([the list](docs/CONTRACT.md#not-promised)): `Run` then stays alive and handles nothing from what the error affects. Alert on consumer group lag.
@@ -168,7 +168,7 @@ Measured during v0.7.0 development, on commit f101481 (streaming `ByPartition` w
 Install the CLI tool:
 
 ```bash
-go install github.com/AynSiddiqui/offsetkeeper/cmd/offsetkeeper@v0.7.0
+go install github.com/AynSiddiqui/offsetkeeper/cmd/offsetkeeper@v0.8.0
 
 # Or, from a checkout:
 go install ./cmd/offsetkeeper
@@ -221,11 +221,11 @@ offsetkeeper dlq replay -brokers localhost:9092 -topic my-topic.dlq -rate 50
 offsetkeeper dlq replay -brokers localhost:9092 -topic my-topic.dlq -partition 0 -offset 42
 
 # Restrict the destinations a replay may publish to (repeatable or
-# comma-separated); a record naming another topic stops the replay
+# comma-separated, from v0.8.0); a record naming another topic stops the replay
 offsetkeeper dlq replay -brokers localhost:9092 -topic my-topic.dlq -allow-topic my-topic
 
 # Skip records with no offsetkeeper.source.topic header instead of stopping
-# at the first; the run exits 1 when it skipped any
+# at the first; the run exits 1 when it skipped any (from v0.8.0)
 offsetkeeper dlq replay -brokers localhost:9092 -topic my-topic.dlq -skip-missing-route
 
 # Preview what a bulk replay would publish, without changing anything

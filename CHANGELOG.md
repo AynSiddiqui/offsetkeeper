@@ -4,10 +4,25 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ## [Unreleased]
 
-**Upgrade note.** No existing exported identifier changed. `Hooks` gained the field `OnPollError`: a `Hooks` literal without field names no longer compiles, so name the fields. These things change for a `Run` you do not reconfigure:
+## [v0.8.0] - 2026-12-30
 
-- **`Run` returns permanent consumer errors**, where v0.7.0 logged them and stayed alive. One topic the client may not read, or one oversized batch, now stops every partition of that `Run`, and a restart meets it again. Before you upgrade, look for `offsetkeeper: fetch error` in your logs, and check that the supervisor restarts with a delay. See *Changed* for the cases that surprise: a `kgo.ConsumeRegex` that matches topics you may not read, a group at its maximum size, and two members with one `kgo.InstanceID`.
-- **`Run` returns `ErrLogReset` when a committed offset is above the log end**, where v0.7.0 read on from wherever the reset policy says. Before you upgrade, compare each group's offsets with the log ends: a group that was moved to another cluster, or whose topic was deleted and recreated, can hold such an offset. Do not let the supervisor restart `Run` after this error. See *Fixed*.
+**Upgrade note.** No existing exported identifier changed. The new ones are `Hooks.OnPollError`, `PollErrorEvent` and `ErrLogReset`. `Hooks` has one more field, so a `Hooks` literal without field names no longer compiles: name the fields. These things change even if you reconfigure nothing:
+
+- **`Run` returns errors it only logged before.** v0.7.0 logged them as `offsetkeeper: fetch error` and stayed alive. `Run` now stops at the first report of a batch above `kgo.MaxDecompressBatchBytes`, and once polls have reported one of these causes for 60s:
+  - an authorization failure of a source topic or the group;
+  - a refused SASL login, mechanism or state;
+  - a `kgo.InstanceID` another member holds;
+  - a group that is full, or refuses the member's protocol, assignor, session timeout, group id or regular expression;
+  - an unsupported version, an invalid request or an invalid topic name;
+  - an offset out of range under a `kgo.NoResetOffset` reset;
+  - a compression type or message format the broker cannot serve;
+  - until the client has joined its group: a TLS certificate it does not trust, or a connection the broker closes unanswered.
+
+  One affected topic or partition stops the whole `Run`, and a restart meets the error again. Before you upgrade, look for `offsetkeeper: fetch error` in your logs, and check that the supervisor restarts with a delay. *Changed* names the cases that surprise.
+- **`Run` returns `ErrLogReset` when a committed offset is above the log end**, where v0.7.0 read on from wherever the reset policy says. Before you upgrade, compare each group's offsets with the log ends: a group that was moved to another cluster, or whose topic was deleted and recreated, can hold such an offset. Do not let the supervisor restart `Run` after this error. The check asks the partition leaders at every assignment, which can delay it by up to 5s. See *Fixed*.
+- **`dlq replay` no longer strips every `offsetkeeper.` header.** When a dead letter was itself dead-lettered, the replay removes the last set of five headers and keeps the complete sets before it. See *Fixed*. The new flags `-allow-topic` and `-skip-missing-route` change nothing until you pass them.
+
+The headers `Run` writes to a dead letter are the same five as in v0.7.0.
 
 ### Added
 
@@ -28,6 +43,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
   - a `kgo.NoResetOffset` reset stops `Run` on an offset out of range;
   - a `Run` started while a load balancer accepts connections and closes them stops after about 70s. Once it has joined its group, it waits such an outage out.
 
+- The examples `otel` and `stall` use v0.7.0 (#91). A compiled binary that came with that change is removed again (#94).
+
+- Tests only, with no effect on users: the settlement oracle now also judges the streaming engine (#93), and `TestCancelDuringDLQCheck` no longer depends on whether the group join or the DLQ check comes first.
+
 ### Fixed
 
 - **A committed offset above the log end no longer skips records silently.** When a log lost its tail and the group's offset carried no leader epoch that franz-go could check, `Run` read on from the reset policy with no error, and once the log had grown past the offset a restart skipped the records below it. `Run` now compares the group's offsets with the log ends at every assignment and returns an error, on every path and under every reset policy. This costs one `ListOffsets` round per assignment, and up to 5s for partitions whose leader does not answer. A `kgo.OnOffsetsFetched` or `kgo.AdjustFetchOffsetsFn` in `ClientOpts` takes the check away. It cannot see a log that has already grown past the offset. Contract guarantee 24 has the recovery steps.
@@ -39,6 +58,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 ### Security
 
 - **`dlq replay` destinations can now be restricted.** Whoever can write to the DLQ topic could choose where a replay's credentials write, by forging `offsetkeeper.source.topic`; `-allow-topic` restricts the destinations to the topics you name. Restricting write access to the DLQ topic as you do for its source topics is still the defence that needs no flag.
+
+### Known issues
+
+v0.8.0 fixes the first two known issues of v0.7.0, except for the cases in the first two entries here:
+
+- **Not every permanent error reaches `Run`.** franz-go reports some errors to no poll, or only once, such as an oversized batch it meets while the partition's fetch is paused. `Run` then stays alive and handles nothing from what the error affects. Contract "Not promised" has the list. Alert on consumer group lag.
+- **A log that has grown past the group's offset again hides the loss.** `Run` stops only while the log is shorter than the offset. If the offset carries no leader epoch and new records have passed it before a member is assigned the partition, `Run` skips the records below it, with no error. The same can happen if no leader answered the check, or if your `ClientOpts` took it away. After a log loses data, stop the group and compare its offsets with the log ends before you start `Run`.
+- **Two `Run` calls that start at once must not share one `kgo.ProducerBatchCompression` option.** franz-go v1.22.5 writes to the codec list whenever it creates a client, so sharing that list is a data race, also through two options built from one slice. Give each `Run` its own option and codecs, for example `kgo.ProducerBatchCompression(slices.Clone(codecs)...)`.
+- **Without `-allow-topic`, `dlq replay` writes to whatever topic the record names**, with the tool's own credentials. Anyone who can write to the DLQ topic can therefore make a replay write to any topic those credentials can write to. Pass the flag, restrict write access to the DLQ topic as you do for its source topics, and give the replay credentials write access to those topics only.
+- **Streaming `ByKey` has no byte bound by default.** A partition is bounded by `PartitionWindow` records (1000 by default) plus one held poll, whatever their size. Set `Config.PartitionWindowBytes`.
+- Where the consumer streams (`ByKey` by default, `ByPartition` with `Config.PartitionWindow`), `Run` can stop with an error when a commit fails with an error franz-go would not retry, or when a shutdown's final commit fails (guarantees 17 and 18). On the batch path it returns an error when a commit fails or times out (guarantee 5). Run it under a supervisor that restarts it, except after `ErrLogReset`.
+- Where the consumer streams, a `kgo.PreCommitFnContext` of yours does not run on commits and cannot veto them. It does on the batch path.
+- With default reset and client logging, `Run` can be silent when a topic does not exist, or when no broker is reachable at the start. The warning about records deleted before they were handled can miss a partition whose log is empty, and can be wrong on a transactional topic. Alert on consumer group lag as well.
 
 ## [v0.7.0] - 2026-12-29
 
@@ -293,7 +325,8 @@ First release.
 - `offsetkeeper dlq list` (streams rows, escapes free text) and `offsetkeeper dlq replay` (one record, or every record not yet replayed), with `-tls` and a 15s connection check.
 - `CONTRACT.md`, with a named test for every guarantee. Contract and edge-case suites run on kfake, Apache Kafka and Redpanda.
 
-[Unreleased]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.8.0...HEAD
+[v0.8.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.7.0...v0.8.0
 [v0.7.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.6.0...v0.7.0
 [v0.6.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.5.0...v0.6.0
 [v0.5.0]: https://github.com/AynSiddiqui/offsetkeeper/compare/v0.4.1...v0.5.0

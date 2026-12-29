@@ -234,13 +234,23 @@ func answerCode(e *kerr.Error) dlqAnswer {
 	}
 }
 
-// answerNever holds every answer until the test ends.
-func answerNever(t *testing.T, c *kfake.Cluster) dlqAnswer {
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) }) // runs before the cluster's own cleanup
+// answerNever holds every answer until release is called or the test ends.
+func answerNever(t *testing.T, c *kfake.Cluster) (answer dlqAnswer, release func()) {
+	held := make(chan struct{})
+	release = sync.OnceFunc(func() { close(held) })
+	t.Cleanup(release) // runs before the cluster's own cleanup
 	return func(int64, *kmsg.MetadataRequest) (kmsg.Response, error) {
-		c.SleepControl(func() { <-release })
+		c.SleepControl(func() { <-held })
 		return nil, nil
+	}, release
+}
+
+// onLeave runs once its client has written a LeaveGroup.
+type onLeave func()
+
+func (f onLeave) OnBrokerWrite(_ kgo.BrokerMetadata, key int16, _ int, _, _ time.Duration, _ error) {
+	if key == int16(kmsg.LeaveGroup) {
+		f()
 	}
 }
 
@@ -293,7 +303,7 @@ func TestDLQCheckInconclusiveStarts(t *testing.T) {
 				testenv.Produce(t, brokers, records(topic, 1)...)
 				answer := tc.answer
 				if answer == nil {
-					answer = answerNever(t, c)
+					answer, _ = answerNever(t, c)
 				}
 				asks := answerDLQ(t, c, dlq, answer)
 				cfg := streamConfig(brokers, topic, testenv.Group(t))
@@ -335,7 +345,7 @@ func TestMissingDLQStopsAtLimit(t *testing.T) {
 				t.Parallel()
 				c, brokers, topic := faults(t, 1)
 				testenv.Produce(t, brokers, records(topic, 1)...)
-				never := answerNever(t, c)
+				never, _ := answerNever(t, c)
 				answerDLQ(t, c, "dlq", func(ask int64, req *kmsg.MetadataRequest) (kmsg.Response, error) {
 					if tc.silent && ask > 2 {
 						return never(ask, req)
@@ -569,12 +579,17 @@ func TestCancelDuringDLQCheck(t *testing.T) {
 			t.Run(name+"/"+m.name, func(t *testing.T) {
 				t.Parallel()
 				c, brokers, topic := faults(t, 1)
+				cfg := streamConfig(brokers, topic, testenv.Group(t))
 				answer := answerCode(kerr.UnknownTopicOrPartition)
 				if name == "no answer" {
-					answer = answerNever(t, c)
+					// Run leaves only after the check. If it had joined, its LeaveGroup
+					// waits behind the held answer on the same connection, for up to
+					// leaveTimeout: let it through, so that took is the check's time.
+					var release func()
+					answer, release = answerNever(t, c)
+					cfg.ClientOpts = append(cfg.ClientOpts, kgo.WithHooks(onLeave(release)))
 				}
 				asks := answerDLQ(t, c, "dlq", answer)
-				cfg := streamConfig(brokers, topic, testenv.Group(t))
 				m.set(&cfg)
 				cfg.DLQTopic = "dlq"
 				if name == "unreachable broker" {
