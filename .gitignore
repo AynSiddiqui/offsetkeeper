@@ -8,3 +8,6 @@ go.work.sum
 # Histories the oracle writes when a scenario fails.
 test/oracle/testdata/failed/
 dist/
+# binaries `go build` leaves in the example modules
+/examples/otel/otel
+/examples/stall/stall
