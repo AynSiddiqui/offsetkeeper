@@ -770,6 +770,9 @@ func sparse(t *testing.T, name string, e harness.Env, o offsetkeeper.Ordering, n
 // check that no cfg opt sets kgo.OnPartitionsAssigned or an eager balancer.
 func TestStreamingRunsStream(t *testing.T) {
 	t.Parallel()
+	if testenv.ConsumerProtocol() {
+		t.Skip("KIP-848 has only the batch path")
+	}
 	eachOrdering(t, func(t *testing.T, o offsetkeeper.Ordering) {
 		e := harness.NewEnv(t, 2)
 		h := newHistory(t, "streaming_runs_stream", e, o)
