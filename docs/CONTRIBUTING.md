@@ -59,7 +59,8 @@ BREAKING CHANGE: what breaks and how to migrate.   (only when it does)
   "Re-run jobs" reuses the old text: push a commit or close and reopen the PR.
 - Scheduled, not on PRs: `nightly` (race tests, four jobs of `-count=5`,
   then the lane and hook tests, failing if fewer than 19 of them ran; and
-  `TestSoak`, one job per mode) and a weekly `govulncheck`.
+  `TestSoak`, one job per mode; and the randomized fault tests, one job per
+  variant) and a weekly `govulncheck`.
 
 ## Review
 - One logical change per PR. Small PRs get reviewed; large ones get split.
@@ -107,6 +108,13 @@ Full rules and sources: [STYLE.md](STYLE.md). The short list:
 - KIP-848 probe: add `OFFSETKEEPER_GROUP_PROTOCOL=consumer` (Kafka 4.4) and
   run `-run TestConsumerProtocolProbe -v ./offsetkeeper/`; the log shows what
   the broker says about the group.
+- `TestRandomReset` (randomized reset and network faults) and `TestRandomDLQ`
+  (randomized dead-letter faults) skip unless `OFFSETKEEPER_RANDOM_N` is set.
+  Rerun one seed — a failing run prints its seed — with
+  `OFFSETKEEPER_RANDOM_N=1 OFFSETKEEPER_RANDOM_FROM=<seed> go test -race -count=1 -run 'TestRandomReset$' ./offsetkeeper/`,
+  adding `OFFSETKEEPER_RANDOM_CUTS=1` or `OFFSETKEEPER_RANDOM_848=1` for those
+  variants.
+- `TestRandomDLQ` reruns the same way with `-run 'TestRandomDLQ$'`.
 - Each test uses a unique topic and group (`internal/testenv`) so tests never
   share state.
 - Say "real-broker untested" in the PR if you did not run the broker suites.

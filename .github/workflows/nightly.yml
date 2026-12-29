@@ -61,3 +61,36 @@ jobs:
           go test -race -count=1 -v -run 'TestSoak$' -timeout=25m ./offsetkeeper/ | tee soak.log
           # A skip, or -run matching nothing, still exits 0.
           grep -q '^--- PASS: TestSoak ' soak.log
+  fuzz:
+    # Randomized fault fuzz (TestRandomReset, TestRandomDLQ): 120 seeds per
+    # variant. Seeds come from the run id, so nights differ and "Re-run failed
+    # jobs" repeats them. A failing seed is printed by the test; replay it:
+    #   OFFSETKEEPER_RANDOM_N=1 OFFSETKEEPER_RANDOM_FROM=<seed> go test -race -run 'TestRandomReset$' -timeout=5m ./offsetkeeper/
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [reset, cuts, dlq, dlq-848]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version: "1.27.x"}
+      - name: randomized fuzz
+        env:
+          OFFSETKEEPER_RANDOM_N: "120"
+        run: |
+          set -euo pipefail
+          export OFFSETKEEPER_RANDOM_FROM=$((GITHUB_RUN_ID % 100000))
+          echo "fuzz seeds $OFFSETKEEPER_RANDOM_FROM..$((OFFSETKEEPER_RANDOM_FROM + OFFSETKEEPER_RANDOM_N - 1)), variant ${{ matrix.variant }}"
+          case '${{ matrix.variant }}' in
+            reset) name=TestRandomReset; parallel=12 ;;
+            cuts) name=TestRandomReset; parallel=12; export OFFSETKEEPER_RANDOM_CUTS=1 ;;
+            dlq) name=TestRandomDLQ; parallel=22 ;;
+            dlq-848) name=TestRandomDLQ; parallel=22; export OFFSETKEEPER_RANDOM_848=1 ;;
+            *) echo "unknown variant" >&2; exit 1 ;;
+          esac
+          go test -race -count=1 -parallel "$parallel" -v -run "^${name}\$" -timeout=25m ./offsetkeeper/ | tee fuzz.log
+          # A skip, or -run matching nothing, still exits 0.
+          grep -q "^--- PASS: ${name} " fuzz.log
