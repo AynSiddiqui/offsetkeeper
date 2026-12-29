@@ -223,7 +223,10 @@ cluster, Apache Kafka and Redpanda.
    committed, and a replayed record is processed once more. On replay, records
    are produced to their original source topic with the partition chosen by the
    broker partitioner, and all headers prefixed with `offsetkeeper.` are
-   reserved and stripped before replaying. Replay is subject to topic retention
+   reserved and stripped before replaying, with one exception: in a dead letter
+   of a dead letter, each complete earlier set (the five headers in a row, as
+   the dead-letter write appends them) survives, so the record's next replay
+   still finds its route. Replay is subject to topic retention
    (expired records cannot be replayed) and consumer group offset expiry (an
    expired `offsetkeeper-replay.<topic>` group offset may duplicate a retained
    queue). `offsetkeeper dlq replay`
@@ -260,7 +263,17 @@ cluster, Apache Kafka and Redpanda.
    checkpoint at the log end is caught up and is not refused. The destination is
    the topic the record's `offsetkeeper.source.topic` header names; replay checks
    that name against nothing, so whoever can write to the DLQ topic chooses where
-   the replay's credentials write.
+   the replay's credentials write. `-allow-topic topic` (repeatable,
+   comma-separated) restricts that choice: a record whose route names a topic
+   outside the list stops the replay with an error before it is published, on
+   the bulk and the single-record path, and even with `-skip-missing-route`;
+   without the flag the behaviour is unchanged. `-skip-missing-route` (bulk
+   only) makes a bulk replay pass a record with no `offsetkeeper.source.topic`
+   header instead of stopping at the first: it reports the record on stderr,
+   moves the checkpoint past it and goes on, and the run exits 1 when it
+   skipped any; without the flag the replay stops at the first such record and
+   the checkpoint stays before it. Skipped records neither count towards
+   `-limit` nor wait for `-rate`.
    Proof:
    `TestReplayAllRefusesImpossibleCheckpoint`, `TestCheckReplayRanges`,
    `TestReplayRetentionWarning`, `TestReplayMidRunWarning`,
@@ -272,7 +285,11 @@ cluster, Apache Kafka and Redpanda.
    `TestReplayEndsWhileOtherLookupFails`, `TestReplaySurvivesListOffsetsFault`,
    `TestReplayPartialDeletionReplaysRest`,
    `TestListDryRunSingleReplayKeepWaiting`,
-   `TestReplayAllConflictingCheckpointReply`.
+   `TestReplayAllConflictingCheckpointReply`,
+   `TestReplayAllSkipMissingRoute`, `TestReplayAllSkipIsNotPaced`,
+   `TestReplayAllAllowTopics`, `TestEdgeRecordShapes_ReservedHeaders`,
+   `TestReplayChainedDLQStripsOnlyLastSet`, `TestStripReservedLastSet`,
+   `TestSkipMissingRouteFlag`, `TestAllowTopicFlag`.
    `ReplayOne` is independent of `ReplayAll`'s tracking (group
    `offsetkeeper-replay.<topic>`): it does not move that group's offset, so a
    later `ReplayAll` replays the same record again if it is still uncheckpointed

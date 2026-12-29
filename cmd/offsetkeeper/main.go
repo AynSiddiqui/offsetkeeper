@@ -33,20 +33,45 @@ var previewTimeout = 30 * time.Second
 // shorten it.
 var previewRowCap = 10_000
 
-// dryRun is -dry-run: a bool flag that accepts only the bare form or
-// -dry-run=true, and only once. The value is not echoed on rejection: it may
-// be a misplaced password.
-type dryRun struct{ seen bool }
+// onceFlag is a bool flag that accepts only the bare form or =true, and only
+// once: -dry-run and -skip-missing-route. The value is not echoed on
+// rejection: it may be a misplaced password.
+type onceFlag struct {
+	name string
+	seen bool
+}
 
-func (d *dryRun) String() string { return "true" }
+func (o *onceFlag) String() string { return "true" }
 
-func (d *dryRun) IsBoolFlag() bool { return true }
+func (o *onceFlag) IsBoolFlag() bool { return true }
 
-func (d *dryRun) Set(v string) error {
-	if d.seen || v != "true" {
-		return errors.New("value for -dry-run: only the bare flag or -dry-run=true is accepted, at most once")
+func (o *onceFlag) Set(v string) error {
+	if o.seen || v != "true" {
+		return fmt.Errorf("value for -%[1]s: only the bare flag or -%[1]s=true is accepted, at most once", o.name)
 	}
-	d.seen = true
+	o.seen = true
+	return nil
+}
+
+// topicList is -allow-topic: a repeatable, comma-separated list of destination
+// topics. It counts its own parses, like intFlag, so a spelling the flag
+// package took as another flag's value never reaches Set and the surplus is
+// refused before connecting.
+type topicList struct {
+	seen   int
+	topics []string
+}
+
+func (l *topicList) String() string { return strings.Join(l.topics, ",") }
+
+func (l *topicList) Set(v string) error {
+	for _, t := range strings.Split(v, ",") {
+		if t = strings.TrimSpace(t); t == "" {
+			return errors.New("value for -allow-topic: every comma-separated topic name must be non-empty")
+		}
+		l.topics = append(l.topics, t)
+	}
+	l.seen++
 	return nil
 }
 
@@ -272,6 +297,14 @@ const errSwallowedLimit = "error: -limit was taken as another flag's value; pass
 // errSwallowedRate is the same refusal for -rate, which paces a bulk replay.
 const errSwallowedRate = "error: -rate was taken as another flag's value; pass it on its own, as -rate N or -rate=N, with a bulk replay"
 
+// errSwallowedSkip is the same refusal for -skip-missing-route, which bounds a
+// bulk replay.
+const errSwallowedSkip = "error: -skip-missing-route was taken as another flag's value; pass it on its own, as -skip-missing-route or -skip-missing-route=true, with a bulk replay"
+
+// errSwallowedAllowTopic is the same refusal for -allow-topic, which restricts
+// a live replay's destinations.
+const errSwallowedAllowTopic = "error: -allow-topic was taken as another flag's value; pass it on its own, as -allow-topic topic or -allow-topic=topic, with a live replay"
+
 // intFlag is an int flag that counts its own parses, because a spelling the
 // flag package took as another flag's value never reaches Set: runDLQReplay
 // matches the count against the arguments' spellings and refuses a surplus
@@ -304,9 +337,11 @@ func (m *intFlag) Set(v string) error {
 const errSwallowedDryRunList = "error: -dry-run was taken as another flag's value; dlq list has no -dry-run flag; to preview a replay, use dlq replay -dry-run"
 
 func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	fs := initFlagSet("dlq replay", "offsetkeeper dlq replay -brokers <brokers> -topic <topic> [-partition <partition> -offset <offset>] [-limit N] [-rate N] [-dry-run] [-max-rows N] "+connUsage+"\n\n"+
+	fs := initFlagSet("dlq replay", "offsetkeeper dlq replay -brokers <brokers> -topic <topic> [-partition <partition> -offset <offset>] [-limit N] [-rate N] [-skip-missing-route] [-allow-topic topic] [-dry-run] [-max-rows N] "+connUsage+"\n\n"+
 		"-dry-run previews a bulk replay without publishing, committing or joining anything. It accepts only the bare -dry-run or -dry-run=true, once, and rejects -partition and -offset with it. -max-rows N bounds the rows the preview prints (positive, -dry-run only). It prints the per-partition ranges and their candidate records; a live replay refuses to run while any range is past-end or inconsistent. A completed scan with no anomaly exits 0, anything else is incomplete and exits 1, and a usage error exits 2.\n"+
-		"-limit N stops a bulk replay after N records; the next replay resumes at the following record. -rate N spaces the record publishes to at most N per second, the first at once. Both are bulk only: they refuse -partition, -offset and -dry-run, and zero, negative, repeated or non-integer values exit 2 before connecting.", stderr)
+		"-limit N stops a bulk replay after N records; the next replay resumes at the following record. -rate N spaces the record publishes to at most N per second, the first at once. Both are bulk only: they refuse -partition, -offset and -dry-run, and zero, negative, repeated or non-integer values exit 2 before connecting.\n"+
+		"-skip-missing-route makes a bulk replay skip, report and move the checkpoint past records with no "+dlq.HeaderSourceTopic+" header instead of stopping at the first; the run exits 1 when it skipped any. Bulk only: it refuses -partition, -offset and -dry-run.\n"+
+		"-allow-topic topic restricts the destinations a live replay publishes to: a record naming another topic stops the replay before it is published. Repeat the flag or comma-separate the names. It applies to the bulk and the single replay, and refuses -dry-run.", stderr)
 	brokers := fs.String("brokers", "", "comma-separated Kafka broker addresses (required)")
 	topic := fs.String("topic", "", "DLQ topic name (required)")
 	conn := addConnFlags(fs)
@@ -316,10 +351,14 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	fs.Var(limit, "limit", "records the bulk replay stops after; the next replay resumes at the following record (positive; bulk only)")
 	rate := &intFlag{}
 	fs.Var(rate, "rate", "the bulk replay's record publishes per second at most, the first at once (positive; bulk only)")
+	skip := &onceFlag{name: "skip-missing-route"}
+	fs.Var(skip, "skip-missing-route", "bulk replay skips and reports records with no "+dlq.HeaderSourceTopic+" header, moving the checkpoint past them, and exits 1 when it skipped any (bulk only)")
+	allow := &topicList{}
+	fs.Var(allow, "allow-topic", "destination topics a live replay may publish to; repeat or comma-separate (bulk and single replay)")
 	maxRows := &intFlag{value: previewRowCap}
 	fs.Var(maxRows, "max-rows", "rows -dry-run prints at most (positive; -dry-run only)")
-	var dry dryRun
-	fs.Var(&dry, "dry-run", "preview a bulk replay, read-only: accepts only -dry-run or -dry-run=true, once; bulk only")
+	dry := &onceFlag{name: "dry-run"}
+	fs.Var(dry, "dry-run", "preview a bulk replay, read-only: accepts only -dry-run or -dry-run=true, once; bulk only")
 	if !parseFlags(fs, args) {
 		return 2
 	}
@@ -356,6 +395,18 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	if n := flagSpellings(args, "rate"); n > rate.seen {
 		fmt.Fprintln(stderr, errSwallowedRate)
+		return 2
+	}
+	parsedSkip := 0
+	if skip.seen {
+		parsedSkip = 1
+	}
+	if flagSpellings(args, "skip-missing-route") > parsedSkip {
+		fmt.Fprintln(stderr, errSwallowedSkip)
+		return 2
+	}
+	if n := flagSpellings(args, "allow-topic"); n > allow.seen {
+		fmt.Fprintln(stderr, errSwallowedAllowTopic)
 		return 2
 	}
 
@@ -407,10 +458,11 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		fs.Usage()
 		return 2
 	}
-	// -limit and -rate pace the bulk replay only, once each, with a positive
-	// count: a usage error, refused before connecting.
-	if (limitSet || rateSet) && (partitionSet || offsetSet || dry.seen) {
-		fmt.Fprintln(stderr, "error: -limit and -rate pace bulk replay only: drop -partition, -offset and -dry-run")
+	// -limit, -rate and -skip-missing-route change a bulk replay only, once
+	// each, with a positive count where they take one: a usage error, refused
+	// before connecting.
+	if (limitSet || rateSet || skip.seen) && (partitionSet || offsetSet || dry.seen) {
+		fmt.Fprintln(stderr, "error: -limit, -rate and -skip-missing-route apply to bulk replay only: drop -partition, -offset and -dry-run")
 		fs.Usage()
 		return 2
 	}
@@ -431,6 +483,13 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	if rateSet && rate.value <= 0 {
 		fmt.Fprintln(stderr, "error: -rate must be positive")
+		fs.Usage()
+		return 2
+	}
+	// -allow-topic restricts a live replay only: the preview publishes nothing,
+	// so the list would change nothing there.
+	if allow.seen > 0 && dry.seen {
+		fmt.Fprintln(stderr, "error: -allow-topic applies to a live replay only: drop -dry-run")
 		fs.Usage()
 		return 2
 	}
@@ -462,15 +521,27 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	defer cl.Close()
 
 	if partitionSet {
-		if err := dlq.ReplayOne(ctx, cl, *topic, int32(*partition), *offset); err != nil {
+		if err := dlq.ReplayOne(ctx, cl, *topic, int32(*partition), *offset, allow.topics...); err != nil {
 			return fail(stderr, err, withSASL)
 		}
 		return printReplayed(stdout, stderr, 1, 0, false)
 	}
 
+	skipped := 0
+	// The skip callback exists only with the flag: without it a record with no
+	// source route stops the replay, as before.
+	var skipCB func(dlq.Entry)
+	if skip.seen {
+		skipCB = func(e dlq.Entry) {
+			skipped++
+			fmt.Fprintf(stderr, "warning: %s %d/%d has no %s header; skipped\n", e.Record.Topic, e.Record.Partition, e.Record.Offset, dlq.HeaderSourceTopic)
+		}
+	}
 	n, err := dlq.ReplayAllOpts(ctx, cl, *topic, dlq.ReplayOpts{
-		Limit: limit.value,
-		Rate:  rate.value,
+		Limit:            limit.value,
+		Rate:             rate.value,
+		AllowTopics:      allow.topics,
+		SkipMissingRoute: skipCB,
 		// Offsets the replay had not reached are gone once the log start has
 		// passed them: name them before the run resumes, and again while it
 		// runs if the log start moves past the read. Retention and
@@ -496,7 +567,15 @@ func runDLQReplay(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		}
 		return fail(stderr, err, withSASL)
 	}
-	return printReplayed(stdout, stderr, n, limit.value, limitSet || rateSet)
+	code := printReplayed(stdout, stderr, n, limit.value, limitSet || rateSet)
+	if skipped > 0 {
+		// Non-zero, so a supervisor never reads a skipped run as a clean one.
+		code = 1
+		if _, err := fmt.Fprintf(stdout, "skipped %d record(s) with no %s header\n", skipped, dlq.HeaderSourceTopic); err != nil {
+			fmt.Fprintf(stderr, "offsetkeeper: %v\n", err)
+		}
+	}
+	return code
 }
 
 // errPreviewCap stops the scan when the row cap is reached; the result is
