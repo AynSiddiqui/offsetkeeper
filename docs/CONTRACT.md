@@ -48,9 +48,10 @@ cluster, Apache Kafka and Redpanda.
    the commit that settles those carries its offset, or a pin follows a commit
    already sent. On a topic with transactions or compaction this costs up to one
    more commit per gap, and on the batch paths one more that stops `Run` when it
-   fails. Each such commit carries the leader epoch of the record it names. A
-   crash before that commit is confirmed, or a stop while a record received
-   before the gap is still unsettled, can still skip the records after the gap
+   fails. Each such commit carries the leader epoch of the record it names, where
+   OffsetCommit v6 or later is in use. A crash before that commit is confirmed, a
+   stop while a record received before the gap is still unsettled, or a stop before
+   any record arrives after the gap, can still skip the records after the gap
    (Not promised). The surviving records below a reset are still skipped. With a
    checkpoint at the first record received, with an `AdjustFetchOffsetsFn`, or
    on the default policy, no pin is sent. Retention can still skip records, with
@@ -61,7 +62,8 @@ cluster, Apache Kafka and Redpanda.
    `TestStaleCheckpointMidRunGap`, `TestStaleCheckpointGapInFlight`, `TestStaleCheckpointGapUnsettled`,
    `TestStaleCheckpointOtherResets`, `TestStaleCheckpointSafeResets`
    (kfake only), `TestGapRedelivers`, `TestGapLeaderEpoch`, `TestGapHeldAtStop`,
-   `TestGapCommitInFlight` (kfake only), `TestGapClaims` (internal),
+   `TestGapCommitInFlight`, `TestGapLaneOutlivesPop` (kfake only),
+   `TestGapClaims`, `TestNextWaitsForPin` (internal),
    `TestPinGatesDispatch`, `TestPinRefusedIsRetried`,
    `TestPinIsolation`, `TestPinRevokeCarriesPin`, `TestPinPendingShutdown`,
    `TestPinPendingRevoke`, `TestPinNotSent`, `TestPinStartPolicy`,
@@ -225,7 +227,8 @@ cluster, Apache Kafka and Redpanda.
    (expired records cannot be replayed) and consumer group offset expiry (an
    expired `offsetkeeper-replay.<topic>` group offset may duplicate a retained
    queue). `offsetkeeper dlq replay`
-   without `-partition`/`-offset` (the CLI only; `ReplayAll` reports nothing)
+   without `-partition`/`-offset` (the CLI only; `ReplayAll` reports nothing),
+   unless it refuses the run (below),
    warns on stderr for each partition whose saved replay checkpoint is below
    the retained log start, naming the topic, the partition, the checkpoint,
    the log start and the number of offsets below it, before it replays
@@ -279,8 +282,9 @@ cluster, Apache Kafka and Redpanda.
 
    `offsetkeeper dlq replay -limit N` stops a bulk replay after N records the
    broker acked and the replay checkpoint recorded, printing that more records
-   may remain; the next replay resumes per partition at the record after that
-   partition's checkpoint. `-rate N` spaces the start of the run's record publishes to
+   may remain; the next replay resumes each partition at its saved checkpoint,
+   which is the offset after the last record replayed, or at the log start if that
+   is later. `-rate N` spaces the start of the run's record publishes to
    at most N per second (the client's own retries of a record are not paced): the first record publishes at once, each later one
    waits on a timer that ends with the run's context, the wait runs from
    just before the previous publish, and pacing adds no final delay; a
@@ -306,8 +310,9 @@ cluster, Apache Kafka and Redpanda.
    `max(start, saved)`) and is advisory, not a reservation: it prints each
    partition's start, saved, end and effective range with a status (`resume`,
    `first-or-expired-or-unavailable`, `retention-past-checkpoint`, `past-end`,
-   `inconsistent`), then the records the replay would publish with their
-   decoded route — `source=partition/offset`, or `?` when a coordinate is not
+   `inconsistent`), then the candidate records of each effective range (a
+   live replay publishes none of them if any partition is `past-end` or
+   `inconsistent`) with their decoded route — `source=partition/offset`, or `?` when a coordinate is not
    valid — never payloads, keys or raw broker errors. A 30-second
    deadline and a row cap bound the scan: the cap is 10,000 rows by default,
    adjustable with `-max-rows N` (positive, `-dry-run` only; `-max-rows`
@@ -739,6 +744,7 @@ is guarantee 21.
     `TestMixedIdentityCommitsSeparately`, `TestForcedZeroIDTakeover`,
     `TestStreamingStaticMembershipFenced`, `TestCommitErrorRearms`,
     `TestHalfWindowSettledCommitsAtOnce`, `TestHalfByteBoundSettledCommitsAtOnce`,
+    `TestPinSkipsCommitFloor` (internal),
     `TestWindowBytesGapDoesNotResignal`, `TestWindowBytesGapDoesNotSpinCommits`,
     `TestCommitFatalErrorStopsRun`, `TestTransientCommitErrors`,
     `TestPermanentDialClassification`, `TestFirstReadEOFClassification`,
@@ -938,36 +944,48 @@ is guarantee 21.
     show only later. It reads the effective client options:
     - **A subscription that would consume its own dead letters**, each of which
       could fail again and be dead-lettered again without end: an entry of
-      `Config.Topics` equal to `DLQTopic`, or with `kgo.ConsumeRegex` a pattern
+      `Config.Topics` equal to `DLQTopic`, which is refused whatever `ClientOpts`
+      excludes or redirects, or with `kgo.ConsumeRegex` a pattern
       that matches it anywhere in the name, as franz-go and a KIP-848 broker
       match, while no `kgo.ConsumeExcludeTopics` pattern does. With
       `kgo.DefaultProduceTopicAlways` dead letters go to
-      `kgo.DefaultProduceTopic`, so that topic is the one checked.
+      `kgo.DefaultProduceTopic`, so that topic is checked too, here and below, and
+      log lines and errors about a dead letter name it.
       `Config.Topics` replaces a `kgo.ConsumeTopics` in `ClientOpts`, and franz-go
       refuses `kgo.ConsumePartitions` and `kgo.ShareGroup` beside a group. A
       subscription your code changes later, through a `*kgo.Client` one of your
       hooks or callbacks kept, is not checked.
-    - **`kgo.TransactionalID`**: dead letters are produced outside a transaction,
-      so the first one would fail.
+    - **`kgo.TransactionalID` with a `DLQTopic`**: dead letters are produced
+      outside a transaction, so the first one would fail. Without a `DLQTopic`
+      `Run` produces nothing and accepts it.
     - **A `kgo.WithContext` context that can be cancelled**: its cancel closes the
       client before the final commit. Cancel the ctx given to `Run`.
     - **A DLQ topic that does not exist.** `Run` asks the broker for the topic, and
       stops if every answer is that it is unknown, or that its name is invalid. It
       asks as often as franz-go does before it fails a record for an unknown topic
       (`kgo.UnknownTopicRetries`, by default 5 times in about 3s), which gives a
-      topic just created time to reach every broker. It asks with topic creation
-      off. The check is skipped with `kgo.AllowAutoTopicCreation`, where the first
-      dead letter creates the topic, and with `kgo.UnknownTopicRetries(-1)`. Any other
-      outcome lets `Run` start, and the first dead letter then decides
-      (guarantee 3): an authorization error, an unreachable broker, no answer
-      within 5s. An unanswered request delays the start by those 5s, and by up to
+      topic just created time to reach every broker, but for 5s at most: with a
+      larger budget it stops then, if there was an answer and every one was that.
+      The question never creates the topic. Metadata v4 and later can say so;
+      where the client's `kgo.MaxVersions` or the broker allows only an older
+      version, on which a broker with auto-creation creates any topic a request
+      names, `Run` does not name the topic and learns nothing. The check is skipped
+      with `kgo.UnknownTopicRetries(-1)` and with `kgo.AllowAutoTopicCreation`,
+      where the first dead letter creates the topic if the broker allows it and the
+      name is valid. Any other outcome lets `Run` start, and the first dead letter
+      then decides (guarantee 3): an authorization error, an unreachable broker, no
+      answer within 5s. The client joins the group before the check ends, so a
+      refused `Run` can take partitions from the other members until it leaves. An
+      unanswered request delays the start by those 5s, and by up to
       `kgo.RequestTimeoutOverhead` (10s) if the broker answers nothing behind it
       on the same connection. A cancel ends the check like any shutdown.
 
     Proof: `TestDLQSubscriptionRejected`, `TestDLQSubscriptionAccepted`,
-    `TestClientOptsRejected`, `TestMissingDLQStopsStart`, and on kfake only:
-    `TestDLQCheckInconclusiveStarts`, `TestMissingDLQAutoCreated`,
-    `TestCancelDuringDLQCheck`.
+    `TestClientOptsRejected`, `TestMissingDLQStopsStart`,
+    `TestDLQQuestionNamesNoTopicBelowV4` (internal), and on kfake only:
+    `TestMissingDLQStopsAtLimit`, `TestDLQCheckInconclusiveStarts`,
+    `TestDLQCheckNeverCreates`, `TestMissingDLQAutoCreated`,
+    `TestCancelDuringDLQCheck`, `TestDeadLetterNamesRealTopic`.
 
 ## Not promised
 
@@ -977,9 +995,14 @@ is guarantee 21.
   `RewindOffset`). If retention or `DeleteRecords` moves the log start past the
   stored offset, a restart resumes where the reset says and skips the records in
   between, received or not, with no error. Offsets that are never delivered
-  (aborted records, transaction markers, compacted records) do not cause this by
-  themselves: a confirmed commit over such a gap names the record after it
-  (guarantee 1). What remains:
+  (aborted records, transaction markers, compacted records) make this possible
+  with no unread record deleted, since the stored offset can be one of them. Once a
+  record is received after such a gap, a confirmed commit over the gap names that
+  record (guarantee 1). What remains:
+  - a stop before any record arrives after the gap. A transactional topic ends in a
+    marker whenever its last transaction is complete, so this is its normal idle
+    state: records written while `Run` is down are skipped if the log start passes
+    that marker before the restart;
   - a crash, a lost partition or a failed final commit before the commit that
     crosses the gap is confirmed;
   - a stop while a record received before the gap is unsettled, since no commit
@@ -991,15 +1014,18 @@ is guarantee 21.
   The default reset resumes at the log start instead, so it skips nothing that is
   still in the log.
 - **Redelivery from a checkpoint above the log end that carries no leader
-  epoch.** Another tool can commit one, and it ends up above the log end when the
-  log loses its tail. The first fetch is then out of range: under the default
+  epoch.** Another tool can commit one, and so does `Run` where `kgo.MaxVersions`
+  or the broker limits OffsetCommit below v6 (guarantee 20 allows v1 and later), or
+  where the record has no epoch. It ends up above the log end when the log loses
+  its tail. The first fetch is then out of range: under the default
   reset `Run` resumes at the log start, but the checkpoint stays where it is until
   the first commit. If the log grows past it before that, a restart resumes at the
   checkpoint and skips the records below it, handled or not, with no error,
-  whatever the reset policy. The commits `Run` sends carry the leader epoch of the
-  record they name; with one, franz-go can detect the loss and guarantee 19
-  applies. After a log loses data, compare the group's offsets with the log end
-  before you start `Run`.
+  whatever the reset policy. Otherwise the commits `Run` sends carry the leader
+  epoch of the record they name; with one, and OffsetFetch v5 and
+  OffsetForLeaderEpoch v2 on client and broker, franz-go can detect the loss and
+  guarantee 19 applies. After a log loses data, compare the group's offsets with
+  the log end before you start `Run`.
 - **Returning a permanent consumer error.** An error franz-go reports from a
   join, a fetch or metadata is logged at `Warn` (`offsetkeeper: fetch error`) and
   `Run` goes on, whether or not it can heal: a wrong SASL password, a missing ACL

@@ -138,11 +138,13 @@ type Config struct {
 	// 30s; 0 means 100ms. See MaxAttempts for the budget it must fit in.
 	Backoff time.Duration
 	// DLQTopic "" means Run returns the error instead of dead-lettering. Run
-	// rejects a subscription that would consume it: an entry of Topics equal to
-	// it, or with kgo.ConsumeRegex a pattern that matches it and no
-	// kgo.ConsumeExcludeTopics pattern that does. Create it first: Run returns an
-	// error at start if the broker says it does not exist, unless ClientOpts has
-	// kgo.AllowAutoTopicCreation (docs/CONTRACT.md, guarantee 22).
+	// rejects an entry of Topics equal to it, whatever ClientOpts says, and with
+	// kgo.ConsumeRegex a pattern that matches it and no kgo.ConsumeExcludeTopics
+	// pattern that does. Create it first: Run returns an error at start if the
+	// broker says it does not exist, unless ClientOpts has
+	// kgo.AllowAutoTopicCreation (docs/CONTRACT.md, guarantee 22). With
+	// kgo.DefaultProduceTopicAlways dead letters go to kgo.DefaultProduceTopic
+	// instead: the checks, the log lines and the errors then name that topic.
 	DLQTopic string
 	// HoldDLQ holds a dead letter the DLQ has not acknowledged, where the
 	// consumer streams, with no 30s produce deadline: the produce stays outstanding, one record at a time, retried
@@ -174,8 +176,8 @@ type Config struct {
 	Logger  *slog.Logger // nil means slog.Default()
 	// ClientOpts are extra kgo options (TLS, SASL, tuning). offsetkeeper appends
 	// its own group, commit and rebalance opts last, so those cannot be undone.
-	// Run rejects kgo.TransactionalID, and a kgo.WithContext context that can be
-	// cancelled: to stop Run, cancel its own ctx (guarantee 22).
+	// Run rejects kgo.TransactionalID beside a DLQTopic, and a kgo.WithContext
+	// context that can be cancelled: to stop Run, cancel its own ctx (guarantee 22).
 	// Setting a partition callback or an eager balancer keeps the consumer on
 	// the batch path (see ByKey). Where the consumer streams, a commit that
 	// fails as franz-go would not retry stops Run: for example an EOF on a
@@ -541,10 +543,11 @@ type partBatch struct {
 // kgo.MaxVersions caps OffsetCommit below v1 or omits it, or if a kgo.MinVersions
 // in ClientOpts replaces the OffsetCommit v1 minimum Run sets (add OffsetCommit
 // v1 to it): v0 carries no member or generation (docs/CONTRACT.md, guarantee 20).
-// So it does for a subscription that would consume its own dead letters, a
-// kgo.TransactionalID, a kgo.WithContext context that can be cancelled, and a
-// DLQTopic the broker says does not exist; it waits up to 5s for that answer and
-// starts without one (guarantee 22).
+// So it does for a kgo.WithContext context that can be cancelled and, with a
+// DLQTopic, for a subscription that would consume its own dead letters, a
+// kgo.TransactionalID, and a topic every answer of the broker calls unknown or
+// invalid; it waits up to 5s for those answers and starts without one
+// (guarantee 22).
 // It also stops on a log reset that kgo reports with *kgo.ErrDataLoss, and its
 // error wraps that. On the batch paths this is a reset with ResetTo below
 // ConsumedTo, and nothing of that poll is handled or committed. Where the
@@ -747,15 +750,15 @@ func (w *worker) dlqTopic() string {
 // the first dead letter, at the final commit, or as a dead letter that is
 // consumed, fails and is dead-lettered again without end.
 func (w *worker) clientOptsErr() error {
-	if v := w.cl.OptValues(kgo.TransactionalID); len(v) == 2 && v[1] == true {
-		return errors.New("offsetkeeper: kgo.TransactionalID is not supported: Run produces dead letters outside a transaction, so the first one would fail")
-	}
 	if ctx, ok := w.cl.OptValue(kgo.WithContext).(context.Context); ok && ctx.Done() != nil {
 		return errors.New("offsetkeeper: kgo.WithContext carries a context that can be cancelled, and cancelling it closes the client before Run commits what it settled: cancel the ctx given to Run instead, or pass context.WithoutCancel")
 	}
 	dlq := w.dlqTopic()
 	if dlq == "" {
 		return nil
+	}
+	if v := w.cl.OptValues(kgo.TransactionalID); len(v) == 2 && v[1] == true {
+		return errors.New("offsetkeeper: kgo.TransactionalID is not supported with Config.DLQTopic: Run produces dead letters outside a transaction, so the first one would fail")
 	}
 	consumes := func(entry string) bool { return entry == dlq }
 	if re, _ := w.cl.OptValue(kgo.ConsumeRegex).(bool); re {
@@ -772,11 +775,28 @@ func (w *worker) clientOptsErr() error {
 	return nil
 }
 
-// missingDLQErr returns an error if the brokers say the DLQ topic does not
-// exist, as many times as franz-go asks before it fails a record for that
-// (kgo.UnknownTopicRetries): one broker may not have heard of a new topic yet.
-// Everything else is nil and leaves it to the first dead letter: no answer in
-// time, an authorization error, a cancel, or a topic the produce would create.
+// dlqQuestion asks for one topic and cannot create it. Metadata below v4 has no
+// field that forbids it, and a broker with auto creation then creates every topic
+// a request names. kgo picks the version per broker connection, just before it
+// encodes the request, so the topic is dropped here: the answer then lacks it,
+// which decides nothing. A type of its own also keeps kgo from storing the answer
+// as its own metadata.
+type dlqQuestion struct{ *kmsg.MetadataRequest }
+
+func (q dlqQuestion) SetVersion(v int16) {
+	if v < 4 {
+		q.Topics = []kmsg.MetadataRequestTopic{} // names none; nil would ask for all, as v0 does with either
+	}
+	q.MetadataRequest.SetVersion(v)
+}
+
+// missingDLQErr returns an error if every answer of the brokers is that the DLQ
+// topic does not exist. It asks as many times as franz-go does before it fails a
+// record for that (kgo.UnknownTopicRetries), since one broker may not have heard
+// of a new topic yet, but for dlqCheckTimeout at most. Everything else is nil and
+// leaves it to the first dead letter: no answer in time, an authorization error,
+// a cancel, a broker or client limited to Metadata below v4 (see dlqQuestion), or
+// a topic the produce would create.
 func (w *worker) missingDLQErr(ctx context.Context) error {
 	topic := w.dlqTopic()
 	create, _ := w.cl.OptValue(kgo.AllowAutoTopicCreation).(bool)
@@ -784,30 +804,34 @@ func (w *worker) missingDLQErr(ctx context.Context) error {
 	if topic == "" || create || retries < 0 { // below 0 franz-go never gives up
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, dlqCheckTimeout)
+	limit, cancel := context.WithTimeout(ctx, dlqCheckTimeout)
 	defer cancel()
+	var missing error                  // what every answer so far said
 	asks := int(min(retries, 100)) + 1 // the timeout ends it long before 100
-	_, err := retry(ctx, asks, 200*time.Millisecond, func(ctx context.Context) error {
+	_, _ = retry(limit, asks, 200*time.Millisecond, func(limit context.Context) error {
 		req := kmsg.NewPtrMetadataRequest()
 		req.AllowAutoTopicCreation = false
 		rt := kmsg.NewMetadataRequestTopic()
 		rt.Topic = &topic
 		req.Topics = append(req.Topics, rt)
-		resp, err := req.RequestWith(ctx, w.cl)
-		if err != nil {
-			return nil
+		resp, err := w.cl.Request(limit, dlqQuestion{req})
+		if err != nil && limit.Err() != nil {
+			return missing // the limit cut this ask short: the answers before it stand
 		}
-		for _, t := range resp.Topics {
-			if err := kerr.ErrorForCode(t.ErrorCode); err == kerr.UnknownTopicOrPartition || err == kerr.InvalidTopicException {
-				return err
+		missing = nil
+		if meta, ok := resp.(*kmsg.MetadataResponse); ok && err == nil {
+			for _, t := range meta.Topics {
+				if err := kerr.ErrorForCode(t.ErrorCode); err == kerr.UnknownTopicOrPartition || err == kerr.InvalidTopicException {
+					missing = err
+				}
 			}
 		}
-		return nil
+		return missing
 	})
-	if err == nil || ctx.Err() != nil {
+	if missing == nil || ctx.Err() != nil {
 		return nil
 	}
-	return fmt.Errorf("offsetkeeper: Config.DLQTopic: the broker has no topic %q, so no dead letter could be written; create it before Run starts: %w", topic, err)
+	return fmt.Errorf("offsetkeeper: Config.DLQTopic: the broker has no topic %q, so no dead letter could be written; create it before Run starts: %w", topic, missing)
 }
 
 // logFetchErrors warns of a poll's fetch errors; once Run is ending, only of the
@@ -1571,7 +1595,7 @@ func (w *worker) resolve(ctx context.Context, it *item) (attempts int, dead, ok 
 
 // Without this line a MaxAttempts=1 failure is indistinguishable from a dropped record.
 func (w *worker) logDeadLettered(r *kgo.Record, attempts int) {
-	w.cfg.Logger.Warn("offsetkeeper: dead-lettered", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "dlq_topic", w.cfg.DLQTopic, "attempts", attempts)
+	w.cfg.Logger.Warn("offsetkeeper: dead-lettered", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "dlq_topic", w.dlqTopic(), "attempts", attempts)
 }
 
 // finish marks it settled and fires OnSettled.
