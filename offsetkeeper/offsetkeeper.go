@@ -195,9 +195,11 @@ type Config struct {
 	// polling, a wrong TLS or SASL setup stops Run after about a minute instead
 	// (docs/CONTRACT.md, guarantee 23).
 	// A [kgo.OnOffsetsFetched] callback or a kgo.AdjustFetchOffsetsFn turns off Run's
-	// check of the group's offsets against the log ends: Run then reads on from an
-	// offset above the end where kgo.ConsumeResetOffset says, and returns no
-	// [ErrLogReset] for it. A seek of yours does not override the check (guarantee 24).
+	// own check of the group's offsets against the log ends (guarantee 24). Run then
+	// reads on from an offset above the end where kgo.ConsumeResetOffset says, with no
+	// error, unless franz-go finds the loss by the offset's leader epoch, which Run's
+	// commits normally carry ([ErrLogReset], guarantee 19), or the reset is
+	// kgo.NoResetOffset (guarantee 23). A seek of yours does not override the check.
 	// kgo.MaxDecompressBatchBytes bounds what Run can read: a batch above it stops
 	// Run, at every restart until it is raised.
 	// A start/reset policy that does not resume at or before the unsettled
@@ -416,8 +418,9 @@ type worker struct {
 
 	created    atomic.Bool        // cl is set; selectHook can run earlier, for a client built from ours
 	generation atomic.Int32       // the group's last one this client joined; 0 before the first
-	sessions   atomic.Int32       // how often a join of this client also got the offsets it needed, if any
+	worked     groupSession       // the last session that got the offsets it needed, if any; mu guards it
 	unfetched  map[topicPart]bool // assigned, and their offsets not fetched yet; mu guards it
+	unseen     bool               // ClientOpts replaces onRevoked or onLost; set with path
 
 	// What polls reported (polls.go); only the poll loop, on Run's goroutine, uses it.
 	faults     map[topicPart]pollFault // by scope, see pollScope

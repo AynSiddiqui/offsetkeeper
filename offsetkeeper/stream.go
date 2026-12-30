@@ -35,10 +35,11 @@ type path struct {
 
 type partitionsFunc = func(context.Context, *kgo.Client, map[string][]int32)
 
-// selectHook also notes the group's generation (OnBrokerRead). It picks the path
-// from HookNewClient: before any client goroutine, so callbacks read w.path
-// unlocked, and before kgo wraps and defaults the callbacks in its config, after
-// which they no longer tell who set them.
+// selectHook also notes the group's generation (OnBrokerRead) and the loss of a
+// whole assignment (OnGroupManageError). It picks the path from HookNewClient:
+// before any client goroutine, so callbacks read w.path unlocked, and before kgo
+// wraps and defaults the callbacks in its config, after which they no longer tell
+// who set them.
 type selectHook struct{ w *worker }
 
 // OnNewClient selects once, for the client the worker creates. Client.Opts hands
@@ -46,7 +47,18 @@ type selectHook struct{ w *worker }
 func (h selectHook) OnNewClient(cl *kgo.Client) {
 	if h.w.owner.CompareAndSwap(nil, cl) {
 		h.w.path = h.w.selectPath(cl)
+		h.w.unseen = !h.w.isOurs(cl, cl.OptValue(kgo.OnPartitionsRevoked), h.w.onRevoked) ||
+			!h.w.isOurs(cl, cl.OptValue(kgo.OnPartitionsLost), h.w.onLost)
 	}
+}
+
+// OnGroupManageError follows each loss that ends a group session with an error for the
+// next poll, whoever holds kgo.OnPartitionsLost. A client built from ours calls it too,
+// which can only delay a stop.
+func (h selectHook) OnGroupManageError(error) {
+	h.w.mu.Lock()
+	defer h.w.mu.Unlock()
+	clear(h.w.unfetched)
 }
 
 // OnBrokerRead notes the generation before kgo acts on any response: a member of an

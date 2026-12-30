@@ -366,8 +366,10 @@ func groupIs(t *testing.T, e harness.Env, n int) bool {
 }
 
 // midBatch starts member A over partitions of two records and returns once A is
-// inside a batch, blocked on partition 0 offset 1 until free is called.
-func midBatch(t *testing.T, name string, o offsetkeeper.Ordering, partitions int32, opts ...kgo.Opt) (e harness.Env, h *history, a *harness.Runner, free func()) {
+// blocked on offset 1 of each of the first held partitions, until free is called.
+// On the batch path held is 1: A handles one partition of a batch at a time, and
+// the batch may hold no other.
+func midBatch(t *testing.T, name string, o offsetkeeper.Ordering, partitions, held int32, opts ...kgo.Opt) (e harness.Env, h *history, a *harness.Runner, free func()) {
 	t.Helper()
 	if testenv.ConsumerProtocol() {
 		t.Skip("uses classic-protocol balancers")
@@ -378,34 +380,44 @@ func midBatch(t *testing.T, name string, o offsetkeeper.Ordering, partitions int
 		e.ProduceKeyed(t, p, "a", "b")
 	}
 	h.source(int(2 * partitions))
-	blocked, release := make(chan struct{}), make(chan struct{})
-	var blockOnce, freeOnce sync.Once
+	blocked, release := make(chan struct{}, held), make(chan struct{})
+	var freeOnce sync.Once
 	free = func() { freeOnce.Do(func() { close(release) }) }
 	a = harness.Start(t, harness.Ctx(t), h.cfg("A", func(_ context.Context, rec *kgo.Record) error {
-		if rec.Partition == 0 && rec.Offset == 1 {
-			blockOnce.Do(func() { close(blocked) })
+		if rec.Partition < held && rec.Offset == 1 {
+			select {
+			case blocked <- struct{}{}:
+			default: // redelivered: the checks below report it
+			}
 			<-release
 		}
 		return nil
 	}, nil, opts...))
 	t.Cleanup(free)
-	select {
-	case <-blocked:
-	case <-time.After(harness.WaitFor):
-		t.Fatal("A never reached partition 0 offset 1")
+	for range held {
+		select {
+		case <-blocked:
+		case <-time.After(harness.WaitFor):
+			t.Fatalf("A never reached offset 1 of each of its first %d partitions", held)
+		}
 	}
 	return e, h, a, free
 }
 
 // A rebalance that starts mid-batch waits for the batch to be settled and
-// committed: the new member redelivers nothing.
+// committed: the new member redelivers nothing. A cooperative member streams, and
+// its revoke waits only for the partitions that move (guarantee 16). Either may,
+// so A holds a record of both.
 func TestRevokeMidBatchHeld(t *testing.T) {
 	t.Parallel()
-	for name, balancer := range map[string]kgo.GroupBalancer{"eager": kgo.RangeBalancer(), "cooperative": kgo.CooperativeStickyBalancer()} {
+	for name, tc := range map[string]struct {
+		balancer kgo.GroupBalancer
+		held     int32
+	}{"eager": {kgo.RangeBalancer(), 1}, "cooperative": {kgo.CooperativeStickyBalancer(), 2}} {
 		t.Run(name, func(t *testing.T) {
 			eachOrdering(t, func(t *testing.T, o offsetkeeper.Ordering) {
-				opts := []kgo.Opt{kgo.Balancers(balancer), kgo.HeartbeatInterval(200 * time.Millisecond)}
-				e, h, a, free := midBatch(t, "revoke_held_"+name, o, 2, opts...)
+				opts := []kgo.Opt{kgo.Balancers(tc.balancer), kgo.HeartbeatInterval(200 * time.Millisecond)}
+				e, h, a, free := midBatch(t, "revoke_held_"+name, o, 2, tc.held, opts...)
 				b := harness.Start(t, harness.Ctx(t), h.cfg("B", ok, nil, opts...))
 				a.Until(t, "B to be in the group", func() bool { _, n := harness.GroupState(t, e.Brokers, e.Group); return n == 2 })
 				select { // negative window: a revoke that did not wait would hand B records
@@ -445,7 +457,7 @@ func TestRevokeMidBatchEvicted(t *testing.T) {
 			kgo.RebalanceTimeout(3 * time.Second), kgo.HeartbeatInterval(200 * time.Millisecond),
 		}
 		// One partition: with two, A may commit the other in an earlier poll.
-		_, h, a, free := midBatch(t, "revoke_evicted", o, 1, opts...)
+		_, h, a, free := midBatch(t, "revoke_evicted", o, 1, 1, opts...)
 		// A is blocked, so this checkpoint is what B starts from (offset 1 is
 		// unsettled, so it is at most 1).
 		from := max(h.observe()[0], 0)

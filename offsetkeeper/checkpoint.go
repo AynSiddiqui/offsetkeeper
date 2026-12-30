@@ -39,7 +39,6 @@ func (w *worker) onOffsetsFetched(ctx context.Context, cl *kgo.Client, resp *kms
 	if cl != w.owner.Load() {
 		return nil // a client built from ours with Client.Opts
 	}
-	w.sessions.Add(1)
 	saved := map[topicPart]int64{}
 	// A caller's function may keep the offsets elsewhere and ignore the group's.
 	if adjust, _ := cl.OptValue(kgo.AdjustFetchOffsetsFn).(func(context.Context, map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error)); adjust == nil {
@@ -53,7 +52,9 @@ func (w *worker) onOffsetsFetched(ctx context.Context, cl *kgo.Client, resp *kms
 			}
 		}
 	}
-	w.mu.Lock() // a recreated topic is not read until Run restarts
+	w.mu.Lock()
+	w.works(cl)
+	// A recreated topic is not read until Run restarts.
 	maps.DeleteFunc(saved, func(tp topicPart, _ int64) bool { return w.recreated[tp.topic] })
 	w.mu.Unlock()
 	w.checkEnds(ctx, cl, saved)
@@ -99,7 +100,6 @@ func (c *endCheck) judge(ends map[topicPart]int64) []error {
 	for tp, end := range ends {
 		c.answers[tp]++
 		switch {
-		case c.final[tp]:
 		case end >= c.saved[tp]:
 			c.final[tp] = true
 		case end >= 0:

@@ -1059,15 +1059,23 @@ is guarantee 21.
     than 60s without a report, and after a rebalance:
     - for a partition, once this member has joined another generation of its group,
       since the partition may have been another member's meanwhile;
-    - for the client and its group, only if this member also got the offsets of its
-      partitions, or had none to get. A broker can accept every join and refuse every
-      offset fetch, and a fetch that a rebalance interrupted is still to be done after
-      a join that brings nothing new. `Run` learns this from its kgo callbacks. With a
-      `kgo.OnOffsetsFetched` of yours it never sees that the offsets came, so only a
-      join that leaves the member without partitions starts the 60s over; with a
-      `kgo.OnPartitionsAssigned` of yours it does not see such a join, so only fetched
-      offsets do;
+    - for the client and its group, once this member has joined another generation and
+      in that one also got the offsets of its partitions, or had none to get. A broker
+      can accept every join and refuse every offset fetch, and a fetch that a rebalance
+      interrupted is still to be done after a join that brings nothing new;
     - never for a topic.
+
+    `Run` learns from its kgo callbacks whether the offsets came, so one of yours in
+    `ClientOpts` that replaces ours hides a part of it from the 60s of the client and
+    its group:
+    - `kgo.OnOffsetsFetched`: it never sees that the offsets came, so only a join that
+      leaves the member without partitions starts the 60s over;
+    - `kgo.OnPartitionsAssigned`: it does not see such a join, so only fetched offsets
+      do;
+    - `kgo.OnPartitionsRevoked` or `kgo.OnPartitionsLost`: it does not see that a
+      partition was taken before its offset came. After one, a join that leaves the
+      member without partitions does not count until offsets come or polls report an
+      error of the group; the joins after that do.
 
     `Run` sees reports only: a fetch that works and returns no record is invisible
     to it, so this is repeated evidence, not proof that nothing worked in between.
@@ -1222,10 +1230,13 @@ is guarantee 21.
     offset it still reaches goes unnoticed;
   - for a partition this member already reads, `kgo.ConsumeResetOffset` decides where
     it goes on, and a poll brings a notice. A reset backward stops `Run` (guarantee
-    19). With `AtEnd` on a log that is no shorter it goes on at the end of the log and
-    skips the records written since the last one this member read; the notice is then
-    only logged and passed to `OnPollError`, unless records are uncommitted where the
-    consumer streams. With `kgo.NoResetOffset` it keeps the offset and tells no poll.
+    19). `AtStart` is one, unless retention has deleted all that this member read:
+    `Run` can then go on at the log start, with no notice if that is past the next
+    offset. With `AtEnd` on a log that is no shorter it goes on at the end of the log
+    and skips the records written since the last one this member read; the notice is
+    then only logged and passed to `OnPollError`, unless records are uncommitted where
+    the consumer streams. With `kgo.NoResetOffset` it keeps the offset and tells no
+    poll.
     Proof (kfake only): `TestUndefinedEpochMidRun`.
 
   After a log loses data, compare the group's offsets with the log end before you

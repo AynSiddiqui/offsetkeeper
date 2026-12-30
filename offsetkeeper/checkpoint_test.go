@@ -184,14 +184,17 @@ func TestUndefinedEpochMidRun(t *testing.T) {
 	for name, tc := range map[string]struct {
 		reset  kgo.Offset
 		unread bool    // a record is written before kgo asks where to go on
+		start  int64   // of the log by then, after retention
 		told   bool    // OnPollError gets the notice
 		want   []int64 // handled; nil: Run stops
 	}{
-		"back to the start":            {kgo.NewOffset().AtStart(), false, true, nil},
-		"to the end":                   {kgo.NewOffset().AtEnd(), false, true, []int64{0, 1, 2, 3}},
-		"to the end, past what is new": {kgo.NewOffset().AtEnd(), true, true, []int64{0, 1, 2, 4}},
-		"no reset":                     {kgo.NoResetOffset(), false, false, []int64{0, 1, 2, 3}},
-		"no reset, with something new": {kgo.NoResetOffset(), true, false, []int64{0, 1, 2, 3, 4}},
+		"back to the start":            {kgo.NewOffset().AtStart(), false, 0, true, nil},
+		"to the start, not back":       {kgo.NewOffset().AtStart(), true, 3, true, []int64{0, 1, 2, 3, 4}},
+		"to the start, further on":     {kgo.NewOffset().AtStart(), true, 4, false, []int64{0, 1, 2, 4}},
+		"to the end":                   {kgo.NewOffset().AtEnd(), false, 0, true, []int64{0, 1, 2, 3}},
+		"to the end, past what is new": {kgo.NewOffset().AtEnd(), true, 0, true, []int64{0, 1, 2, 4}},
+		"no reset":                     {kgo.NoResetOffset(), false, 0, false, []int64{0, 1, 2, 3}},
+		"no reset, with something new": {kgo.NoResetOffset(), true, 0, false, []int64{0, 1, 2, 3, 4}},
 	} {
 		for _, m := range pollModes {
 			t.Run(name+"/"+m.name, func(t *testing.T) {
@@ -234,6 +237,9 @@ func TestUndefinedEpochMidRun(t *testing.T) {
 				eventually(t, "a question about the epoch", func() bool { return asked.Load() > 0 })
 				if tc.unread {
 					testenv.Produce(t, b, records(topic, 1)...)
+				}
+				if tc.start > 0 {
+					deleteTo(t, b, topic, tc.start)
 				}
 				write()
 				if tc.want == nil {
@@ -656,16 +662,17 @@ func TestCheckpointVerdictIsKept(t *testing.T) {
 	for _, tc := range []struct {
 		end  string
 		lows int32
+		cut  bool // the end interrupts the check
 		stop bool
 	}{
-		{"the others settle", enough, true},
-		{"the time is up", enough, true},
-		{"a cancel", enough, true},
-		{"a missing DLQ", enough, true},
-		{"a rebalance", enough, true},
-		{"a lost session", enough, true},
-		{"the time is up", once, true},
-		{"a cancel", once, false}, // not enough: the next start asks again
+		{"the others settle", enough, false, true},
+		{"the time is up", enough, false, true},
+		{"a cancel", enough, true, true},
+		{"a missing DLQ", enough, true, true},
+		{"a rebalance", enough, true, true},
+		{"a lost session", enough, true, true},
+		{"the time is up", once, false, true},
+		{"a cancel", once, true, false}, // not enough: the next start asks again
 	} {
 		for _, m := range pollModes {
 			t.Run(fmt.Sprintf("%s/lows=%d/%s", tc.end, tc.lows, m.name), func(t *testing.T) {
@@ -720,6 +727,18 @@ func TestCheckpointVerdictIsKept(t *testing.T) {
 				cfg := streamConfig(b, topic, group, kgo.HeartbeatInterval(200*time.Millisecond))
 				m.set(&cfg)
 				balancers := cfg.ClientOpts
+				// Run's own check, but the test sees whether its session ended first.
+				var w *worker
+				var cut atomic.Bool
+				cfg.ClientOpts = append(slices.Clone(balancers), kgo.WithHooks(newClientFunc(func(cl *kgo.Client) { w = workerOf(cl) })),
+					kgo.OnOffsetsFetched(func(ctx context.Context, cl *kgo.Client, resp *kmsg.OffsetFetchResponse) error {
+						from := time.Now()
+						err := w.onOffsetsFetched(ctx, cl, resp)
+						if ctx.Err() != nil && time.Since(from) < checkpointTimeout {
+							cut.Store(true)
+						}
+						return err
+					}))
 				if tc.end == "a missing DLQ" {
 					cfg.DLQTopic = "missing"
 					cfg.ClientOpts = append(cfg.ClientOpts, kgo.UnknownTopicRetries(8)) // the answers take 1s or more
@@ -753,6 +772,9 @@ func TestCheckpointVerdictIsKept(t *testing.T) {
 				want := fmt.Sprintf("%s/0: the group's committed offset 5 is above the log end 3 ", topic)
 				if got := errors.Is(err, ErrLogReset) && strings.Contains(err.Error(), want); got != tc.stop {
 					t.Errorf("Run = %v, want the reset of partition 0 = %v", err, tc.stop)
+				}
+				if tc.cut && !cut.Load() {
+					t.Error("the check ended by itself: the test shows nothing")
 				}
 				if tc.end == "a missing DLQ" && !errors.Is(err, kerr.UnknownTopicOrPartition) {
 					t.Errorf("Run = %v, want the missing DLQ too", err)
@@ -1089,12 +1111,16 @@ func TestCheckpointAboveEndBeforeTheFirstPoll(t *testing.T) {
 // standing for a check that ends only then.
 type atClose func(*worker)
 
-func (f atClose) OnClientClosed(cl *kgo.Client) {
+func (f atClose) OnClientClosed(cl *kgo.Client) { f(workerOf(cl)) }
+
+// workerOf returns the worker of the Run that created cl.
+func workerOf(cl *kgo.Client) *worker {
 	for _, h := range cl.OptValue(kgo.WithHooks).([]kgo.Hook) {
 		if ours, ok := h.(selectHook); ok {
-			f(ours.w)
+			return ours.w
 		}
 	}
+	return nil
 }
 
 // Whatever else ends Run, before or after the check, its error has the reset, once:

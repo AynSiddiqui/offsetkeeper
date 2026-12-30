@@ -18,6 +18,8 @@ import (
 // assigned and has no offsets for yet. A cooperative session that ends before they
 // came leaves them to the next one, whose join then reports nothing new. A join that
 // leaves none open is a session that works. assigned is false for partitions taken.
+// If ClientOpts hides some of those from us, one entry stands for whatever is open,
+// until the offsets come or OnGroupManageError tells that all is lost.
 func (w *worker) awaitOffsets(cl *kgo.Client, partitions map[string][]int32, assigned bool) {
 	if cl != w.owner.Load() {
 		return
@@ -26,16 +28,25 @@ func (w *worker) awaitOffsets(cl *kgo.Client, partitions map[string][]int32, ass
 	defer w.mu.Unlock()
 	for topic, ns := range partitions {
 		for _, n := range ns {
-			if tp := (topicPart{topic, n}); assigned {
-				w.unfetched[tp] = true
-			} else {
+			switch tp := (topicPart{topic, n}); {
+			case !assigned:
 				delete(w.unfetched, tp)
+			case w.unseen:
+				w.unfetched[topicPart{}] = true
+			default:
+				w.unfetched[tp] = true
 			}
 		}
 	}
 	if assigned && len(w.unfetched) == 0 {
-		w.sessions.Add(1)
+		w.works(cl)
 	}
+}
+
+// works notes that the group session cl is in works. mu is held.
+func (w *worker) works(cl *kgo.Client) {
+	_, gen := cl.GroupMetadata()
+	w.worked = groupSession{w.worked.n + 1, gen}
 }
 
 // onAssigned starts a new era for each partition and opens the commit gate for

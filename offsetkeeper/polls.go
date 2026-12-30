@@ -43,10 +43,15 @@ var permanentCodes = []*kerr.Error{
 
 // pollFault is one permanent cause that polls keep reporting for one scope.
 type pollFault struct {
-	cause         string
-	gen, sessions int32 // worker.generation and worker.sessions at first
-	first, last   time.Time
+	cause       string
+	gen         int32        // worker.generation at first
+	worked      groupSession // worker.worked at first
+	first, last time.Time
 }
+
+// groupSession is the nth session of this client in its group that works, and the
+// generation it was in.
+type groupSession struct{ n, gen int32 }
 
 // pollCause names the permanent cause of a poll's error, "" for any other error.
 // Until this client joined its group, a refused certificate or a connection the
@@ -93,7 +98,9 @@ func (w *worker) pollStop(now time.Time, gen int32, fetches kgo.Fetches) error {
 		}
 	})
 	var errs []error
-	sessions := w.sessions.Load()
+	w.mu.Lock()
+	worked := w.worked
+	w.mu.Unlock()
 	for _, fe := range fetches.Errors() {
 		scope := pollScope(fe)
 		cause := pollCause(fe.Err, gen > 0)
@@ -102,17 +109,19 @@ func (w *worker) pollStop(now time.Time, gen int32, fetches kgo.Fetches) error {
 			continue
 		}
 		f, ok := w.faults[scope]
-		// After a join a partition may have been another member's meanwhile, and
-		// working. What refuses the client or its group was over only if the join
-		// also got its offsets: they can be refused after every join. And only in a
-		// new generation: two members of one kgo.InstanceID take turns in the same.
-		// Neither says anything about a topic.
-		healed := f.gen != gen
-		if scope.partition < 0 {
-			healed = healed && scope.topic == "" && f.sessions != sessions
+		healed := false // a join says nothing about a topic
+		switch {
+		case scope.partition >= 0:
+			// It may have been another member's meanwhile, and working.
+			healed = f.gen != gen
+		case scope.topic == "":
+			// What refuses the client or its group was over only if one join both got
+			// its offsets, which can be refused after every join, and was into another
+			// generation: two members of one kgo.InstanceID take turns in the same.
+			healed = f.worked != worked && f.gen != worked.gen
 		}
 		if !ok || f.cause != cause || healed {
-			f = pollFault{cause: cause, gen: gen, sessions: sessions, first: now}
+			f = pollFault{cause: cause, gen: gen, worked: worked, first: now}
 		}
 		f.last = now
 		if before.Sub(f.first) >= pollGrace {
