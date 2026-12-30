@@ -28,15 +28,19 @@ The run exits non-zero if any of these happens:
 - a consumer **variant does not drain** to final lag 0, re-read after every
   member has exited, or a variant's run was **vacuous** (nothing acked, no
   successful broker-commit observation, or no dead-lettered poison record),
-- the truncation does **not** make `Run` return an error wrapping
-  `*kgo.ErrDataLoss` within 45s of the observed election (each Run's return
+- the truncation does **not** make `Run` return `ErrLogReset`, for franz-go's
+  `*kgo.ErrDataLoss` or, after a rejoin, for the committed offset above the log
+  end, within 45s of the observed election (each Run's return
   time is compared with the election, not just the wait), the log end does not
   shrink below the committed offset, or a sample of a group's committed
   offsets catches one off the value it held at the truncation. The offset
   check samples every 500ms while the Runs stop and claims no more than those
   samples: a move between samples can be missed, and a sample that cannot
   answer (a faulted broker, a partition error, re-reads that disagreed) is
-  reported as inconclusive.
+  reported as inconclusive,
+- a member that joins after the truncation, with a checkpoint above the log end
+  that names no leader epoch, does **not** return `ErrLogReset` within 45s,
+  handles a record, or moves that checkpoint.
 
 The chaos variants pin the protocol each runs on the broker: `ByPartition-848`
 must be on KIP-848 and `ByPartition-batch` on the classic cooperative protocol

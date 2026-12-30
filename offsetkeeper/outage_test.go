@@ -63,8 +63,10 @@ func TestRevokeCommitOutageKeepsRun(t *testing.T) {
 					release() // the parked commit is answered late: it pops nothing
 				}
 				eventually(t, "the final commit reply to land", func() bool { return l.w.inflight.Load() == 0 })
-				l.w.commitBackground()
-				eventually(t, "the kept partition to commit", func() bool { return committedAt(t, brokers, group, topic, 1) == 1 })
+				eventually(t, "the kept partition to commit", func() bool {
+					l.w.commitBackground() // again and again, as Run does: kgo can still pick the dead connection
+					return committedAt(t, brokers, group, topic, 1) == 1
+				})
 			})
 		}
 	}

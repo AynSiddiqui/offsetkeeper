@@ -57,7 +57,7 @@ BREAKING CHANGE: what breaks and how to migrate.   (only when it does)
   incompatible change fails unless the title has `!` and the body has a
   `BREAKING CHANGE:` footer. Editing the title or body does not rerun it, and
   "Re-run jobs" reuses the old text: push a commit or close and reopen the PR.
-- Scheduled, not on PRs: `nightly` (race tests, four jobs of `-count=5`,
+- Scheduled, not on PRs: `nightly` (race tests, seven jobs of `-count=3`,
   then the lane and hook tests, failing if fewer than 19 of them ran; and
   `TestSoak`, one job per mode; and the randomized fault tests, one job per
   variant) and a weekly `govulncheck`.

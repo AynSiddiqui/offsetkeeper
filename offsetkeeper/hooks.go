@@ -44,6 +44,19 @@ type Hooks struct {
 	// OnDrain fires once per topic after a revoke, loss or shutdown has drained
 	// partitions of it (streaming only).
 	OnDrain func(DrainEvent)
+	// OnPollError fires for every error a poll returns, just after Run logged it
+	// as "fetch error". Most are outages franz-go retries by itself: alert on
+	// events that keep coming. A log reset that stops Run (guarantee 19) fires
+	// none, Run returns it, and franz-go does not report every failure to a poll
+	// (guarantee 23).
+	OnPollError func(PollErrorEvent)
+}
+
+// PollErrorEvent describes an error a poll returned.
+type PollErrorEvent struct {
+	Topic     string // empty for an error of the whole client or of its group
+	Partition int32  // -1 when the error is not of one partition
+	Err       error  // what franz-go reported, for errors.Is and errors.As
 }
 
 // WindowFullEvent describes a partition whose fetch was paused.

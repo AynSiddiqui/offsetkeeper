@@ -11,15 +11,54 @@ import (
 )
 
 // The group callbacks of a streaming client. They can run inside kgo.NewClient, so
-// they use their cl argument, never w.cl. Each does nothing off the streaming
-// path. While one runs, kgo lets no poll return.
+// they use their cl argument, never w.cl. Off the streaming path each does nothing
+// but call awaitOffsets. While one runs, kgo lets no poll return.
+
+// awaitOffsets keeps w.unfetched, on every path: the partitions this member was
+// assigned and has no offsets for yet. A cooperative session that ends before they
+// came leaves them to the next one, whose join then reports nothing new. A join that
+// leaves none open is a session that works. assigned is false for partitions taken.
+// If ClientOpts hides some of those from us, one entry stands for whatever is open,
+// until the offsets come or OnGroupManageError tells that all is lost.
+func (w *worker) awaitOffsets(cl *kgo.Client, partitions map[string][]int32, assigned bool) {
+	if cl != w.owner.Load() {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for topic, ns := range partitions {
+		for _, n := range ns {
+			switch tp := (topicPart{topic, n}); {
+			case !assigned:
+				delete(w.unfetched, tp)
+			case w.unseen:
+				w.unfetched[topicPart{}] = true
+			default:
+				w.unfetched[tp] = true
+			}
+		}
+	}
+	if assigned && len(w.unfetched) == 0 {
+		w.works(cl)
+	}
+}
+
+// works notes that the group session cl is in works. mu is held.
+func (w *worker) works(cl *kgo.Client) {
+	_, gen := cl.GroupMetadata()
+	w.worked = groupSession{w.worked.n + 1, gen}
+}
 
 // onAssigned starts a new era for each partition and opens the commit gate for
 // this generation: kgo calls it after every join, also with nothing new. It
 // never waits: an era whose partition still has an older one running only queues
 // until that one is done. A closing Run takes no new partition.
 func (w *worker) onAssigned(ctx context.Context, cl *kgo.Client, assigned map[string][]int32) {
-	if w.asked(ctx) || !w.streams(cl) || w.parts == nil {
+	if w.asked(ctx) {
+		return
+	}
+	w.awaitOffsets(cl, assigned, true)
+	if !w.streams(cl) || w.parts == nil {
 		return
 	}
 	w.mu.Lock()
@@ -50,8 +89,12 @@ func (w *worker) onAssigned(ctx context.Context, cl *kgo.Client, assigned map[st
 // it returns, so no other member has them before that commit. A member id that
 // changed since the assignment means they were lost.
 func (w *worker) onRevoked(ctx context.Context, cl *kgo.Client, revoked map[string][]int32) {
+	if w.asked(ctx) {
+		return
+	}
+	w.awaitOffsets(cl, revoked, false)
 	// The empty revoke ends every group session.
-	if w.asked(ctx) || !w.streams(cl) || w.parts == nil || len(revoked) == 0 {
+	if !w.streams(cl) || w.parts == nil || len(revoked) == 0 {
 		return
 	}
 	w.cbMu.Lock()
@@ -170,7 +213,11 @@ func (w *worker) finalFailed(err error) {
 // onLost ends the eras of partitions this member no longer owns, committing
 // nothing, and shuts the commit gate until the next assignment.
 func (w *worker) onLost(ctx context.Context, cl *kgo.Client, lost map[string][]int32) {
-	if w.asked(ctx) || !w.streams(cl) || w.parts == nil {
+	if w.asked(ctx) {
+		return
+	}
+	w.awaitOffsets(cl, lost, false)
+	if !w.streams(cl) || w.parts == nil {
 		return
 	}
 	w.forfeit(cl, lost, true)

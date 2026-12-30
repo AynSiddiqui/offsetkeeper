@@ -161,7 +161,6 @@ func TestWindowBytesGapDoesNotSpinCommits(t *testing.T) {
 	})
 	t.Cleanup(func() { close(slow) }) // before the engine's cleanup (LIFO)
 	l.assigned(1)
-	l.w.wg.Go(l.w.commitLoop)
 	rs := []*kgo.Record{
 		{Topic: topic, Partition: 0, Key: []byte("a"), Value: []byte("a0")},
 		{Topic: topic, Partition: 0, Key: []byte("s"), Value: []byte("s0")},
@@ -176,6 +175,8 @@ func TestWindowBytesGapDoesNotSpinCommits(t *testing.T) {
 		p := l.w.parts[topicPart{topic, 0}]
 		return p != nil && p.settled == 7
 	})
+	// Not before: a commit of a0 takes it out of the count, and out of the gap test.
+	l.w.wg.Go(l.w.commitLoop)
 	eventually(t, "the prefix committed", func() bool { return l.committed(0) == 1 })
 	<-time.After(500 * time.Millisecond) // quiet: nothing may commit past the gap
 	if n := l.sent.n.Load(); n > 3 {

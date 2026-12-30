@@ -697,6 +697,7 @@ func TestEdgeCommitTimeout(t *testing.T) {
 // within its DrainTimeout plus 27s (G18), not after kgo's unbounded
 // LeaveGroup retries (52-72s measured).
 func TestRun_BrokerBlackholeBoundedShutdown(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("takes about commitTimeout + leaveTimeout")
 	}
@@ -705,6 +706,7 @@ func TestRun_BrokerBlackholeBoundedShutdown(t *testing.T) {
 	}
 	for name, streaming := range map[string]bool{"batch": false, "streaming": true} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			cluster, ctx := testenv.Kfake(t), testCtx(t)
 			brokers := cluster.ListenAddrs()
 			e := env{brokers, testenv.Topic(t, brokers, 1), testenv.Group(t), 1}

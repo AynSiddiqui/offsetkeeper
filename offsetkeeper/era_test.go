@@ -1048,7 +1048,7 @@ func TestRebalanceWaitsForAdmission(t *testing.T) {
 	eventually(t, "both partitions", func() bool {
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		return len(w.parts) == 2
+		return len(w.parts) == 2 && len(w.unfetched) == 0 // the offsets callback takes mu too
 	})
 	before := revokes()
 	w.mu.Lock() // admit now waits

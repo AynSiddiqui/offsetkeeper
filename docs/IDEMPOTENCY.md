@@ -71,5 +71,7 @@ store, export elsewhere. A growing `GapWait` means settled records are waiting
 behind a slow key. Nothing is committed past an unsettled record (and on the
 batch paths nothing at all while a batch is running), so alert on consumer
 group lag from the broker rather than on the absence of events. `Run` returns on
-a record it cannot settle and on a failed commit; run it under a supervisor that
-restarts it with a delay.
+a record it cannot settle, on a failed commit and on a consumer error that does
+not heal; run it under a supervisor that restarts it with a delay. The exception
+is an error that matches `offsetkeeper.ErrLogReset`: reset the group's offsets
+first ([guarantee 24](CONTRACT.md)).

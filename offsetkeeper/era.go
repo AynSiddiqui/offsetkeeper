@@ -51,6 +51,7 @@ type part struct {
 	confirmed bool  // this era has a confirmed commit, a pin at offset 0 included
 
 	warnedSkip int64 // the log start this ownership last warned about; 0 for none
+	unread     error // the oversized batch that ends it, see failUnread; nil for none
 
 	// holdLast is the time of the partition's last held dead-letter Warn: at
 	// most one per 10s while a dead letter is held. w.mu guards it.
@@ -172,6 +173,19 @@ func (w *worker) failure() error {
 	return errors.Join(w.errsLocked()...)
 }
 
+// joinFailures joins to err the recorded failures it does not have yet.
+func (w *worker) joinFailures(err error) error {
+	w.mu.Lock()
+	failures := w.errsLocked()
+	w.mu.Unlock()
+	for _, e := range failures { // outside mu: errors.Is can call a handler error's own Is
+		if e != nil && !errors.Is(err, e) {
+			err = errors.Join(err, e)
+		}
+	}
+	return err
+}
+
 // errsLocked is the first processing error, then every log reset: a reset must
 // reach the caller whatever failed first.
 func (w *worker) errsLocked() []error {
@@ -190,6 +204,7 @@ func (w *worker) pollStream() {
 		// returning and its records being registered.
 		full := w.admit(fetches)
 		w.cl.AllowRebalance()
+		w.firePollErrors()
 		w.fireWindowFull(full)
 	}
 }
@@ -205,8 +220,12 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	w.warnSkips(fetches, mixed)
 	if !over {
 		w.suspectRecreated(fetches)
+		if err := w.pollErr(fetches); err != nil {
+			w.fail(err)
+		}
 	}
 	now := time.Now()
+	unread := unreadable(fetches) // before the lock: a fetch error's Unwrap can be caller code
 	byPart := byPartition(fetches)
 	unpinned := w.unpinned(byPart) // before the lock: it reads the client
 	var changed []topicPart
@@ -223,6 +242,13 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	done := w.ctx.Err() != nil
+	for tp, err := range unread {
+		// Kept also when this very poll ended Run: kgo reports the batch only once.
+		if p := w.parts[tp]; p != nil && p.unread == nil && !over {
+			p.unread = err
+			w.wg.Go(func() { w.failUnread(p) })
+		}
+	}
 	for tp, recs := range byPart {
 		if w.recreated[tp.topic] {
 			continue // buffered before the topic was stopped
@@ -303,17 +329,12 @@ func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mi
 	// order: two can read the same partition and differ
 	// (TestDistinctNoticesBothKept), and the map keeps the last one per
 	// partition, as before.
-	type notice struct {
-		tp topicPart
-		dl *kgo.ErrDataLoss
-	}
-	var ordered []notice
+	var ordered []*kgo.ErrDataLoss
 	notices := map[topicPart]*kgo.ErrDataLoss{}
 	fetches.EachPartition(func(fp kgo.FetchTopicPartition) {
-		if dl, ok := errors.AsType[*kgo.ErrDataLoss](fp.Err); ok {
-			tp := topicPart{fp.Topic, fp.Partition}
-			ordered = append(ordered, notice{tp, dl})
-			notices[tp] = dl
+		for _, dl := range dataLosses(fp.Err) {
+			ordered = append(ordered, dl)
+			notices[topicPart{dl.Topic, dl.Partition}] = dl
 		}
 	})
 	w.mu.Lock()
@@ -335,8 +356,8 @@ func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mi
 	}
 	// Every notice first, against the ledger as it was before this poll: kgo
 	// returns them after the records.
-	for _, n := range ordered {
-		tp, dl := n.tp, n.dl
+	for _, dl := range ordered {
+		tp := topicPart{dl.Topic, dl.Partition}
 		p := w.parts[tp]
 		if w.recreated[tp.topic] {
 			continue
@@ -345,14 +366,14 @@ func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mi
 			// Not owned any more: a commit made while it was may sit past replaced
 			// records, and its next owner may see no notice.
 			if dl.ResetTo < dl.ConsumedTo {
-				fail(resetError(tp.topic, tp.partition, dl))
+				fail(resetError(dl))
 			}
 			continue
 		}
 		// ConsumedTo too: a fresh era has received nothing, and kgo may find its
 		// committed offset beyond the log's end.
 		if len(p.window)+len(p.held) > 0 || dl.ResetTo < max(p.next, dl.ConsumedTo) {
-			seal(p, resetError(tp.topic, tp.partition, dl))
+			seal(p, resetError(dl))
 		}
 	}
 	polled := map[*part]bool{} // a poll may return a partition in several chunks
@@ -372,7 +393,7 @@ func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mi
 		}
 		for _, r := range fp.Records {
 			if r.Offset < p.next {
-				err := fmt.Errorf("offsetkeeper: %s/%d offset %d: not above %d, the last offset received (the log was truncated or diverged); reconcile the group's committed offsets, then restart Run", tp.topic, tp.partition, r.Offset, p.next-1)
+				err := fmt.Errorf("offsetkeeper: %s/%d offset %d: not above %d, the last offset received (%w); reconcile the group's committed offsets, then restart Run", tp.topic, tp.partition, r.Offset, p.next-1, ErrLogReset)
 				if dl := notices[tp]; dl != nil {
 					err = fmt.Errorf("%w: %w", err, dl)
 				}
@@ -386,8 +407,8 @@ func (w *worker) sealResets(fetches kgo.Fetches) (ids map[topicPart][16]byte, mi
 }
 
 // resetError is what Run returns for a notice that stops it.
-func resetError(topic string, partition int32, dl *kgo.ErrDataLoss) error {
-	return fmt.Errorf("offsetkeeper: %s/%d: the log was truncated or diverged (consumed to %d, reset to %d); reconcile the group's committed offsets, then restart Run: %w", topic, partition, dl.ConsumedTo, dl.ResetTo, dl)
+func resetError(dl *kgo.ErrDataLoss) error {
+	return fmt.Errorf("offsetkeeper: %s/%d: %w (consumed to %d, reset to %d); reconcile the group's committed offsets, then restart Run: %w", dl.Topic, dl.Partition, ErrLogReset, dl.ConsumedTo, dl.ResetTo, dl)
 }
 
 // appendDistinct appends err unless errs has it: a notice is the same one only by

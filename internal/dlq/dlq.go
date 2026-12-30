@@ -300,7 +300,11 @@ func List(ctx context.Context, cl *kgo.Client, topic string, fn func(Entry) erro
 func replay(ctx context.Context, cl *kgo.Client, e Entry, allow []string) error {
 	r := e.Record
 	if e.SourceTopic == "" {
-		return fmt.Errorf("dlq: %s/%d offset %d has no %s header, cannot tell where to replay it", r.Topic, r.Partition, r.Offset, HeaderSourceTopic)
+		has := "no"
+		if _, ok := previewHeader(r, HeaderSourceTopic); ok {
+			has = "an empty"
+		}
+		return fmt.Errorf("dlq: %s/%d offset %d has %s %s header, cannot tell where to replay it", r.Topic, r.Partition, r.Offset, has, HeaderSourceTopic)
 	}
 	if len(allow) > 0 && !slices.Contains(allow, e.SourceTopic) {
 		return fmt.Errorf("dlq: %s/%d offset %d names destination %q, which the allow-list does not permit", r.Topic, r.Partition, r.Offset, e.SourceTopic)
@@ -450,12 +454,12 @@ type ReplayOpts struct {
 	// with an error before that record is published, on every path. Nil
 	// allows every topic a route names.
 	AllowTopics []string
-	// SkipMissingRoute, when set, is called for every record whose route
-	// cannot be resolved — it has no offsetkeeper.source.topic header —
-	// instead of stopping the replay: the record is not published, its
-	// checkpoint moves past it, and the run goes on. Skipped records do not
-	// count towards Limit and Rate does not pace them. A record the
-	// allow-list refuses is not skipped.
+	// SkipMissingRoute, when set, is called for every record that has no
+	// offsetkeeper.source.topic header, instead of stopping the replay: the
+	// record is not published, its checkpoint moves past it, and the run goes
+	// on. Skipped records do not count towards Limit and Rate does not pace
+	// them. A record whose last such header is empty is not skipped, nor is one
+	// the allow-list refuses: it was routed, so it may be a real dead letter.
 	SkipMissingRoute func(entry Entry)
 }
 
@@ -550,7 +554,7 @@ func ReplayAllOpts(ctx context.Context, cl *kgo.Client, topic string, opts Repla
 	n := 0
 	err = read(ctx, cl, topic, rr.from, rr.end, opts.WarnLost, func(r *kgo.Record) error {
 		e := decode(r)
-		if e.SourceTopic == "" && opts.SkipMissingRoute != nil {
+		if _, routed := previewHeader(r, HeaderSourceTopic); !routed && opts.SkipMissingRoute != nil {
 			// Nothing to publish, so nothing to pace; the checkpoint below
 			// still moves past the record.
 			opts.SkipMissingRoute(e)

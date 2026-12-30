@@ -22,7 +22,8 @@ jobs:
         with: {go-version: "${{ matrix.go }}"}
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
-      - run: go test -race -count=1 -timeout=15m ./... # offsetkeeper/ takes about 8m here, near the default 10m
+      # offsetkeeper/ takes about 7m here. Many of its tests only wait: 4 at a time, the default, adds 3m.
+      - run: go test -race -count=1 -parallel=16 -timeout=15m ./...
       - if: matrix.go == '1.27.x'
         run: go vet ./... && go test -race -count=1 ./...
         working-directory: examples/otel

@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,13 +53,18 @@ func (h *captureHandler) contains(sub string) bool {
 // three running consumers (CONTRACT.md guarantee 19): the two streaming
 // orderings under the new default, and a forced cooperative batch variant on
 // the classic protocol, the path the slow-rejoin stall lived on, which must
-// keep its coverage. Every Run must stop with an error wrapping
-// *kgo.ErrDataLoss within 45s of the observed election (its return time is
-// compared with the election, not just the wait), the log end must have
-// shrunk below the committed 150, the reset must land within the truncated
-// log, and a sample of the group's committed offsets must not catch one off
+// keep its coverage. Every Run must stop with ErrLogReset within 45s of the
+// observed election (its return time is compared with the election, not just the
+// wait): for franz-go's *kgo.ErrDataLoss, whose reset must land within the
+// truncated log, or, if the member rejoined first, for its committed offset above
+// the log end (guarantee 24). The log end must have shrunk below the committed
+// 150, and a sample of the group's committed offsets must not catch one off
 // the value it held at the truncation (150): the check claims no more than
 // its samples, and samples that cannot answer are reported as inconclusive.
+//
+// Then three members join groups whose checkpoint, 150, names no leader epoch.
+// franz-go reports nothing for those, so Run's own check must stop them
+// (guarantee 24) before they handle a record.
 func TestTruncation(t *testing.T) {
 	if err := ensureCluster(); err != nil {
 		t.Fatalf("the chaos cluster did not start: %v", err)
@@ -180,6 +188,13 @@ func TestTruncation(t *testing.T) {
 	wait("ISR is only node 1", state(func(p kadm.PartitionDetail) bool { return len(p.ISR) == 1 && p.ISR[0] == 1 }))
 	produce(100, 50)
 	wait("all groups committed 150", committed(150))
+	seed := kadm.Offsets{}
+	seed.AddOffset(topic, 0, 150, -1) // no leader epoch
+	for g := range groups {
+		if resp, err := adm.CommitOffsets(ctx, g+"-late", seed); err != nil || resp.Error() != nil {
+			t.Fatalf("seed %s-late = %v, %v", g, err, resp.Error())
+		}
+	}
 	if err := docker("kill", "-s", "KILL", k1); err != nil {
 		t.Fatalf("kill %s: %v", k1, err)
 	}
@@ -308,6 +323,30 @@ func TestTruncation(t *testing.T) {
 	mu.Unlock()
 	cancel()
 	wg.Wait()
+	late := map[string]error{}
+	var handled atomic.Int64
+	lctx, lcancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer lcancel()
+	for g, tc := range groups {
+		wg.Go(func() {
+			err := offsetkeeper.Run(lctx, offsetkeeper.Config{Brokers: brokers, Group: g + "-late", Topics: []string{topic}, Ordering: tc.ord, PartitionWindow: tc.window, ClientOpts: tc.opts,
+				Logger: slog.New(&captureHandler{}), Handler: func(context.Context, *kgo.Record) error { handled.Add(1); return nil }})
+			mu.Lock()
+			late[g+"-late"] = err
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	for g, err := range late {
+		if !errors.Is(err, offsetkeeper.ErrLogReset) || !strings.Contains(err.Error(), "committed offset 150 is above the log end") {
+			t.Errorf("%s: Run returned %v, want ErrLogReset for a checkpoint above the log end", g, err)
+			continue
+		}
+		logf("%s: %v", g, err)
+	}
+	if n := handled.Load(); n != 0 {
+		t.Errorf("the late members handled %d records, want none", n)
+	}
 	mu.Lock()
 	for g := range groups {
 		if stalled[g] {
@@ -321,9 +360,15 @@ func TestTruncation(t *testing.T) {
 		}
 		err := returned[g]
 		var dl *kgo.ErrDataLoss
-		if !errors.As(err, &dl) {
-			t.Errorf("%s: Run returned %v, want an error wrapping *kgo.ErrDataLoss", g, err)
-		} else {
+		switch {
+		case !errors.Is(err, offsetkeeper.ErrLogReset):
+			t.Errorf("%s: Run returned %v, want ErrLogReset", g, err)
+		case !errors.As(err, &dl):
+			if !strings.Contains(err.Error(), "committed offset 150 is above the log end") {
+				t.Errorf("%s: Run returned %v, want *kgo.ErrDataLoss or the committed 150 above the log end", g, err)
+			}
+			logf("%s: Run stopped after a rejoin: %v", g, err)
+		default:
 			logf("%s: Run stopped on the truncation (consumed to %d, reset to %d)", g, dl.ConsumedTo, dl.ResetTo)
 			if dl.ConsumedTo < 150 {
 				t.Errorf("%s: ErrDataLoss consumed to %d, want at least 150: the groups had committed 150", g, dl.ConsumedTo)
@@ -345,7 +390,7 @@ func TestTruncation(t *testing.T) {
 	devMu.Unlock()
 	fctx, fcancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer fcancel()
-	for g := range groups {
+	for _, g := range slices.Concat(slices.Collect(maps.Keys(groups)), slices.Collect(maps.Keys(late))) {
 		os, err := adm.FetchOffsetsForTopics(fctx, g, topic)
 		if err != nil {
 			t.Errorf("FetchOffsetsForTopics(%s) = %v", g, err)

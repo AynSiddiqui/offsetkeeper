@@ -35,9 +35,11 @@ type path struct {
 
 type partitionsFunc = func(context.Context, *kgo.Client, map[string][]int32)
 
-// selectHook picks the path from HookNewClient: before any client goroutine, so
-// callbacks read w.path unlocked, and before kgo wraps and defaults the callbacks
-// in its config, after which they no longer tell who set them.
+// selectHook also notes the group's generation (OnBrokerRead) and the loss of a
+// whole assignment (OnGroupManageError). It picks the path from HookNewClient:
+// before any client goroutine, so callbacks read w.path unlocked, and before kgo
+// wraps and defaults the callbacks in its config, after which they no longer tell
+// who set them.
 type selectHook struct{ w *worker }
 
 // OnNewClient selects once, for the client the worker creates. Client.Opts hands
@@ -45,6 +47,31 @@ type selectHook struct{ w *worker }
 func (h selectHook) OnNewClient(cl *kgo.Client) {
 	if h.w.owner.CompareAndSwap(nil, cl) {
 		h.w.path = h.w.selectPath(cl)
+		h.w.unseen = !h.w.isOurs(cl, cl.OptValue(kgo.OnPartitionsRevoked), h.w.onRevoked) ||
+			!h.w.isOurs(cl, cl.OptValue(kgo.OnPartitionsLost), h.w.onLost)
+		server, _ := cl.OptValue(kgo.ServerSideBalancer).(bool)
+		h.w.epochs = server || cl.Context().Value("opt_in_kafka_next_gen_balancer_beta") != nil // see ineligible
+	}
+}
+
+// OnGroupManageError follows each loss that ends a group session with an error for the
+// next poll, whoever holds kgo.OnPartitionsLost. It acts only if ClientOpts hides losses
+// from us: a client built from ours calls it too and cannot be told apart, while the
+// callbacks can tell. With such ClientOpts that client can postpone a stop (guarantee 23).
+func (h selectHook) OnGroupManageError(error) {
+	h.w.mu.Lock()
+	defer h.w.mu.Unlock()
+	if h.w.unseen {
+		clear(h.w.unfetched)
+	}
+}
+
+// OnBrokerRead notes the generation before kgo acts on any response: a member of an
+// idle topic can join, and be told it is unknown, without a poll returning. As a
+// hook of ours it runs whatever callbacks ClientOpts sets.
+func (h selectHook) OnBrokerRead(kgo.BrokerMetadata, int16, int, time.Duration, time.Duration, error) {
+	if h.w.created.Load() {
+		h.w.sawGeneration()
 	}
 }
 
