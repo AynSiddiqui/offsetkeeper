@@ -118,7 +118,9 @@ func (w *worker) pollStop(now time.Time, gen int32, fetches kgo.Fetches) error {
 			// What refuses the client or its group was over only if one join both got
 			// its offsets, which can be refused after every join, and was into another
 			// generation: two members of one kgo.InstanceID take turns in the same.
-			healed = f.worked != worked && f.gen != worked.gen
+			// A KIP-848 epoch also moves inside a session, which worked does not show:
+			// there both must have happened, in any order.
+			healed = f.worked != worked && (f.gen != worked.gen || w.epochs && f.gen != gen)
 		}
 		if !ok || f.cause != cause || healed {
 			f = pollFault{cause: cause, gen: gen, worked: worked, first: now}

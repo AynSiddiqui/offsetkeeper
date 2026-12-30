@@ -141,7 +141,7 @@ func (w *worker) checkEnds(ctx context.Context, cl *kgo.Client, saved map[topicP
 	if len(saved) == 0 {
 		return
 	}
-	limit, cancel := context.WithTimeoutCause(ctx, checkpointTimeout, errTimeUp)
+	limit, cancel := context.WithTimeoutCause(ctx, w.checkLimit, errTimeUp)
 	defer cancel()
 	stop := false
 	record := func(above []error) {
@@ -188,7 +188,7 @@ func (w *worker) checkEnds(ctx context.Context, cl *kgo.Client, saved map[topicP
 			break
 		}
 		for leader, of := range ask {
-			next[leader] = now.Add(checkpointTimeout) // not before it replied
+			next[leader] = now.Add(w.checkLimit) // not before it replied
 			send(func() func() {
 				ends := logEnds(limit, cl, leader, of)
 				return func() {

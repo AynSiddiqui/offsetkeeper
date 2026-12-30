@@ -245,6 +245,45 @@ func TestOptionsReplayRejectsInheritedCallbacks(t *testing.T) {
 	}
 }
 
+type groupErrorFunc func(error)
+
+func (f groupErrorFunc) OnGroupManageError(err error) { f(err) }
+
+// Nor may a group error of such a client end the wait for our own offsets: our next
+// join would then count as a session that works, and postpone the stop of guarantee 23.
+func TestOptionsReplayKeepsUnfetched(t *testing.T) {
+	brokers := testenv.Brokers(t)
+	w := selected(t, streamConfig([]string{"127.0.0.1:1"}, "t", "g")) // it never joins
+	w.onAssigned(t.Context(), w.cl, tpMap([]int32{0}))
+	refused := make(chan error, 1)
+	other, err := kgo.NewClient(append(slices.Clone(w.cl.Opts()), kgo.SeedBrokers(brokers...), kgo.ConsumerGroup(testenv.Group(t)),
+		kgo.ConsumeTopics(testenv.Topic(t, brokers, 1)), kgo.SessionTimeout(24*time.Hour), // more than a broker allows
+		kgo.WithHooks(groupErrorFunc(func(err error) { // after our hook
+			select {
+			case refused <- err:
+			default:
+			}
+		})))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.CloseAllowingRebalance()
+	select {
+	case err := <-refused:
+		if !errors.Is(err, kerr.InvalidSessionTimeout) {
+			t.Errorf("the other client met %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the other client met no group error")
+	}
+	w.onAssigned(t.Context(), w.cl, nil) // a join that brings nothing new
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.unfetched) != 1 || w.worked.n != 0 {
+		t.Errorf("%d partitions wait for their offsets and %d sessions work, want 1 and 0", len(w.unfetched), w.worked.n)
+	}
+}
+
 func TestOptionsReplayRace(t *testing.T) {
 	first := selected(t, streamConfig(testenv.Brokers(t), "t", testenv.Group(t)))
 	opts := append(slices.Clone(first.cl.Opts()), kgo.Balancers(kgo.RangeBalancer()))

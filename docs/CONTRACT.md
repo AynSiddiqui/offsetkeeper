@@ -1062,7 +1062,9 @@ is guarantee 21.
     - for the client and its group, once this member has joined another generation and
       in that one also got the offsets of its partitions, or had none to get. A broker
       can accept every join and refuse every offset fetch, and a fetch that a rebalance
-      interrupted is still to be done after a join that brings nothing new;
+      interrupted is still to be done after a join that brings nothing new. With
+      `kgo.ServerSideBalancer` it is enough that both happened since the first report,
+      in any order: a KIP-848 generation also moves without a join;
     - never for a topic.
 
     `Run` learns from its kgo callbacks whether the offsets came, so one of yours in
@@ -1073,9 +1075,13 @@ is guarantee 21.
     - `kgo.OnPartitionsAssigned`: it does not see such a join, so only fetched offsets
       do;
     - `kgo.OnPartitionsRevoked` or `kgo.OnPartitionsLost`: it does not see that a
-      partition was taken before its offset came. After one, a join that leaves the
-      member without partitions does not count until offsets come or polls report an
-      error of the group; the joins after that do.
+      partition was taken before its offset came. After one, a join that brings the
+      member nothing new does not count, even if it still holds other partitions, until
+      offsets come or franz-go tells its hooks that a group session failed
+      (`kgo.HookGroupManageError`); the joins after that do. Not every group error a
+      poll reports does that, nor every loss under KIP-848. A client you build from
+      `Client.Opts` of `Run`'s client shares the hook: with one of these two callbacks
+      yours, its group errors can postpone the stop of `Run` without end.
 
     `Run` sees reports only: a fetch that works and returns no record is invisible
     to it, so this is repeated evidence, not proof that nothing worked in between.

@@ -662,7 +662,7 @@ func TestCheckpointVerdictIsKept(t *testing.T) {
 	for _, tc := range []struct {
 		end  string
 		lows int32
-		cut  bool // the end interrupts the check
+		cut  bool // the end interrupts the check, whose own limit is a minute then
 		stop bool
 	}{
 		{"the others settle", enough, false, true},
@@ -730,18 +730,22 @@ func TestCheckpointVerdictIsKept(t *testing.T) {
 				// Run's own check, but the test sees whether its session ended first.
 				var w *worker
 				var cut atomic.Bool
-				cfg.ClientOpts = append(slices.Clone(balancers), kgo.WithHooks(newClientFunc(func(cl *kgo.Client) { w = workerOf(cl) })),
+				cfg.ClientOpts = append(slices.Clone(balancers), kgo.WithHooks(newClientFunc(func(cl *kgo.Client) {
+					if w = workerOf(cl); tc.cut {
+						w.checkLimit = time.Minute
+					}
+				})),
 					kgo.OnOffsetsFetched(func(ctx context.Context, cl *kgo.Client, resp *kmsg.OffsetFetchResponse) error {
 						from := time.Now()
 						err := w.onOffsetsFetched(ctx, cl, resp)
-						if ctx.Err() != nil && time.Since(from) < checkpointTimeout {
+						if ctx.Err() != nil && time.Since(from) < w.checkLimit {
 							cut.Store(true)
 						}
 						return err
 					}))
 				if tc.end == "a missing DLQ" {
 					cfg.DLQTopic = "missing"
-					cfg.ClientOpts = append(cfg.ClientOpts, kgo.UnknownTopicRetries(8)) // the answers take 1s or more
+					cfg.ClientOpts = append(cfg.ClientOpts, kgo.UnknownTopicRetries(8)) // more asks than fit: Run stops after dlqCheckTimeout
 				}
 				wait, stop := ending(t, cfg)
 				eventually(t, "the last low end, and one more ask", func() bool { return low.Load() >= tc.lows && open.Load() > tc.lows })
@@ -923,11 +927,11 @@ func TestCheckpointSlowLeader(t *testing.T) {
 	group := testenv.Group(t)
 	testenv.Produce(t, b, records(topic, 3)...)
 	checkpoint(t, b, group, topic, 0, 3, -1)
-	from := time.Now()
+	from := sync.OnceValue(time.Now) // the first ask
 	c.ControlKey(int16(kmsg.ListOffsets), func(r kmsg.Request) (kmsg.Response, error, bool) {
 		c.KeepControl()
-		c.SleepControl(func() { <-time.After(time.Until(from.Add(3 * time.Second))) }) // a broker that just came up
-		if time.Since(from) > 3100*time.Millisecond {
+		c.SleepControl(func() { <-time.After(time.Until(from().Add(time.Second))) }) // a broker that just came up
+		if time.Since(from()) > 1100*time.Millisecond {
 			return nil, nil, false
 		}
 		resp := r.ResponseKind().(*kmsg.ListOffsetsResponse)
@@ -1154,7 +1158,7 @@ func TestLogResetJoinsEveryError(t *testing.T) {
 				cfg := streamConfig(b, topic, group, tc.opts...)
 				m.set(&cfg)
 				cfg.DLQTopic = tc.dlq
-				limit := 5 * time.Second
+				limit := 20 * time.Second      // a missing DLQ takes 3s to tell
 				if tc.at < 0 && tc.dlq == "" { // only the cancel ends it
 					limit = time.Second
 				}

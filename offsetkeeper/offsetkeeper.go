@@ -421,6 +421,8 @@ type worker struct {
 	worked     groupSession       // the last session that got the offsets it needed, if any; mu guards it
 	unfetched  map[topicPart]bool // assigned, and their offsets not fetched yet; mu guards it
 	unseen     bool               // ClientOpts replaces onRevoked or onLost; set with path
+	epochs     bool               // ClientOpts asks for KIP-848; set with path
+	checkLimit time.Duration      // checkpointTimeout; a field only so that a test can lengthen it
 
 	// What polls reported (polls.go); only the poll loop, on Run's goroutine, uses it.
 	faults     map[topicPart]pollFault // by scope, see pollScope
@@ -506,7 +508,7 @@ func prefixLen(items []*item) int {
 
 // newWorker returns the worker for cfg, which withDefaults has validated.
 func newWorker(cfg Config, cl *kgo.Client) *worker {
-	w := &worker{cfg: cfg, cl: cl, urgent: make(chan struct{}, 1), unfetched: map[topicPart]bool{}}
+	w := &worker{cfg: cfg, cl: cl, urgent: make(chan struct{}, 1), unfetched: map[topicPart]bool{}, checkLimit: checkpointTimeout}
 	// ByKey always bounds the Handler calls, by default. A ByPartition Run has a
 	// cap only when it set one explicitly; raw test workers may skip this and
 	// leave sem nil for no bound.

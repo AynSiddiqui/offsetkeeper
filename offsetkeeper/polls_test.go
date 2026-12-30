@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -1167,6 +1168,58 @@ func TestPollStopPolicy(t *testing.T) {
 			_, gen := w.cl.GroupMetadata()
 			return w.worked.n > 0 && gen > 0 && w.worked.gen == gen
 		})
+		if w.epochs {
+			t.Error("a classic member is judged by the KIP-848 rule")
+		}
+	})
+	// A KIP-848 epoch also moves while a session goes on. kgo then assigns nothing, so
+	// no session is counted, but the group accepts the member as after a join.
+	t.Run("an epoch moves inside a session", func(t *testing.T) {
+		if os.Getenv("OFFSETKEEPER_BROKERS") != "" && !testenv.ConsumerProtocol() {
+			t.Skip("KIP-848 only")
+		}
+		for name, opt := range map[string]kgo.Opt{"kgo.ServerSideBalancer": kgo.ServerSideBalancer(), "the context key": beta()} {
+			t.Run(name, func(t *testing.T) {
+				b := testenv.Brokers(t)
+				topic, groupID := testenv.Topic(t, b, 1), testenv.Group(t)
+				w := selected(t, streamConfig(b, topic, groupID, opt))
+				testenv.Produce(t, b, records(topic, 1)...)
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+				defer cancel()
+				if fs := w.cl.PollFetches(ctx); fs.NumRecords() != 1 { // so its offsets came
+					t.Fatalf("polled %d records: %v", fs.NumRecords(), fs.Err())
+				}
+				w.cl.AllowRebalance()
+				session := func() groupSession {
+					w.mu.Lock()
+					defer w.mu.Unlock()
+					return w.worked
+				}
+				was := session()
+				other, err := kgo.NewClient(kgo.SeedBrokers(b...), kgo.ConsumerGroup(groupID), kgo.ConsumeTopics(testenv.Topic(t, b, 1)), kgo.ServerSideBalancer())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer other.Close()
+				var gen int32
+				eventually(t, "a later epoch", func() bool {
+					w.cl.ForceRebalance() // a heartbeat now
+					_, gen = w.cl.GroupMetadata()
+					return gen > was.gen
+				})
+				if now := session(); now != was {
+					t.Fatalf("session %+v follows %+v: the test shows nothing", now, was)
+				}
+				// The group had refused the member before that session, in the same epoch.
+				start := time.Now()
+				w.faults = map[topicPart]pollFault{{"", -1}: {cause: kerr.GroupAuthorizationFailed.Message, gen: was.gen, first: start, last: start}}
+				for _, at := range []time.Duration{half, pollGrace, pollGrace + s} {
+					if err := w.pollStop(start.Add(at), gen, group(kerr.GroupAuthorizationFailed)); err != nil {
+						t.Errorf("stopped %s after the refusal before a session that worked: %v", at, err)
+					}
+				}
+			})
+		}
 	})
 	// What a caller's callback hides is not kept for ever, and ends with a group error.
 	t.Run("partitions taken unseen", func(t *testing.T) {

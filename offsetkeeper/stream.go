@@ -49,16 +49,21 @@ func (h selectHook) OnNewClient(cl *kgo.Client) {
 		h.w.path = h.w.selectPath(cl)
 		h.w.unseen = !h.w.isOurs(cl, cl.OptValue(kgo.OnPartitionsRevoked), h.w.onRevoked) ||
 			!h.w.isOurs(cl, cl.OptValue(kgo.OnPartitionsLost), h.w.onLost)
+		server, _ := cl.OptValue(kgo.ServerSideBalancer).(bool)
+		h.w.epochs = server || cl.Context().Value("opt_in_kafka_next_gen_balancer_beta") != nil // see ineligible
 	}
 }
 
 // OnGroupManageError follows each loss that ends a group session with an error for the
-// next poll, whoever holds kgo.OnPartitionsLost. A client built from ours calls it too,
-// which can only delay a stop.
+// next poll, whoever holds kgo.OnPartitionsLost. It acts only if ClientOpts hides losses
+// from us: a client built from ours calls it too and cannot be told apart, while the
+// callbacks can tell. With such ClientOpts that client can postpone a stop (guarantee 23).
 func (h selectHook) OnGroupManageError(error) {
 	h.w.mu.Lock()
 	defer h.w.mu.Unlock()
-	clear(h.w.unfetched)
+	if h.w.unseen {
+		clear(h.w.unfetched)
+	}
 }
 
 // OnBrokerRead notes the generation before kgo acts on any response: a member of an
