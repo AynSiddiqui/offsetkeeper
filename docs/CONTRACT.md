@@ -1060,10 +1060,13 @@ is guarantee 21.
     - for a partition, once this member has joined another generation of its group,
       since the partition may have been another member's meanwhile;
     - for the client and its group, only if this member also got the offsets of its
-      new partitions, or had none to get. A broker can accept every join and refuse
-      every offset fetch. If a `kgo.OnOffsetsFetched` of yours replaces `Run`'s,
-      `Run` cannot see that it got them, and only a join with no new partition starts
-      the 60s over;
+      partitions, or had none to get. A broker can accept every join and refuse every
+      offset fetch, and a fetch that a rebalance interrupted is still to be done after
+      a join that brings nothing new. `Run` learns this from its kgo callbacks. With a
+      `kgo.OnOffsetsFetched` of yours it never sees that the offsets came, so only a
+      join that leaves the member without partitions starts the 60s over; with a
+      `kgo.OnPartitionsAssigned` of yours it does not see such a join, so only fetched
+      offsets do;
     - never for a topic.
 
     `Run` sees reports only: a fetch that works and returns no record is invisible
@@ -1085,7 +1088,8 @@ is guarantee 21.
     `TestOversizedBatchBesideAnotherFailure` (internal),
     `TestDuplicateInstanceStopsOne`, and on kfake only:
     `TestPermanentPollErrorStopsRun`, `TestCrashedInstanceIsWaitedFor`,
-    `TestGroupFull`, `TestJoinThenRefused`, `TestOutageDoesNotStopRun`,
+    `TestGroupFull`, `TestJoinThenRefused`, `TestStandbyRefused`,
+    `TestOutageDoesNotStopRun`,
     `TestIdleMemberOutageDoesNotStopRun`,
     `TestHealedPollErrorDoesNotStopRun`, `TestPollStopJoinsTheBatch`.
 
@@ -1106,10 +1110,11 @@ is guarantee 21.
       report less than the log holds;
     - three answers without such an end settle it. A refusal for good is one of the
       three; an answer that asks for a retry, as during an election, is not;
-    - a lower end that no answer cleared stops `Run`, however late it came, also if
-      the other answers were errors or the 5s ended first;
+    - a lower end that no answer cleared stops `Run`, once the partition is settled or
+      the 5s are up, however late that end came and also if the other answers were
+      errors;
     - a partition whose leaders told no end in the 5s, or refused three times, is
-      read unchecked, as before.
+      read unchecked. No later poll checks it: the next assignment does.
 
     The leader epoch of the offset makes no difference. franz-go checks one only if
     the broker supports it and still has a record of it, and if no callback of yours
@@ -1117,8 +1122,13 @@ is guarantee 21.
     guarantee 19), `Run`'s error has both. A topic stopped as recreated is not
     checked (guarantee 17).
 
-    `Run`'s error has a reset it found whatever else ended it, for example a missing
-    DLQ topic at the start, and also one it found only while it closed.
+    From that moment the verdict is in `Run`'s error, whatever ends the check, the
+    session or `Run`: a rebalance, a cancel, a missing DLQ topic at the start, a
+    partition that is still being asked about, or the close. It stays there if the log
+    grows past the offset meanwhile. `Run` stops when the check of all its partitions
+    has ended, so that one error names every offset found. Before that moment a low end
+    is no verdict: if the check is interrupted after one or two, a rebalance begins it
+    again, and a cancelled `Run` returns nil and leaves it to the next start.
 
     The cost is one `ListOffsets` round per assignment. If a leader does not answer,
     the partitions assigned with it wait up to 5s. With a cooperative balancer those
@@ -1129,17 +1139,17 @@ is guarantee 21.
     the group's offsets were copied to a cluster whose log is behind them, or belong
     to a topic of the same name that was deleted.
 
-    `ClientOpts` can take the check away:
-    - your own `kgo.OnOffsetsFetched` replaces it, a nil one and one replayed from
-      another Run's `Client.Opts` included;
-    - with `kgo.AdjustFetchOffsetsFn` it is skipped, since you may not read from the
-      group's offsets.
+    Two options in `ClientOpts` turn the check off, and nothing takes its place:
+    - your own `kgo.OnOffsetsFetched`, which replaces it, a nil one and one replayed
+      from another Run's `Client.Opts` included;
+    - `kgo.AdjustFetchOffsetsFn`, since you may not read from the group's offsets.
 
-    What is left then is a look at the polls. If a partition's first records start
-    below the group's offset, under a high watermark that is below it too, `Run` asks
-    the leader as above. The watermark proves nothing by itself, since a follower's
-    lags: if the leader tells no end, `Run` reads on. All this sees nothing of a
-    partition that returns no record.
+    If `Run` then starts at an offset above the log end, it reads on where
+    `kgo.ConsumeResetOffset` says, with no error. The same holds for a partition that
+    is read unchecked, as above. Two things can still stop `Run`: franz-go reports the
+    loss if the offset has a leader epoch (guarantee 19), and `kgo.NoResetOffset` makes
+    the offset a permanent error (guarantee 23).
+
     A seek of yours, for example in `kgo.OnPartitionsAssigned`, does not override a
     bad offset: reset the group's offset instead.
 
@@ -1155,14 +1165,14 @@ is guarantee 21.
     4. start the members.
     Proof: `TestCheckpointAboveEndStopsRun`, `TestCheckpointInRangeStarts`,
     `TestCheckpointAboveEndBeforeTheFirstPoll`, `TestCheckpointAboveEndMidRun`,
-    `TestResumedBelowCheckpointStopsRun`, `TestTruncation` (failover harness), and on
+    `TestCheckpointNotChecked`, `TestTruncation` (failover harness), and on
     kfake only: `TestEndCheck` (internal), `TestCheckpointAboveEndOldVersions`,
     `TestCheckpointAboveEndUndefinedEpoch`, `TestCheckpointAnswers`,
     `TestCheckpointMixedAnswers`, `TestCheckpointLeaderMoves`,
     `TestCheckpointSilentNeighbour`, `TestCheckpointSlowLeader`,
     `TestCheckpointUnanswered`, `TestCheckpointInterruptedByRebalance`,
-    `TestCheckpointNotRead`, `TestResumedAsksTheLeader`,
-    `TestLogResetJoinsEveryError`.
+    `TestCheckpointVerdictIsKept`,
+    `TestCheckpointNotRead`, `TestLogResetJoinsEveryError`.
 
 ## Not promised
 
@@ -1199,17 +1209,27 @@ is guarantee 21.
     assigned the partition, after a stop by guarantee 24 too: `Run` resumes at the
     checkpoint and skips the records below it, handled or not, with no error,
     whatever the reset policy. Proof: `TestRegrownLogIsNotDetected`;
-  - no leader answered the check, or your `ClientOpts` took it away, and the
-    partition returned no record from below the checkpoint while the log was short.
+  - no leader told its log end in the 5s of the check, or your `ClientOpts` turned it
+    off: `Run` reads on where the reset policy says, with no error, although the log
+    is still short. Proof: `TestCheckpointNotChecked`.
 
   Otherwise the commits `Run` sends carry the leader epoch of the record they name;
   with one, and OffsetFetch v5 and OffsetForLeaderEpoch v2 on client and broker,
   franz-go can detect the loss after the log has grown again too, and guarantee 19
   applies. It cannot if the broker answers that it has no record of that epoch (end
-  offset -1): franz-go v1.22.5 then tells no poll. At a start it keeps the offset,
-  so a log that diverged below an offset it still reaches goes unnoticed; a
-  partition this member has already read from it resets by time instead. After a log
-  loses data, compare the group's offsets with the log end before you start `Run`.
+  offset -1). What franz-go v1.22.5 does then depends on when it asks:
+  - at a start it keeps the offset and tells no poll, so a log that diverged below an
+    offset it still reaches goes unnoticed;
+  - for a partition this member already reads, `kgo.ConsumeResetOffset` decides where
+    it goes on, and a poll brings a notice. A reset backward stops `Run` (guarantee
+    19). With `AtEnd` on a log that is no shorter it goes on at the end of the log and
+    skips the records written since the last one this member read; the notice is then
+    only logged and passed to `OnPollError`, unless records are uncommitted where the
+    consumer streams. With `kgo.NoResetOffset` it keeps the offset and tells no poll.
+    Proof (kfake only): `TestUndefinedEpochMidRun`.
+
+  After a log loses data, compare the group's offsets with the log end before you
+  start `Run`.
 - **Returning every permanent consumer error.** Guarantee 23 covers the causes it
   lists, once polls report them. `Run` stays alive, and handles nothing from what
   the error affects, for:

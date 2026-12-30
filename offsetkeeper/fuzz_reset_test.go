@@ -13,6 +13,12 @@
 // be skipped: Run was cancelled, or lost the partition, between the poll and the
 // pin, and retention then passed a checkpoint that named no record.
 //
+// That excuse is no licence to commit such a checkpoint. Where the consumer streams,
+// a commit that ends in a gap names the next record Run holds, in its window or
+// beyond it. What it holds is read from Config.Progress while the record before the
+// gap is still unsettled: the hook also fires for records of a paused partition,
+// which kgo then drops.
+//
 // OFFSETKEEPER_RANDOM_CUTS=1 runs the same schedules with the default start
 // and reset policy and members' networks cut past the session timeout instead
 // of the AtEnd reset; then every record produced is owed, polled before or not.
@@ -147,7 +153,7 @@ func (l *sfTrace) badL(n *atomic.Int64, f string, a ...any) {
 // start and reset policy; then every record produced is owed, polled before or not.
 var sfCuts = os.Getenv("OFFSETKEEPER_RANDOM_CUTS") == "1"
 
-var sfTotal struct{ runs, commits, passed, lost, stuck, starts, deletes, polled, excused, cuts, eraLost, eraRevoked, runErr atomic.Int64 }
+var sfTotal struct{ runs, commits, passed, short, lost, stuck, starts, deletes, polled, excused, cuts, eraLost, eraRevoked, runErr atomic.Int64 }
 
 func TestRandomReset(t *testing.T) {
 	from, _ := strconv.ParseInt(os.Getenv("OFFSETKEEPER_RANDOM_FROM"), 10, 64)
@@ -164,7 +170,7 @@ func TestRandomReset(t *testing.T) {
 			})
 		}
 	})
-	t.Logf("RESULT partitions lost %d, revoked %d, Run errors %d, cuts %d, seeds %d, member starts %d, records polled %d (%d not owed later), log deletions %d, commits %d: PASSED %d LOST %d STUCK %d", sfTotal.eraLost.Load(), sfTotal.eraRevoked.Load(), sfTotal.runErr.Load(), sfTotal.cuts.Load(), sfTotal.runs.Load(), sfTotal.starts.Load(), sfTotal.polled.Load(), sfTotal.excused.Load(), sfTotal.deletes.Load(), sfTotal.commits.Load(), sfTotal.passed.Load(), sfTotal.lost.Load(), sfTotal.stuck.Load())
+	t.Logf("RESULT partitions lost %d, revoked %d, Run errors %d, cuts %d, seeds %d, member starts %d, records polled %d (%d not owed later), log deletions %d, commits %d: PASSED %d SHORT %d LOST %d STUCK %d", sfTotal.eraLost.Load(), sfTotal.eraRevoked.Load(), sfTotal.runErr.Load(), sfTotal.cuts.Load(), sfTotal.runs.Load(), sfTotal.starts.Load(), sfTotal.polled.Load(), sfTotal.excused.Load(), sfTotal.deletes.Load(), sfTotal.commits.Load(), sfTotal.passed.Load(), sfTotal.short.Load(), sfTotal.lost.Load(), sfTotal.stuck.Load())
 }
 
 func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
@@ -187,6 +193,7 @@ func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
 		started = map[sfKey]bool{} // a handler ran for it
 		owed    = map[sfKey]bool{} // see the top of this file
 		settled = map[sfKey]bool{}
+		next    = map[sfKey]int64{} // the record held after this one by the Run that handled it last
 		final   atomic.Bool
 	)
 	if !sfCuts {
@@ -237,6 +244,9 @@ func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
 						log.badL(&sfTotal.passed, "PASSED p%d: commit %d over the unsettled %d", p.Partition, p.Offset, k.o)
 					}
 				}
+				if o := next[sfKey{p.Partition, p.Offset - 1}]; !sfCuts && o > p.Offset {
+					log.badL(&sfTotal.short, "SHORT p%d: commit %d names no record, and Run holds %d", p.Partition, p.Offset, o)
+				}
 			}
 		}
 		return nil, nil, false
@@ -281,6 +291,9 @@ func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
 		cfg := base
 		ctx, cancel := context.WithCancel(context.Background())
 		link, over := new(sfLink), new(atomic.Bool)
+		if !batch { // the batch path fills none
+			cfg.Progress = new(Progress)
+		}
 		cfg.ClientOpts = append(slices.Clone(base.ClientOpts), kgo.Dialer(link.dial), kgo.WithHooks(sfPolled(func(r *kgo.Record) {
 			if ctx.Err() != nil {
 				return // the poll the cancel ended: Run admits none of it
@@ -323,6 +336,27 @@ func scanFuzz(t *testing.T, seed int64, batch bool, set func(*Config)) {
 			if !settled[k] {
 				noteL("run%d settles p%d/%d", me, r.Partition, r.Offset)
 				settled[k] = true
+			}
+			for _, pp := range cfg.Progress.Snapshot() {
+				if pp.Partition != r.Partition || pp.FirstUnsettledOffset < 0 {
+					continue
+				}
+				// Run receives the visible records in order, so it holds the first of them
+				// from the unsettled one on. None of these is in a commit yet.
+				var held []int64
+				for k := range polled {
+					if k.p == pp.Partition && k.o >= pp.FirstUnsettledOffset {
+						held = append(held, k.o)
+					}
+				}
+				slices.Sort(held)
+				held = held[:min(len(held), pp.WindowRecords-pp.SettledPrefixRecords+pp.OverflowRecords)]
+				for i, o := range held {
+					next[sfKey{pp.Partition, o}] = 0
+					if i+1 < len(held) {
+						next[sfKey{pp.Partition, o}] = held[i+1]
+					}
+				}
 			}
 			mu.Unlock()
 			return nil

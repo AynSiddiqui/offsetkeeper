@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -32,7 +31,8 @@ const checkpointTimeout = 5 * time.Second
 // kgo.ConsumeResetOffset says, with no error, and once the log outgrew the offset a
 // restart would skip the records below it. An offset with a leader epoch is no
 // exception: kgo checks that only if the broker supports it, knows the epoch, and
-// the caller does not seek. kgo has assigned nothing to read yet.
+// the caller does not seek. kgo has assigned nothing to read yet, and nothing looks
+// at these offsets later.
 // A failed check still returns nil: Run ends by itself, and an error here would
 // cost the partitions it already owns their final commit.
 func (w *worker) onOffsetsFetched(ctx context.Context, cl *kgo.Client, resp *kmsg.OffsetFetchResponse) error {
@@ -40,15 +40,15 @@ func (w *worker) onOffsetsFetched(ctx context.Context, cl *kgo.Client, resp *kms
 		return nil // a client built from ours with Client.Opts
 	}
 	w.sessions.Add(1)
-	if adjust, _ := cl.OptValue(kgo.AdjustFetchOffsetsFn).(func(context.Context, map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error)); adjust != nil {
-		return nil // it may keep the offsets elsewhere and ignore the group's
-	}
 	saved := map[topicPart]int64{}
-	for _, g := range resp.Groups {
-		for _, t := range g.Topics {
-			for _, p := range t.Partitions {
-				if p.ErrorCode == 0 && p.Offset > 0 {
-					saved[topicPart{t.Topic, p.Partition}] = p.Offset
+	// A caller's function may keep the offsets elsewhere and ignore the group's.
+	if adjust, _ := cl.OptValue(kgo.AdjustFetchOffsetsFn).(func(context.Context, map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error)); adjust == nil {
+		for _, g := range resp.Groups {
+			for _, t := range g.Topics {
+				for _, p := range t.Partitions {
+					if p.ErrorCode == 0 && p.Offset > 0 {
+						saved[topicPart{t.Topic, p.Partition}] = p.Offset
+					}
 				}
 			}
 		}
@@ -56,78 +56,100 @@ func (w *worker) onOffsetsFetched(ctx context.Context, cl *kgo.Client, resp *kms
 	w.mu.Lock() // a recreated topic is not read until Run restarts
 	maps.DeleteFunc(saved, func(tp topicPart, _ int64) bool { return w.recreated[tp.topic] })
 	w.mu.Unlock()
-	above := aboveEnd(ctx, cl, saved)
+	w.checkEnds(ctx, cl, saved)
 	if ctx.Err() != nil {
 		// The session ended first. The error makes kgo fetch these offsets, and so
 		// check them, again before it reads the partitions.
 		return ctx.Err()
 	}
-	w.failResets(above)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	clear(w.unfetched) // kgo asks for all of them at once
 	return nil
 }
 
 // endCheck decides which of the offsets in saved are above their log's end, from
 // what the partitions' leaders answer. Each partition is judged by itself:
 //
-//   - An end at or past the offset clears it for good, whatever came before or
-//     comes after: a leader that just took over can tell less than the log holds.
+//   - An end at or past the offset clears it, whatever came before: a leader that
+//     just took over can tell less than the log holds.
 //   - A lower end counts against it until then, however late it comes. Neither
 //     refusals nor silence disprove it, and reading on could skip records.
 //   - Three answers settle it, and it is not asked about again. An end is an answer,
-//     and so is a refusal for good.
+//     and so is a refusal for good. The offset is above the end if one of them, or a
+//     later one, was a low end. So it is if the time is up after a low end.
 //   - Nothing else is an answer: no reply, a reply without the partition, or an error
 //     a retry can end, as during an election.
 //
-// When all are settled or the time is up, a low end that nothing cleared is an
-// error, and every other partition is read, checked or not.
+// Cleared and above are final. A partition that is neither in the end is read.
 type endCheck struct {
 	saved   map[topicPart]int64
-	cleared map[topicPart]bool
-	low     map[topicPart]int64 // the last low end, cleared or not
+	low     map[topicPart]int64 // the last low end
 	answers map[topicPart]int
+	final   map[topicPart]bool
 }
 
 func newEndCheck(saved map[topicPart]int64) *endCheck {
-	return &endCheck{saved: saved, cleared: map[topicPart]bool{}, low: map[topicPart]int64{}, answers: map[topicPart]int{}}
+	return &endCheck{saved: saved, low: map[topicPart]int64{}, answers: map[topicPart]int{}, final: map[topicPart]bool{}}
 }
 
 // judge takes one leader's reply: the end of each partition it answered for, -1
-// for a refusal.
-func (c *endCheck) judge(ends map[topicPart]int64) {
+// for a refusal. It returns an error for each offset that this proves above the end.
+func (c *endCheck) judge(ends map[topicPart]int64) []error {
 	for tp, end := range ends {
 		c.answers[tp]++
 		switch {
+		case c.final[tp]:
 		case end >= c.saved[tp]:
-			c.cleared[tp] = true
+			c.final[tp] = true
 		case end >= 0:
 			c.low[tp] = end
 		}
 	}
+	return c.above(3)
 }
 
-func (c *endCheck) settled(tp topicPart) bool { return c.cleared[tp] || c.answers[tp] >= 3 }
+func (c *endCheck) settled(tp topicPart) bool { return c.final[tp] || c.answers[tp] >= 3 }
 
-func (c *endCheck) errs() (errs []error) {
+// above makes each low end that nothing cleared final, and returns its error, if the
+// partition has that many answers: three, or one when the time is up.
+func (c *endCheck) above(answers int) (errs []error) {
 	for _, tp := range slices.SortedFunc(maps.Keys(c.low), func(a, b topicPart) int {
 		return cmp.Or(cmp.Compare(a.topic, b.topic), cmp.Compare(a.partition, b.partition))
 	}) {
-		if !c.cleared[tp] {
+		if !c.final[tp] && c.answers[tp] >= answers {
+			c.final[tp] = true
 			errs = append(errs, fmt.Errorf("offsetkeeper: %s/%d: the group's committed offset %d is above the log end %d (%w, or the offset was never right); reset the group's offset, then restart Run", tp.topic, tp.partition, c.saved[tp], c.low[tp], ErrLogReset))
 		}
 	}
 	return errs
 }
 
-// aboveEnd returns an error for each offset in saved that is above its partition's
-// log end, as endCheck decides within checkpointTimeout. Each leader has one request
-// open at a time, for all its unsettled partitions, and its reply counts at once: a
-// slow leader costs the partitions of the others nothing.
-func aboveEnd(ctx context.Context, cl *kgo.Client, saved map[topicPart]int64) []error {
-	if len(saved) == 0 { // as at nearly every poll
-		return nil
+var errTimeUp = errors.New("the leaders' time is up")
+
+// checkEnds stops Run if an offset in saved is above its partition's log end, as
+// endCheck decides within checkpointTimeout. Each leader has one request open at a
+// time, for all its unsettled partitions, and its reply counts at once: a slow leader
+// costs the partitions of the others nothing.
+//
+// A verdict goes to w.resets in the step that reaches it, and Run reads those once
+// its client has closed, which waits for every check. So nothing that ends this one,
+// nor a partition still open, can lose it. If ctx ends first, a partition without a
+// verdict has none: kgo reads it only after another check. Run is cancelled only
+// here at the end, so that its error names the other partitions too.
+func (w *worker) checkEnds(ctx context.Context, cl *kgo.Client, saved map[topicPart]int64) {
+	if len(saved) == 0 {
+		return
 	}
-	limit, cancel := context.WithTimeout(ctx, checkpointTimeout)
+	limit, cancel := context.WithTimeoutCause(ctx, checkpointTimeout, errTimeUp)
 	defer cancel()
+	stop := false
+	record := func(above []error) {
+		if len(above) > 0 {
+			stop = true
+			w.recordResets(above)
+		}
+	}
 	check, leaders := newEndCheck(saved), map[topicPart]int32{}
 	next := map[int32]time.Time{} // when a leader may be asked again
 	// A request runs on its own goroutine, and what it returns runs here.
@@ -152,12 +174,13 @@ func aboveEnd(ctx context.Context, cl *kgo.Client, saved map[topicPart]int64) []
 	defer tick.Stop()
 	for ticks := 0; limit.Err() == nil; {
 		done, ask := true, map[int32][]topicPart{}
+		now := time.Now() // once: a leader is due for all its partitions or for none
 		for tp := range saved {
 			if check.settled(tp) {
 				continue
 			}
 			done = false
-			if leader, ok := leaders[tp]; ok && time.Now().After(next[leader]) {
+			if leader, ok := leaders[tp]; ok && now.After(next[leader]) {
 				ask[leader] = append(ask[leader], tp)
 			}
 		}
@@ -165,11 +188,11 @@ func aboveEnd(ctx context.Context, cl *kgo.Client, saved map[topicPart]int64) []
 			break
 		}
 		for leader, of := range ask {
-			next[leader] = time.Now().Add(checkpointTimeout) // not before it replied
+			next[leader] = now.Add(checkpointTimeout) // not before it replied
 			send(func() func() {
 				ends := logEnds(limit, cl, leader, of)
 				return func() {
-					check.judge(ends)
+					record(check.judge(ends))
 					next[leader] = time.Now().Add(200 * time.Millisecond)
 				}
 			})
@@ -187,11 +210,17 @@ func aboveEnd(ctx context.Context, cl *kgo.Client, saved map[topicPart]int64) []
 		case <-limit.Done():
 		}
 	}
+	timeUp := context.Cause(limit) == errTimeUp // and not ctx, which may end meanwhile
 	cancel()
 	for ; open > 0; open-- { // they return now, and one may still have an answer
 		(<-replies)()
 	}
-	return check.errs()
+	if timeUp {
+		record(check.above(1))
+	}
+	if stop {
+		w.cancel()
+	}
 }
 
 // leadersOf returns the leader of each partition in saved that has one, from metadata
@@ -223,7 +252,7 @@ func leadersOf(ctx context.Context, cl *kgo.Client, saved map[topicPart]int64, m
 
 // logEnds asks leader for the high watermark of each partition in of. A partition is
 // -1 if it refused for good, and absent without an answer, see endCheck. A failed
-// request is no answer for any of them: aboveEnd does the retries, since kgo's would
+// request is no answer for any of them: checkEnds does the retries, since kgo's would
 // drop what the reply says of the other partitions.
 func logEnds(ctx context.Context, cl *kgo.Client, leader int32, of []topicPart) map[topicPart]int64 {
 	byTopic := map[string][]kmsg.ListOffsetsRequestTopicPartition{}
@@ -263,46 +292,6 @@ func logEnds(ctx context.Context, cl *kgo.Client, leader int32, of []topicPart) 
 	return ends
 }
 
-// checkResumed is the check of onOffsetsFetched for what that one did not see: a
-// ClientOpts kgo.OnOffsetsFetched replaces it, and an ask can go unanswered. A poll
-// that starts reading a partition below the group's offset, under a high watermark
-// below it too, may have resumed from an offset the log does not reach. The
-// watermark only says whom to ask about: a follower's lags. The check sees nothing
-// of a partition that returns no record, nor of a log that already outgrew the
-// offset.
-// mixed names the partitions of a changed topic id.
-func (w *worker) checkResumed(fetches kgo.Fetches, mixed map[topicPart]bool) {
-	offsets := sync.OnceValue(w.cl.CommittedOffsets) // copies a map: 59us for 1000 partitions
-	saved := map[topicPart]int64{}
-	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
-		tp := topicPart{p.Topic, p.Partition}
-		if len(p.Records) == 0 || mixed[tp] || !w.mayResume(tp) {
-			return
-		}
-		at := offsets()[p.Topic][p.Partition].Offset
-		if p.Records[0].Offset < p.HighWatermark && p.HighWatermark < at { // an unknown watermark is below any record
-			saved[tp] = at
-		}
-	})
-	above := aboveEnd(w.ctx, w.cl, saved)
-	if w.ctx.Err() == nil { // else the poll's records are dropped, and the check says nothing
-		w.failResets(above)
-	}
-}
-
-// mayResume reports whether a poll's records of tp may be the first after kgo
-// chose an offset for it. Where the consumer streams that is an era's first poll:
-// sealResets sees a later one go back. The batch paths keep no eras.
-func (w *worker) mayResume(tp topicPart) bool {
-	if !w.path.on {
-		return true
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	p := w.parts[tp]
-	return p != nil && p.prev == 0 && !w.recreated[tp.topic]
-}
-
 // dataLosses returns every data-loss notice in err: one error can join several.
 // Each names its own partition, which a group error around it does not.
 func dataLosses(err error) (found []*kgo.ErrDataLoss) {
@@ -319,8 +308,8 @@ func dataLosses(err error) (found []*kgo.ErrDataLoss) {
 	return found
 }
 
-// failResets records log resets that stop Run and logs each once.
-func (w *worker) failResets(errs []error) {
+// recordResets adds log resets to Run's error and logs each once. The caller stops Run.
+func (w *worker) recordResets(errs []error) {
 	var added []error
 	w.mu.Lock()
 	for _, err := range errs {
@@ -328,9 +317,6 @@ func (w *worker) failResets(errs []error) {
 		if w.resets = appendDistinct(w.resets, err); len(w.resets) > n {
 			added = append(added, err)
 		}
-	}
-	if len(errs) > 0 {
-		w.cancel()
 	}
 	w.mu.Unlock()
 	for _, err := range added {

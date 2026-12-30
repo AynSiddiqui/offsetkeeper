@@ -220,7 +220,6 @@ func (w *worker) admit(fetches kgo.Fetches) (full []WindowFullEvent) {
 	w.warnSkips(fetches, mixed)
 	if !over {
 		w.suspectRecreated(fetches)
-		w.checkResumed(fetches, mixed)
 		if err := w.pollErr(fetches); err != nil {
 			w.fail(err)
 		}

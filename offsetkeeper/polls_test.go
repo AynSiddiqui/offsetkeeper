@@ -684,32 +684,81 @@ func TestGroupFull(t *testing.T) {
 
 // Every join works and every offset fetch is refused, as with a Deny on the group's
 // Describe added while Run is up. franz-go then joins again and again, each time
-// into a new generation, and none of it is a session that works.
+// into a new generation, and none of it is a session that works. Nor is one where a
+// rebalance interrupts the fetch: a cooperative member's next join has nothing new.
 func TestJoinThenRefused(t *testing.T) {
 	t.Parallel()
-	for _, m := range pollModes {
-		t.Run(m.name, func(t *testing.T) {
+	for name, interrupted := range map[string]bool{"every time": false, "every other time": true} {
+		for _, m := range pollModes {
+			t.Run(name+"/"+m.name, func(t *testing.T) {
+				t.Parallel()
+				c, b, topic := faults(t, 1)
+				testenv.Produce(t, b, records(topic, 1)...)
+				var fetches atomic.Int32
+				c.ControlKey(int16(kmsg.OffsetFetch), func(r kmsg.Request) (kmsg.Response, error, bool) {
+					c.KeepControl()
+					req := r.(*kmsg.OffsetFetchRequest)
+					resp := req.ResponseKind().(*kmsg.OffsetFetchResponse)
+					resp.ErrorCode = kerr.GroupAuthorizationFailed.Code
+					if n := fetches.Add(1); interrupted && n%2 == 1 {
+						resp.ErrorCode = kerr.RebalanceInProgress.Code
+					}
+					for _, g := range req.Groups {
+						rg := kmsg.NewOffsetFetchResponseGroup()
+						rg.Group, rg.ErrorCode = g.Group, resp.ErrorCode
+						resp.Groups = append(resp.Groups, rg)
+					}
+					return resp, nil, true
+				})
+				cfg := streamConfig(b, topic, testenv.Group(t), eager()...)
+				m.set(&cfg)
+				if alone, err := endsAlone(t, cfg, 5*pollGrace); !alone || !errors.Is(err, kerr.GroupAuthorizationFailed) {
+					t.Errorf("Run ended by itself = %v with %v after %d fetches, want GROUP_AUTHORIZATION_FAILED", alone, err, fetches.Load())
+				}
+			})
+		}
+	}
+}
+
+// A standby member has no offsets to fetch, so each join is a session that works,
+// though its first heartbeat is refused. A caller's kgo.OnPartitionsAssigned hides
+// those joins, and the same reports then stop Run (guarantee 23).
+func TestStandbyRefused(t *testing.T) {
+	t.Parallel()
+	for name, own := range map[string]bool{"ours": false, "the caller's callback": true} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			c, b, topic := faults(t, 1)
-			testenv.Produce(t, b, records(topic, 1)...)
-			var refused atomic.Int32
-			c.ControlKey(int16(kmsg.OffsetFetch), func(r kmsg.Request) (kmsg.Response, error, bool) {
-				c.KeepControl()
-				refused.Add(1)
-				req := r.(*kmsg.OffsetFetchRequest)
-				resp := req.ResponseKind().(*kmsg.OffsetFetchResponse)
-				resp.ErrorCode = kerr.GroupAuthorizationFailed.Code
-				for _, g := range req.Groups {
-					rg := kmsg.NewOffsetFetchResponseGroup()
-					rg.Group, rg.ErrorCode = g.Group, resp.ErrorCode
-					resp.Groups = append(resp.Groups, rg)
-				}
-				return resp, nil, true
-			})
-			cfg := streamConfig(b, topic, testenv.Group(t), eager()...)
-			m.set(&cfg)
-			if alone, err := endsAlone(t, cfg, 5*pollGrace); !alone || !errors.Is(err, kerr.GroupAuthorizationFailed) {
-				t.Errorf("Run ended by itself = %v with %v after %d refusals, want GROUP_AUTHORIZATION_FAILED", alone, err, refused.Load())
+			var gen atomic.Int32
+			for key, answer := range map[kmsg.Key]func(kmsg.Response){
+				kmsg.JoinGroup: func(r kmsg.Response) {
+					resp := r.(*kmsg.JoinGroupResponse)
+					resp.Generation, resp.MemberID, resp.LeaderID = gen.Add(1), "standby", "another"
+					resp.ProtocolType, resp.Protocol = kmsg.StringPtr("consumer"), kmsg.StringPtr("range")
+				},
+				kmsg.SyncGroup: func(r kmsg.Response) {
+					resp, nothing := r.(*kmsg.SyncGroupResponse), kmsg.NewConsumerMemberAssignment()
+					resp.ProtocolType, resp.Protocol = kmsg.StringPtr("consumer"), kmsg.StringPtr("range")
+					resp.MemberAssignment = nothing.AppendTo(nil)
+				},
+				kmsg.Heartbeat: func(r kmsg.Response) {
+					r.(*kmsg.HeartbeatResponse).ErrorCode = kerr.GroupAuthorizationFailed.Code
+				},
+			} {
+				c.ControlKey(int16(key), func(r kmsg.Request) (kmsg.Response, error, bool) {
+					c.KeepControl()
+					resp := r.ResponseKind()
+					answer(resp)
+					return resp, nil, true
+				})
+			}
+			cfg := streamConfig(b, topic, testenv.Group(t), eager(kgo.Balancers(kgo.RangeBalancer()))...)
+			if own {
+				cfg.ClientOpts = append(cfg.ClientOpts, kgo.OnPartitionsAssigned(func(context.Context, *kgo.Client, map[string][]int32) {}))
+			}
+			alone, err := endsAlone(t, cfg, 3*pollGrace)
+			if alone != own || errors.Is(err, kerr.GroupAuthorizationFailed) != own || gen.Load() < 4 {
+				t.Errorf("Run ended by itself = %v with %v after %d joins, want it to stop = %v", alone, err, gen.Load(), own)
 			}
 		})
 	}
@@ -1043,10 +1092,39 @@ func TestPollStopPolicy(t *testing.T) {
 		defer cl.Close()
 		w := newWorker(Config{Logger: quietLogger()}, nil)
 		w.owner.Store(cl)
-		w.onAssigned(context.Background(), cl, nil)
-		w.onAssigned(context.Background(), cl, tpMap([]int32{0})) // its offsets come later
-		if n := w.sessions.Load(); n != 1 {
-			t.Errorf("%d sessions counted, want 1", n)
+		type callback = func(context.Context, *kgo.Client, map[string][]int32)
+		fetched := func(ctx context.Context, cl *kgo.Client, _ map[string][]int32) {
+			_ = w.onOffsetsFetched(ctx, cl, kmsg.NewPtrOffsetFetchResponse())
+		}
+		over, end := context.WithCancel(context.Background())
+		end()
+		for _, step := range []struct {
+			what       string
+			call       callback
+			ctx        context.Context
+			partitions []int32
+			want       int32 // sessions counted so far
+		}{
+			{"nothing assigned", w.onAssigned, t.Context(), nil, 1},
+			{"two assigned, their offsets come later", w.onAssigned, t.Context(), []int32{0, 1}, 1},
+			{"nothing new, both open", w.onAssigned, t.Context(), nil, 1},
+			{"one revoked", w.onRevoked, t.Context(), []int32{0}, 1},
+			{"nothing new, one open", w.onAssigned, t.Context(), nil, 1},
+			{"its offset came, and the session ended", fetched, over, nil, 2},
+			{"nothing new, kgo fetches it again", w.onAssigned, t.Context(), nil, 2},
+			{"its offset came", fetched, t.Context(), nil, 3},
+			{"nothing new, none open", w.onAssigned, t.Context(), nil, 4},
+			{"another assigned", w.onAssigned, t.Context(), []int32{2}, 4},
+			{"it was revoked", w.onRevoked, t.Context(), []int32{2}, 4},
+			{"nothing new, none open again", w.onAssigned, t.Context(), nil, 5},
+			{"a third assigned", w.onAssigned, t.Context(), []int32{3}, 5},
+			{"it was lost", w.onLost, t.Context(), []int32{3}, 5},
+			{"nothing assigned any more", w.onAssigned, t.Context(), nil, 6},
+		} {
+			step.call(step.ctx, cl, tpMap(step.partitions))
+			if n := w.sessions.Load(); n != step.want {
+				t.Errorf("%s: %d sessions counted, want %d", step.what, n, step.want)
+			}
 		}
 	})
 	t.Run("old entries go", func(t *testing.T) { // a regex that keeps matching new topics

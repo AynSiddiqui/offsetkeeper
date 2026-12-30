@@ -194,9 +194,10 @@ type Config struct {
 	// reports (authorization, for example) still stops Run either way. While
 	// polling, a wrong TLS or SASL setup stops Run after about a minute instead
 	// (docs/CONTRACT.md, guarantee 23).
-	// A [kgo.OnOffsetsFetched] callback replaces Run's check of the group's offsets
-	// against the log ends, and a kgo.AdjustFetchOffsetsFn turns it off; a seek of
-	// yours does not override it (guarantee 24).
+	// A [kgo.OnOffsetsFetched] callback or a kgo.AdjustFetchOffsetsFn turns off Run's
+	// check of the group's offsets against the log ends: Run then reads on from an
+	// offset above the end where kgo.ConsumeResetOffset says, and returns no
+	// [ErrLogReset] for it. A seek of yours does not override the check (guarantee 24).
 	// kgo.MaxDecompressBatchBytes bounds what Run can read: a batch above it stops
 	// Run, at every restart until it is raised.
 	// A start/reset policy that does not resume at or before the unsettled
@@ -413,9 +414,10 @@ type worker struct {
 	path      path                       // streaming path, selected while the client is created
 	owner     atomic.Pointer[kgo.Client] // the client path was selected on
 
-	created    atomic.Bool  // cl is set; selectHook can run earlier, for a client built from ours
-	generation atomic.Int32 // the group's last one this client joined; 0 before the first
-	sessions   atomic.Int32 // how often a join of this client also got the offsets it needed, if any
+	created    atomic.Bool        // cl is set; selectHook can run earlier, for a client built from ours
+	generation atomic.Int32       // the group's last one this client joined; 0 before the first
+	sessions   atomic.Int32       // how often a join of this client also got the offsets it needed, if any
+	unfetched  map[topicPart]bool // assigned, and their offsets not fetched yet; mu guards it
 
 	// What polls reported (polls.go); only the poll loop, on Run's goroutine, uses it.
 	faults     map[topicPart]pollFault // by scope, see pollScope
@@ -501,7 +503,7 @@ func prefixLen(items []*item) int {
 
 // newWorker returns the worker for cfg, which withDefaults has validated.
 func newWorker(cfg Config, cl *kgo.Client) *worker {
-	w := &worker{cfg: cfg, cl: cl, urgent: make(chan struct{}, 1)}
+	w := &worker{cfg: cfg, cl: cl, urgent: make(chan struct{}, 1), unfetched: map[topicPart]bool{}}
 	// ByKey always bounds the Handler calls, by default. A ByPartition Run has a
 	// cap only when it set one explicitly; raw test workers may skip this and
 	// leave sem nil for no bound.
@@ -717,9 +719,6 @@ func Run(ctx context.Context, cfg Config) (err error) {
 			}
 		}
 		w.firePollErrors()
-		if err == nil && w.ctx.Err() == nil {
-			w.checkResumed(fetches, nil)
-		}
 		// A done ctx without a failure is the shutdown path. The previous batch was
 		// already committed, so nothing is pending.
 		if err != nil || w.ctx.Err() != nil {
